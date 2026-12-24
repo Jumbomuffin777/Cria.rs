@@ -894,8 +894,9 @@ fn main() -> Result<()> {
             vram_budget,
         } => {
             let ids = CriaTokenizer::from_dir(&bundle)?.encode(&std::fs::read_to_string(&text)?)?;
-            // Enough answer tokens for the whole measurement, unless the prompt advances very slowly.
-            let answer = steps + 300 + prefill * 2 / 5;
+            // Enough answer tokens for warming up, both baselines and the prompt, which advances by one or
+            // two tokens per step.
+            let answer = 2 * steps + 1200 + prefill * 7 / 10;
             let options = ServingOptions {
                 kv_tokens: prefill + 64 + decoding * (BENCH_PROMPT + answer + PAGE_TOKENS),
                 kv_format: parse_kv_format(&kv_format)?,
