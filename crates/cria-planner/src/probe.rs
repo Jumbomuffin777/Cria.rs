@@ -21,6 +21,8 @@ pub struct GpuDeviceInfo {
     /// Memory that no program uses right now, where the driver reports it.
     #[serde(default)]
     pub free_vram_bytes: Option<u64>,
+    #[serde(default)]
+    pub driver_version: Option<String>,
     pub compute_capability: Option<(i32, i32)>,
     pub sm_count: Option<i32>,
     pub warp_size: Option<i32>,
@@ -181,6 +183,7 @@ fn probe_cuda_devices() -> Vec<GpuDeviceInfo> {
         {
             return out;
         }
+        let driver = crate::nvml::driver_version();
         for i in 0..count {
             let mut dev = 0;
             if cuDeviceGet(&mut dev, i) != cudarc::driver::sys::cudaError_enum::CUDA_SUCCESS {
@@ -254,6 +257,7 @@ fn probe_cuda_devices() -> Vec<GpuDeviceInfo> {
                 vendor_id: 0x10DE,
                 total_vram_bytes: total_mem as u64,
                 free_vram_bytes: pci_bus_id.as_deref().and_then(crate::nvml::free_bytes),
+                driver_version: driver.clone(),
                 compute_capability: cc,
                 sm_count,
                 warp_size,
@@ -334,6 +338,7 @@ fn probe_wgpu_devices() -> Vec<GpuDeviceInfo> {
             vendor_id: info.vendor,
             total_vram_bytes: total,
             free_vram_bytes: free,
+            driver_version: Some(info.driver_info).filter(|d| !d.is_empty()),
             compute_capability: None,
             sm_count: None,
             warp_size: None,

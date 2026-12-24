@@ -8,6 +8,8 @@ pub const KV_PAGE: usize = 16;
 
 /// Raw index keys kept per slot and attention layer.
 const INDEX_TAIL: usize = 16;
+/// Parts of the vocabulary that the device searches for the best token.
+const PICK_PARTS: usize = 16;
 
 /// Storage of keys and values in VRAM, from exact to compact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,7 +147,9 @@ fn buffer_bytes(model: &ModelRecipe, shape: &BatchShape) -> u64 {
     let rows = shape.rows.next_power_of_two();
     let outputs = shape.outputs.next_power_of_two();
     let table = shape.slots * (8 + shape.context.div_ceil(KV_PAGE));
-    ((rows * row + outputs * (model.dimensions.vocab_size + 1) + table) * 4) as u64
+    // Row number, logits, and the search result for each part of the vocabulary.
+    let output = 1 + model.dimensions.vocab_size + PICK_PARTS * 3;
+    ((rows * row + outputs * output + table) * 4) as u64
 }
 
 /// Device memory of a batch engine, without weights.

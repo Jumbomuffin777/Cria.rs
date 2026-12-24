@@ -8,6 +8,7 @@
 pub mod attention;
 pub mod gemm;
 pub mod moe;
+pub mod pick;
 pub mod recurrent;
 pub mod residual;
 
@@ -26,6 +27,22 @@ pub const ROW_WORDS: usize = 4;
 /// Words per segment: slot, first row, row count, position of the first row, drafts to replay from
 /// the previous step, rows that are certain, two unused.
 pub const SEGMENT_WORDS: usize = 8;
+
+/// Changes with the source of any tuned kernel, so old measurements are not used for new code.
+pub fn kernel_revision() -> u64 {
+    let sources = [
+        env!("CARGO_PKG_VERSION"),
+        include_str!("mod.rs"),
+        include_str!("gemm.rs"),
+        include_str!("moe.rs"),
+        include_str!("../ops/dequant.rs"),
+    ];
+    // FNV-1a
+    let bytes = sources.iter().flat_map(|s| s.bytes());
+    bytes.fold(0xCBF2_9CE4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01B3)
+    })
+}
 
 /// Units of the wide cubes that reduce over one residual stream.
 pub(crate) const UNITS: usize = 256;
