@@ -1,0 +1,21 @@
+[package]
+name = "cria-runtime"
+description = "Qwen4 forward pass runtime (Gated DeltaNet + QSA + 4-branch gated residual + grouped MoE + zero-copy mmap PLE offload) over CubeCL."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytemuck = { workspace = true }
+cria-kernels = { workspace = true }
+cria-ocp = { workspace = true }
+cria-recipes = { workspace = true }
+cubecl = { workspace = true, features = ["std", "stdlib"] }
+half = { workspace = true }
+rayon = { workspace = true }
+thiserror = { workspace = true }

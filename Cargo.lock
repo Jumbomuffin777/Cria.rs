@@ -783,8 +783,10 @@ dependencies = [
  "cria-ocp",
  "cria-planner",
  "cria-recipes",
+ "cria-runtime",
  "cubecl",
  "half",
+ "pollster",
  "safetensors",
  "serde_json",
  "tempfile",
@@ -796,9 +798,12 @@ dependencies = [
 name = "cria-kernels"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
+ "cria-ocp",
  "cria-recipes",
  "cubecl",
  "cubek",
+ "half",
  "thiserror 2.0.24",
 ]
 
@@ -845,6 +850,20 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.24",
  "toml",
+]
+
+[[package]]
+name = "cria-runtime"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "cria-kernels",
+ "cria-ocp",
+ "cria-recipes",
+ "cubecl",
+ "half",
+ "rayon",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -2730,9 +2749,9 @@ checksum = "02b614978e47ce529faee66579f2b2fe19c94aa96d910a6a9a8043b2b02d8175"
 
 [[package]]
 name = "llvm-sys"
-version = "231.0.6"
+version = "231.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e7ca9f3fd66ce943f9a2563eb03fcf246f0ac4f4260d8d48326b8009d4938f3"
+checksum = "c0475bc87fdfb41f07d459d26d01534dbf24f51260dc8a38b661988e5e6b3432"
 dependencies = [
  "anyhow",
  "cc",

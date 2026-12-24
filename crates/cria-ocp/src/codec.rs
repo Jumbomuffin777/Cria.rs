@@ -3,6 +3,9 @@
 use crate::OcpError;
 use cria_recipes::QuantFormat;
 use half::{bf16, f16};
+use rayon::prelude::*;
+
+const PAR_ELEM_THRESHOLD: usize = 65_536;
 
 /// Decode an OCP `UE8M0` unsigned power-of-two scale byte to `f32`.
 ///
@@ -98,34 +101,39 @@ pub fn e4m3_to_f32(bits: u8) -> f32 {
 }
 
 /// Encode `f32` to FP8 `E4M3FN` using exact round-to-nearest-even (clamped to ±448.0).
+/// Uses branchless IEEE-754 bit extraction instead of `f32::log2()`.
 #[inline]
 pub fn f32_to_e4m3_rne(val: f32) -> u8 {
-    if val.is_nan() {
-        return 0x7F;
+    let bits = val.to_bits();
+    let sign = ((bits >> 24) & 0x80) as u8;
+    let abs_bits = bits & 0x7FFF_FFFF;
+    if abs_bits > 0x7F80_0000 {
+        return 0x7F; // NaN
     }
-    let sign = if val.is_sign_negative() { 0x80u8 } else { 0x00u8 };
-    let a = val.abs();
-    if a == 0.0 {
+    if abs_bits == 0 {
         return sign;
     }
-    if a >= 448.0 {
-        return sign | 0x7E; // max finite E4M3FN = 448.0
+    // 448.0f32 = 0x43E0_0000
+    if abs_bits >= 0x43E0_0000 {
+        return sign | 0x7E;
     }
-    if a < 1.0 / 64.0 {
-        // Subnormal grid: k * 2^-9 for k in 0..=8 (8 rounds up to min normal 2^-6 = 0x08)
-        let scaled = a * 512.0;
-        let k = scaled.round_ties_even() as u8;
+    // 2^-6 = 0x3C80_0000 (min normal E4M3FN)
+    if abs_bits < 0x3C80_0000 {
+        let a = f32::from_bits(abs_bits);
+        let k = (a * 512.0).round_ties_even() as u8;
         return sign | k.min(8);
     }
-    let exp_unbiased = a.log2().floor() as i32;
-    let exp_biased = exp_unbiased + 7;
-    let pow2 = f32::from_bits(((exp_unbiased + 127) as u32) << 23);
-    let mant_scaled = ((a / pow2) - 1.0) * 8.0;
-    let mant_rounded = mant_scaled.round_ties_even() as i32;
+    let exp_unbiased = ((abs_bits >> 23) & 0xFF) as i32 - 127;
+    let mant = abs_bits & 0x007F_FFFF;
+    // Shift 23-bit mantissa down to 3 bits with round-to-nearest-even.
+    let shifted = mant >> 20;
+    let rem = mant & 0x000F_FFFF;
+    let round_up = rem > 0x0008_0000 || (rem == 0x0008_0000 && (shifted & 1) != 0);
+    let mant_rounded = shifted + round_up as u32;
     let (e, m) = if mant_rounded == 8 {
-        (exp_biased + 1, 0)
+        (exp_unbiased + 8, 0u32)
     } else {
-        (exp_biased, mant_rounded)
+        (exp_unbiased + 7, mant_rounded)
     };
     if e > 15 || (e == 15 && m >= 7) {
         return sign | 0x7E;
@@ -159,34 +167,38 @@ pub fn e5m2_to_f32(bits: u8) -> f32 {
 }
 
 /// Encode `f32` to FP8 `E5M2` using round-to-nearest-even (clamped to ±57344.0).
+/// Uses branchless IEEE-754 bit extraction instead of `f32::log2()`.
 #[inline]
 pub fn f32_to_e5m2_rne(val: f32) -> u8 {
-    if val.is_nan() {
-        return 0x7F;
+    let bits = val.to_bits();
+    let sign = ((bits >> 24) & 0x80) as u8;
+    let abs_bits = bits & 0x7FFF_FFFF;
+    if abs_bits > 0x7F80_0000 {
+        return 0x7F; // NaN
     }
-    let sign = if val.is_sign_negative() { 0x80u8 } else { 0x00u8 };
-    let a = val.abs();
-    if a == 0.0 {
+    if abs_bits == 0 {
         return sign;
     }
-    if a >= 57344.0 {
-        return sign | 0x7B; // max finite E5M2 = 57344.0
+    // 57344.0f32 = 0x4760_0000
+    if abs_bits >= 0x4760_0000 {
+        return sign | 0x7B;
     }
-    let min_normal = f32::from_bits(((127 - 14) as u32) << 23); // 2^-14
-    if a < min_normal {
-        let scaled = a * f32::from_bits(((127 + 16) as u32) << 23);
-        let k = scaled.round_ties_even() as u8;
+    // 2^-14 = 0x3880_0000 (min normal E5M2)
+    if abs_bits < 0x3880_0000 {
+        let a = f32::from_bits(abs_bits);
+        let k = (a * 65536.0).round_ties_even() as u8;
         return sign | k.min(4);
     }
-    let exp_unbiased = a.log2().floor() as i32;
-    let exp_biased = exp_unbiased + 15;
-    let pow2 = f32::from_bits(((exp_unbiased + 127) as u32) << 23);
-    let mant_scaled = ((a / pow2) - 1.0) * 4.0;
-    let mant_rounded = mant_scaled.round_ties_even() as i32;
+    let exp_unbiased = ((abs_bits >> 23) & 0xFF) as i32 - 127;
+    let mant = abs_bits & 0x007F_FFFF;
+    let shifted = mant >> 21;
+    let rem = mant & 0x001F_FFFF;
+    let round_up = rem > 0x0010_0000 || (rem == 0x0010_0000 && (shifted & 1) != 0);
+    let mant_rounded = shifted + round_up as u32;
     let (e, m) = if mant_rounded == 4 {
-        (exp_biased + 1, 0)
+        (exp_unbiased + 16, 0u32)
     } else {
-        (exp_biased, mant_rounded)
+        (exp_unbiased + 15, mant_rounded)
     };
     if e >= 31 {
         return sign | 0x7B;
@@ -334,45 +346,84 @@ pub fn quantize_tensor(
     let mut data = vec![0u8; sizes.data_bytes];
     let mut scales = vec![0u8; sizes.scale_bytes];
     let mut tensor_scale = None;
+    let use_par = values.len() >= PAR_ELEM_THRESHOLD;
 
     match format {
         QuantFormat::Bf16 => {
-            for (i, &v) in values.iter().enumerate() {
-                let b = bf16::from_f32(v).to_le_bytes();
-                data[i * 2] = b[0];
-                data[i * 2 + 1] = b[1];
+            if use_par {
+                data.par_chunks_exact_mut(2)
+                    .zip(values.par_iter())
+                    .for_each(|(dst, &v)| dst.copy_from_slice(&bf16::from_f32(v).to_le_bytes()));
+            } else {
+                for (i, &v) in values.iter().enumerate() {
+                    let b = bf16::from_f32(v).to_le_bytes();
+                    data[i * 2] = b[0];
+                    data[i * 2 + 1] = b[1];
+                }
             }
         }
         QuantFormat::Fp16 => {
-            for (i, &v) in values.iter().enumerate() {
-                let b = f16::from_f32(v).to_le_bytes();
-                data[i * 2] = b[0];
-                data[i * 2 + 1] = b[1];
+            if use_par {
+                data.par_chunks_exact_mut(2)
+                    .zip(values.par_iter())
+                    .for_each(|(dst, &v)| dst.copy_from_slice(&f16::from_f32(v).to_le_bytes()));
+            } else {
+                for (i, &v) in values.iter().enumerate() {
+                    let b = f16::from_f32(v).to_le_bytes();
+                    data[i * 2] = b[0];
+                    data[i * 2 + 1] = b[1];
+                }
             }
         }
         QuantFormat::Fp8E4m3 => {
-            let amax = values.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+            let amax = if use_par {
+                values
+                    .par_iter()
+                    .fold(|| 0.0f32, |m, &v| m.max(v.abs()))
+                    .reduce(|| 0.0f32, f32::max)
+            } else {
+                values.iter().fold(0.0f32, |m, &v| m.max(v.abs()))
+            };
             let t_scale = if amax == 0.0 { 1.0 } else { amax / 448.0 };
             let inv = 1.0 / t_scale;
-            for (i, &v) in values.iter().enumerate() {
-                data[i] = f32_to_e4m3_rne(v * inv);
+            if use_par {
+                data.par_iter_mut()
+                    .zip(values.par_iter())
+                    .for_each(|(dst, &v)| *dst = f32_to_e4m3_rne(v * inv));
+            } else {
+                for (i, &v) in values.iter().enumerate() {
+                    data[i] = f32_to_e4m3_rne(v * inv);
+                }
             }
             tensor_scale = Some(t_scale);
         }
         QuantFormat::Fp8E5m2 => {
-            let amax = values.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+            let amax = if use_par {
+                values
+                    .par_iter()
+                    .fold(|| 0.0f32, |m, &v| m.max(v.abs()))
+                    .reduce(|| 0.0f32, f32::max)
+            } else {
+                values.iter().fold(0.0f32, |m, &v| m.max(v.abs()))
+            };
             let t_scale = if amax == 0.0 { 1.0 } else { amax / 57344.0 };
             let inv = 1.0 / t_scale;
-            for (i, &v) in values.iter().enumerate() {
-                data[i] = f32_to_e5m2_rne(v * inv);
+            if use_par {
+                data.par_iter_mut()
+                    .zip(values.par_iter())
+                    .for_each(|(dst, &v)| *dst = f32_to_e5m2_rne(v * inv));
+            } else {
+                for (i, &v) in values.iter().enumerate() {
+                    data[i] = f32_to_e5m2_rne(v * inv);
+                }
             }
             tensor_scale = Some(t_scale);
         }
         QuantFormat::Mxfp4E2m1 => {
             let blocks_per_row = sizes.padded_cols / 32;
-            for r in 0..rows {
-                let row_in = &values[r * cols..(r + 1) * cols];
-                for b in 0..blocks_per_row {
+            let row_data_bytes = sizes.padded_cols / 2;
+            let quant_row = |row_in: &[f32], row_data: &mut [u8], row_scales: &mut [u8]| {
+                for (b, scale_slot) in row_scales.iter_mut().enumerate().take(blocks_per_row) {
                     let start = b * 32;
                     let mut amax = 0.0f32;
                     let mut buf = [0.0f32; 32];
@@ -381,7 +432,6 @@ pub fn quantize_tensor(
                         *slot = v;
                         amax = amax.max(v.abs());
                     }
-                    // Max E2M1 magnitude is 6.0
                     let scale_bits = if amax == 0.0 {
                         0u8
                     } else {
@@ -392,20 +442,39 @@ pub fn quantize_tensor(
                     } else {
                         1.0 / ue8m0_to_f32(scale_bits)
                     };
-                    scales[r * blocks_per_row + b] = scale_bits;
-                    let out_base = r * (sizes.padded_cols / 2) + b * 16;
+                    *scale_slot = scale_bits;
+                    let out_base = b * 16;
                     for pair in 0..16 {
                         let lo = f32_to_e2m1_rne(buf[pair * 2] * inv);
                         let hi = f32_to_e2m1_rne(buf[pair * 2 + 1] * inv);
-                        data[out_base + pair] = (lo & 0x0F) | ((hi & 0x0F) << 4);
+                        row_data[out_base + pair] = (lo & 0x0F) | ((hi & 0x0F) << 4);
                     }
+                }
+            };
+            if use_par && cols > 0 && row_data_bytes > 0 && blocks_per_row > 0 {
+                data.par_chunks_exact_mut(row_data_bytes)
+                    .zip(scales.par_chunks_exact_mut(blocks_per_row))
+                    .zip(values.par_chunks_exact(cols))
+                    .for_each(|((rd, rs), ri)| quant_row(ri, rd, rs));
+            } else {
+                for r in 0..rows {
+                    let ri = &values[r * cols..(r + 1) * cols];
+                    let rd = &mut data[r * row_data_bytes..(r + 1) * row_data_bytes];
+                    let rs = &mut scales[r * blocks_per_row..(r + 1) * blocks_per_row];
+                    quant_row(ri, rd, rs);
                 }
             }
         }
         QuantFormat::Nvfp4E2m1 => {
             // Two-level scale: global f32 tensor_scale normalizes block scales into E4M3FN range.
-            let amax = values.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
-            // E2M1 max = 6.0, E4M3FN max = 448.0 -> product max = 2688.0
+            let amax = if use_par {
+                values
+                    .par_iter()
+                    .fold(|| 0.0f32, |m, &v| m.max(v.abs()))
+                    .reduce(|| 0.0f32, f32::max)
+            } else {
+                values.iter().fold(0.0f32, |m, &v| m.max(v.abs()))
+            };
             let t_scale = if amax == 0.0 {
                 1.0
             } else {
@@ -413,9 +482,9 @@ pub fn quantize_tensor(
             };
             tensor_scale = Some(t_scale);
             let blocks_per_row = sizes.padded_cols / 16;
-            for r in 0..rows {
-                let row_in = &values[r * cols..(r + 1) * cols];
-                for b in 0..blocks_per_row {
+            let row_data_bytes = sizes.padded_cols / 2;
+            let quant_row = |row_in: &[f32], row_data: &mut [u8], row_scales: &mut [u8]| {
+                for (b, scale_slot) in row_scales.iter_mut().enumerate().take(blocks_per_row) {
                     let start = b * 16;
                     let mut b_amax = 0.0f32;
                     let mut buf = [0.0f32; 16];
@@ -436,13 +505,26 @@ pub fn quantize_tensor(
                     } else {
                         1.0 / eff_scale
                     };
-                    scales[r * blocks_per_row + b] = bs_bits;
-                    let out_base = r * (sizes.padded_cols / 2) + b * 8;
+                    *scale_slot = bs_bits;
+                    let out_base = b * 8;
                     for pair in 0..8 {
                         let lo = f32_to_e2m1_rne(buf[pair * 2] * inv);
                         let hi = f32_to_e2m1_rne(buf[pair * 2 + 1] * inv);
-                        data[out_base + pair] = (lo & 0x0F) | ((hi & 0x0F) << 4);
+                        row_data[out_base + pair] = (lo & 0x0F) | ((hi & 0x0F) << 4);
                     }
+                }
+            };
+            if use_par && cols > 0 && row_data_bytes > 0 && blocks_per_row > 0 {
+                data.par_chunks_exact_mut(row_data_bytes)
+                    .zip(scales.par_chunks_exact_mut(blocks_per_row))
+                    .zip(values.par_chunks_exact(cols))
+                    .for_each(|((rd, rs), ri)| quant_row(ri, rd, rs));
+            } else {
+                for r in 0..rows {
+                    let ri = &values[r * cols..(r + 1) * cols];
+                    let rd = &mut data[r * row_data_bytes..(r + 1) * row_data_bytes];
+                    let rs = &mut scales[r * blocks_per_row..(r + 1) * blocks_per_row];
+                    quant_row(ri, rd, rs);
                 }
             }
         }
@@ -450,9 +532,9 @@ pub fn quantize_tensor(
             let is_e3m2 = format == QuantFormat::Mxfp6E3m2;
             let elem_max = if is_e3m2 { 28.0f32 } else { 7.5f32 };
             let blocks_per_row = sizes.padded_cols / 32;
-            for r in 0..rows {
-                let row_in = &values[r * cols..(r + 1) * cols];
-                for b in 0..blocks_per_row {
+            let row_data_bytes = blocks_per_row * 24;
+            let quant_row = |row_in: &[f32], row_data: &mut [u8], row_scales: &mut [u8]| {
+                for (b, scale_slot) in row_scales.iter_mut().enumerate().take(blocks_per_row) {
                     let start = b * 32;
                     let mut amax = 0.0f32;
                     let mut buf = [0.0f32; 32];
@@ -471,20 +553,33 @@ pub fn quantize_tensor(
                     } else {
                         1.0 / ue8m0_to_f32(scale_bits)
                     };
-                    scales[r * blocks_per_row + b] = scale_bits;
+                    *scale_slot = scale_bits;
                     let mut codes = [0u8; 32];
-                    for i in 0..32 {
-                        codes[i] = if is_e3m2 {
+                    for (i, slot) in codes.iter_mut().enumerate() {
+                        *slot = if is_e3m2 {
                             f32_to_e3m2_rne(buf[i] * inv)
                         } else {
                             f32_to_e2m3_rne(buf[i] * inv)
                         };
                     }
-                    let out_base = (r * blocks_per_row + b) * 24;
-                    let out_arr: &mut [u8; 24] = (&mut data[out_base..out_base + 24])
+                    let out_base = b * 24;
+                    let out_arr: &mut [u8; 24] = (&mut row_data[out_base..out_base + 24])
                         .try_into()
                         .unwrap();
                     pack_fp6_block32(&codes, out_arr);
+                }
+            };
+            if use_par && cols > 0 && row_data_bytes > 0 && blocks_per_row > 0 {
+                data.par_chunks_exact_mut(row_data_bytes)
+                    .zip(scales.par_chunks_exact_mut(blocks_per_row))
+                    .zip(values.par_chunks_exact(cols))
+                    .for_each(|((rd, rs), ri)| quant_row(ri, rd, rs));
+            } else {
+                for r in 0..rows {
+                    let ri = &values[r * cols..(r + 1) * cols];
+                    let rd = &mut data[r * row_data_bytes..(r + 1) * row_data_bytes];
+                    let rs = &mut scales[r * blocks_per_row..(r + 1) * blocks_per_row];
+                    quant_row(ri, rd, rs);
                 }
             }
         }
@@ -492,9 +587,9 @@ pub fn quantize_tensor(
             let is_e4m3 = format == QuantFormat::Mxfp8E4m3;
             let elem_max = if is_e4m3 { 448.0f32 } else { 57344.0f32 };
             let blocks_per_row = sizes.padded_cols / 32;
-            for r in 0..rows {
-                let row_in = &values[r * cols..(r + 1) * cols];
-                for b in 0..blocks_per_row {
+            let row_data_bytes = sizes.padded_cols;
+            let quant_row = |row_in: &[f32], row_data: &mut [u8], row_scales: &mut [u8]| {
+                for (b, scale_slot) in row_scales.iter_mut().enumerate().take(blocks_per_row) {
                     let start = b * 32;
                     let mut amax = 0.0f32;
                     let mut buf = [0.0f32; 32];
@@ -513,15 +608,28 @@ pub fn quantize_tensor(
                     } else {
                         1.0 / ue8m0_to_f32(scale_bits)
                     };
-                    scales[r * blocks_per_row + b] = scale_bits;
-                    let out_base = r * sizes.padded_cols + b * 32;
-                    for i in 0..32 {
-                        data[out_base + i] = if is_e4m3 {
+                    *scale_slot = scale_bits;
+                    let out_base = b * 32;
+                    for (i, slot) in row_data[out_base..out_base + 32].iter_mut().enumerate() {
+                        *slot = if is_e4m3 {
                             f32_to_e4m3_rne(buf[i] * inv)
                         } else {
                             f32_to_e5m2_rne(buf[i] * inv)
                         };
                     }
+                }
+            };
+            if use_par && cols > 0 && row_data_bytes > 0 && blocks_per_row > 0 {
+                data.par_chunks_exact_mut(row_data_bytes)
+                    .zip(scales.par_chunks_exact_mut(blocks_per_row))
+                    .zip(values.par_chunks_exact(cols))
+                    .for_each(|((rd, rs), ri)| quant_row(ri, rd, rs));
+            } else {
+                for r in 0..rows {
+                    let ri = &values[r * cols..(r + 1) * cols];
+                    let rd = &mut data[r * row_data_bytes..(r + 1) * row_data_bytes];
+                    let rs = &mut scales[r * blocks_per_row..(r + 1) * blocks_per_row];
+                    quant_row(ri, rd, rs);
                 }
             }
         }

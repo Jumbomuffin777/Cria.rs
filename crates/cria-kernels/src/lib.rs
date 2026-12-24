@@ -1,7 +1,16 @@
-//! Portable CubeCL (`=0.11.4`) + CubeK (`=0.3.1`) compute layer boundary.
+//! Portable CubeCL (`=0.11.4`) + CubeK (`=0.3.1`) compute layer.
 //!
 //! By design, this crate enables **zero** CubeCL hardware runtime features. Only binary crates
 //! (such as `cria-cli`) select concrete runtimes (`cuda`, `vulkan`, `hip`, `metal-native`, `cpu`).
+
+pub mod collective;
+pub mod launch;
+pub mod ops;
+pub mod ple;
+
+pub use collective::*;
+pub use launch::*;
+pub use ple::*;
 
 use cria_recipes::QuantFormat;
 use cubecl::prelude::*;
@@ -105,7 +114,7 @@ pub fn quant_scheme_for(format: QuantFormat) -> Option<QuantScheme> {
     }
 }
 
-/// Trait boundary implemented in v0.2 by each CubeCL runtime backend.
+/// Trait boundary implemented by each CubeCL runtime backend.
 pub trait KernelProvider: Send + Sync {
     fn backend(&self) -> BackendKind;
     fn mma_tier(&self) -> MmaTier;
@@ -117,7 +126,7 @@ pub trait CollectiveTransport: Send + Sync {
     fn world_size(&self) -> usize;
 }
 
-/// Trait boundary for v0.2 zero-copy `mmap` RAM/NVMe PLE / n-gram table lookup.
+/// Trait boundary for zero-copy `mmap` RAM/NVMe PLE / n-gram table lookup.
 pub trait PleLookupOp: Send + Sync {
     fn table_entries(&self) -> usize;
     fn embed_dim(&self) -> usize;

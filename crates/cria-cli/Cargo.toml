@@ -1,6 +1,6 @@
 [package]
 name = "cria-cli"
-description = "CLI frontend for cria.rs (`cria probe`, `cria pack`, `cria inspect`, `cria plan`). Owns CubeCL backend Cargo features."
+description = "CLI frontend for cria.rs (`cria probe`, `cria pack`, `cria inspect`, `cria plan`, `cria run`, `cria bench`). Owns CubeCL backend Cargo features."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -18,6 +18,10 @@ path = "src/main.rs"
 name = "qwen4_fixture_e2e"
 path = "../../tests/qwen4_fixture_e2e.rs"
 
+[[test]]
+name = "qwen4_v02_parity"
+path = "../../tests/qwen4_v02_parity.rs"
+
 [features]
 default = []
 vulkan = ["dep:cubecl", "cubecl/vulkan"]
@@ -30,12 +34,15 @@ persistence = ["dep:cubecl", "cubecl/persistence"]
 
 [dependencies]
 anyhow = { workspace = true }
+bytemuck = { workspace = true }
 clap = { workspace = true }
 cria-kernels = { workspace = true }
 cria-ocp = { workspace = true }
 cria-planner = { workspace = true }
 cria-recipes = { workspace = true }
+cria-runtime = { workspace = true }
 cubecl = { workspace = true, optional = true }
+pollster = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

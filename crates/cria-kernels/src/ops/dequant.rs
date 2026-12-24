@@ -1,0 +1,107 @@
+//! Branchless in-register OCP Microscaling (`UE8M0`, `E2M1`, `E4M3`, `BF16`) decoders.
+//!
+//! All helpers operate strictly on `u32` words and `f32` scalars so they compile identically
+//! on Vulkan SPIR-V, CUDA LLVM->NVPTX, HIP, Metal, and WebGPU without requiring native 8/4-bit types.
+
+use cubecl::prelude::*;
+
+/// Decode an OCP `UE8M0` unsigned power-of-two scale byte in the low 8 bits of `bits`.
+#[cube]
+pub fn ue8m0_to_f32_cube(bits: u32) -> f32 {
+    let e = bits & 0xFFu32;
+    let f_bits = select(e == 0u32, 0x0040_0000u32, e << 23u32);
+    f32::reinterpret(f_bits)
+}
+
+/// Extract a `UE8M0` scale byte from a packed `u32` word array at `block_idx`.
+#[cube]
+pub fn load_ue8m0_scale(scales: &[u32], block_idx: usize) -> f32 {
+    let word = scales[block_idx >> 2usize];
+    let shift = ((block_idx & 3usize) as u32) << 3u32;
+    ue8m0_to_f32_cube(word >> shift)
+}
+
+/// Branchless FP4 `E2M1` nibble -> `f32` bit-assembly (low 4 bits of `nibble`).
+/// Matches `cubecl_core::post_processing::fp4::e2m1_bits_to_float` bit-for-bit.
+#[cube]
+pub fn e2m1_nibble_to_f32_cube(nibble: u32) -> f32 {
+    let n = nibble & 0x0Fu32;
+    let sign = (n & 0x08u32) << 28u32;
+    let mag = n & 0x07u32;
+    let mag_bits = select(
+        mag <= 1u32,
+        mag * 0x3F00_0000u32,
+        (mag << 22u32) + 0x3F00_0000u32,
+    );
+    f32::reinterpret(sign | mag_bits)
+}
+
+/// Branchless FP8 `E4M3FN` byte -> `f32` bit-assembly (low 8 bits of `byte`).
+/// Bias 7, max finite 448.0; handles exact subnormals `m * 2^-9`.
+#[cube]
+pub fn e4m3_byte_to_f32_cube(byte: u32) -> f32 {
+    let b = byte & 0xFFu32;
+    let sign = (b & 0x80u32) << 24u32;
+    let exp = (b >> 3u32) & 0x0Fu32;
+    let mant = b & 0x07u32;
+    let normal = sign | ((exp + 120u32) << 23u32) | (mant << 20u32);
+    let subnormal_mag = f32::cast_from(mant) * 0.001953125f32; // 1.0 / 512.0
+    let subnormal = sign | u32::reinterpret(subnormal_mag);
+    let val_bits = select(exp == 0u32, subnormal, normal);
+    f32::reinterpret(val_bits)
+}
+
+/// Decode a `BF16` value stored in the low 16 bits of `bits` to `f32`.
+#[cube]
+pub fn bf16_u16_to_f32_cube(bits: u32) -> f32 {
+    f32::reinterpret((bits & 0xFFFFu32) << 16u32)
+}
+
+/// Pure-arithmetic `silu(x) = x / (1 + exp(-x))` requiring zero `libdevice` / CUDA Toolkit math calls.
+/// Uses `exp(z) = 2^(k + f)` with IEEE-754 exponent construction and degree-4 polynomial (~1e-5 accuracy).
+#[cube]
+pub fn silu_f32_cube(x: f32) -> f32 {
+    // Clamp input so exponent never overflows/underflows f32.
+    let xc = select(x < -20.0f32, -20.0f32, select(x > 20.0f32, 20.0f32, x));
+    let t = -xc * core::f32::consts::LOG2_E;
+    let k = f32::floor(t);
+    let f = t - k; // in [0, 1)
+    let exp_bits = ((k as i32) + 127i32) << 23i32;
+    let p2 = f32::reinterpret(exp_bits as u32);
+    // Degree-4 minimax approximation of 2^f on [0, 1)
+    let poly = 1.0f32
+        + f * (core::f32::consts::LN_2
+            + f * (0.2402265f32 + f * (0.0555041f32 + f * 0.0096181f32)));
+    let exp_neg = p2 * poly;
+    x / (1.0f32 + exp_neg)
+}
+
+/// Fused dot product of 8 `E2M1` nibbles packed in `w_word` against 8 activations (`x0`, `x1`).
+#[cube]
+pub fn dot_mxfp4_word(
+    w_word: u32,
+    x0: Vector<f32, Const<4>>,
+    x1: Vector<f32, Const<4>>,
+) -> f32 {
+    let mut acc = 0.0f32;
+    acc += e2m1_nibble_to_f32_cube(w_word) * x0.extract(0usize);
+    acc += e2m1_nibble_to_f32_cube(w_word >> 4u32) * x0.extract(1usize);
+    acc += e2m1_nibble_to_f32_cube(w_word >> 8u32) * x0.extract(2usize);
+    acc += e2m1_nibble_to_f32_cube(w_word >> 12u32) * x0.extract(3usize);
+    acc += e2m1_nibble_to_f32_cube(w_word >> 16u32) * x1.extract(0usize);
+    acc += e2m1_nibble_to_f32_cube(w_word >> 20u32) * x1.extract(1usize);
+    acc += e2m1_nibble_to_f32_cube(w_word >> 24u32) * x1.extract(2usize);
+    acc += e2m1_nibble_to_f32_cube(w_word >> 28u32) * x1.extract(3usize);
+    acc
+}
+
+/// Fused dot product of 4 `E4M3FN` bytes packed in `w_word` against 4 activations (`xv`).
+#[cube]
+pub fn dot_mxfp8_word(w_word: u32, xv: Vector<f32, Const<4>>) -> f32 {
+    let mut acc = 0.0f32;
+    acc += e4m3_byte_to_f32_cube(w_word) * xv.extract(0usize);
+    acc += e4m3_byte_to_f32_cube(w_word >> 8u32) * xv.extract(1usize);
+    acc += e4m3_byte_to_f32_cube(w_word >> 16u32) * xv.extract(2usize);
+    acc += e4m3_byte_to_f32_cube(w_word >> 24u32) * xv.extract(3usize);
+    acc
+}

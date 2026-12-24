@@ -100,26 +100,48 @@ pub fn probe_system(bench_io: bool) -> SystemProbe {
     let logical_threads = sys.cpus().len();
     let simd_features = detect_cpu_simd();
 
-    let (seq_mb_s, rand_mb_s) = if bench_io {
+    let (bench_path, seq_mb_s, rand_mb_s) = if bench_io {
         bench_temp_io()
     } else {
-        (None, None)
+        (None, None, None)
     };
 
     let storage: Vec<StorageInfo> = match Disks::new_with_refreshed_list() {
-        Ok(disks) => disks
-            .iter()
-            .enumerate()
-            .map(|(i, d)| StorageInfo {
-                name: d.name().to_string_lossy().into_owned(),
-                mount_point: d.mount_point().to_string_lossy().into_owned(),
-                kind: format!("{:?}", d.kind()),
-                total_bytes: d.total_space(),
-                available_bytes: d.available_space(),
-                seq_read_mb_s: if i == 0 { seq_mb_s } else { None },
-                rand_4k_read_mb_s: if i == 0 { rand_mb_s } else { None },
-            })
-            .collect(),
+        Ok(disks) => {
+            let matched_idx = bench_path.as_deref().and_then(|bp| {
+                let bp_norm = strip_verbatim_prefix(&bp.to_string_lossy()).to_ascii_lowercase();
+                disks
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, d)| {
+                        let mp = d.mount_point().to_string_lossy().to_ascii_lowercase();
+                        if !mp.is_empty() && bp_norm.starts_with(&mp) {
+                            Some((i, mp.len()))
+                        } else {
+                            None
+                        }
+                    })
+                    .max_by_key(|&(_, len)| len)
+                    .map(|(i, _)| i)
+            });
+
+            disks
+                .iter()
+                .enumerate()
+                .map(|(i, d)| {
+                    let is_matched = matched_idx == Some(i);
+                    StorageInfo {
+                        name: d.name().to_string_lossy().into_owned(),
+                        mount_point: d.mount_point().to_string_lossy().into_owned(),
+                        kind: format!("{:?}", d.kind()),
+                        total_bytes: d.total_space(),
+                        available_bytes: d.available_space(),
+                        seq_read_mb_s: if is_matched { seq_mb_s } else { None },
+                        rand_4k_read_mb_s: if is_matched { rand_mb_s } else { None },
+                    }
+                })
+                .collect()
+        }
         Err(_) => Vec::new(),
     };
 
@@ -352,22 +374,27 @@ fn detect_cpu_simd() -> Vec<String> {
     feats
 }
 
-fn bench_temp_io() -> (Option<f64>, Option<f64>) {
+fn strip_verbatim_prefix(path: &str) -> &str {
+    path.strip_prefix(r"\\?\").unwrap_or(path)
+}
+
+fn bench_temp_io() -> (Option<std::path::PathBuf>, Option<f64>, Option<f64>) {
     let dir = match tempfile::tempdir() {
         Ok(d) => d,
-        Err(_) => return (None, None),
+        Err(_) => return (None, None, None),
     };
+    let canon_dir = std::fs::canonicalize(dir.path()).ok();
     let path = dir.path().join("cria_io_bench.tmp");
     let size_bytes = 32 * 1024 * 1024usize;
     let buf = vec![0x5Au8; 1024 * 1024];
     {
         let mut f = match File::create(&path) {
             Ok(f) => f,
-            Err(_) => return (None, None),
+            Err(_) => return (canon_dir, None, None),
         };
         for _ in 0..32 {
             if f.write_all(&buf).is_err() {
-                return (None, None);
+                return (canon_dir, None, None);
             }
         }
         let _ = f.sync_all();
@@ -375,7 +402,7 @@ fn bench_temp_io() -> (Option<f64>, Option<f64>) {
 
     let mut f = match OpenOptions::new().read(true).open(&path) {
         Ok(f) => f,
-        Err(_) => return (None, None),
+        Err(_) => return (canon_dir, None, None),
     };
 
     // Sequential read benchmark
@@ -407,5 +434,5 @@ fn bench_temp_io() -> (Option<f64>, Option<f64>) {
     let rand_secs = t1.elapsed().as_secs_f64().max(1e-6);
     let rand_mb_s = (rand_bytes as f64 / (1024.0 * 1024.0)) / rand_secs;
 
-    (Some(seq_mb_s), Some(rand_mb_s))
+    (canon_dir, Some(seq_mb_s), Some(rand_mb_s))
 }

@@ -5,6 +5,7 @@ members = [
     "crates/cria-ocp",
     "crates/cria-planner",
     "crates/cria-kernels",
+    "crates/cria-runtime",
     "crates/cria-cli",
 ]
 
@@ -20,6 +21,7 @@ cria-recipes = { path = "crates/cria-recipes" }
 cria-ocp = { path = "crates/cria-ocp" }
 cria-planner = { path = "crates/cria-planner" }
 cria-kernels = { path = "crates/cria-kernels" }
+cria-runtime = { path = "crates/cria-runtime" }
 
 # Pinned CubeCL & CubeK (no runtime features enabled in workspace default)
 cubecl = { version = "=0.11.4", default-features = false }

@@ -1,12 +1,24 @@
-//! `cria` CLI entrypoint for v0.1 (`probe`, `pack`, `inspect`, `plan`).
+//! `cria` CLI entrypoint (`probe`, `pack`, `inspect`, `plan`, `bench`, `run`).
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use cria_kernels::{BackendKind, quant_scheme_for};
-use cria_ocp::{OcpBundle, PackOptions, open_source, pack_bundle};
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
+use cria_kernels::{
+    launch_gemv_mxfp4, launch_gemv_mxfp8, launch_grouped_moe_down_reduce_mxfp4,
+    launch_grouped_moe_gate_up_swiglu_mxfp4,
+};
+use cria_ocp::{OcpBundle, PackOptions, open_source, pack_bundle, quantize_tensor};
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
+use cria_ocp::dequantize_tensor;
 use cria_planner::{MemoryTopology, PlanRequest, build_plan, probe_system};
-use cria_recipes::{HardwareRecipe, ModelRecipe, QuantRecipe};
+use cria_recipes::{HardwareRecipe, ModelRecipe, QuantFormat, QuantRecipe};
+use cria_runtime::{Qwen4State, ReferenceEngine, top1_argmax};
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
+use cria_runtime::{GpuEngine, kl_divergence};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
 
 #[derive(Parser)]
 #[command(
@@ -77,6 +89,39 @@ enum Commands {
         slots: usize,
         #[arg(long)]
         json: bool,
+    },
+    /// Run a forward-pass decode loop on a packed `.cria` bundle.
+    Run {
+        #[arg(long)]
+        bundle: PathBuf,
+        /// Comma-separated prompt token IDs (e.g. `1,42,7,19`).
+        #[arg(long, default_value = "1,42,7,19")]
+        prompt_tokens: String,
+        #[arg(long, default_value_t = 8)]
+        max_tokens: usize,
+        /// Execution backend: `vulkan`, `cuda`, or `reference`.
+        #[arg(long, default_value = "vulkan")]
+        backend: String,
+        /// Optional BF16 Safetensors checkpoint to verify KL-divergence & top-1 parity against.
+        #[arg(long)]
+        verify_parity: Option<PathBuf>,
+    },
+    /// Standalone bandwidth & throughput microbenchmarks.
+    Bench {
+        /// Operation: `gemv-mxfp4`, `gemv-mxfp8`, `grouped-moe`, or `pack`.
+        #[arg(long, default_value = "gemv-mxfp4")]
+        op: String,
+        /// Backend: `vulkan` or `cuda`.
+        #[arg(long, default_value = "vulkan")]
+        backend: String,
+        #[arg(long, default_value_t = 32768)]
+        m: usize,
+        #[arg(long, default_value_t = 16384)]
+        k: usize,
+        #[arg(long, default_value_t = 20)]
+        iters: usize,
+        #[arg(long, default_value_t = 5)]
+        warmup: usize,
     },
 }
 
@@ -329,8 +374,454 @@ fn main() -> Result<()> {
                 }
             }
         }
+        Commands::Run {
+            bundle,
+            prompt_tokens,
+            max_tokens,
+            backend,
+            verify_parity,
+        } => {
+            let prompt: Vec<u32> = prompt_tokens
+                .split(',')
+                .map(|s| s.trim().parse::<u32>())
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .context("invalid --prompt-tokens CSV")?;
+            let ocp = Arc::new(OcpBundle::open(&bundle)?);
+            let model = ocp.manifest.model_recipe.clone();
+            let mut state = Qwen4State::new(&model);
+
+            if backend == "reference" {
+                let src = open_source(verify_parity.as_deref().unwrap_or(&bundle))?;
+                let eng = ReferenceEngine::from_source(model, src.as_ref())?;
+                let mut generated = Vec::new();
+                let mut last_logits = Vec::new();
+                for &tok in &prompt {
+                    last_logits = eng.forward_token(tok, &mut state)?;
+                }
+                for _ in 0..max_tokens {
+                    let next = top1_argmax(&last_logits) as u32;
+                    generated.push(next);
+                    last_logits = eng.forward_token(next, &mut state)?;
+                }
+                println!("Generated tokens (reference): {generated:?}");
+                return Ok(());
+            }
+
+            #[cfg(any(feature = "vulkan", feature = "cuda"))]
+            {
+                let client = open_cubecl_client(&backend)?;
+                let eng = GpuEngine::load_single(Arc::clone(&ocp), client)?;
+                println!(
+                    "Loaded {} on backend={backend} | stages={} | gpu_ple_bytes={}",
+                    model.meta.id,
+                    eng.stage_count(),
+                    eng.gpu_ple_bytes()
+                );
+
+                let mut last_logits = Vec::new();
+                for &tok in &prompt {
+                    last_logits = eng.forward_token(tok, &mut state)?;
+                }
+                let mut generated = Vec::new();
+                for _ in 0..max_tokens {
+                    let next = top1_argmax(&last_logits) as u32;
+                    generated.push(next);
+                    last_logits = eng.forward_token(next, &mut state)?;
+                }
+                println!("Generated tokens ({backend}): {generated:?}");
+
+                if let Some(ref_path) = verify_parity {
+                    let src = open_source(&ref_path)?;
+                    let ref_eng = ReferenceEngine::from_source(model.clone(), src.as_ref())?;
+                    let mut ref_state = Qwen4State::new(&model);
+                    let mut gpu_state = Qwen4State::new(&model);
+                    let mut max_kl = 0.0f32;
+                    let mut agree = 0usize;
+                    let mut ref_logits = Vec::new();
+                    let mut gpu_logits = Vec::new();
+                    for &tok in &prompt {
+                        ref_logits = ref_eng.forward_token(tok, &mut ref_state)?;
+                        gpu_logits = eng.forward_token(tok, &mut gpu_state)?;
+                        max_kl = max_kl.max(kl_divergence(&ref_logits, &gpu_logits));
+                        if top1_argmax(&ref_logits) == top1_argmax(&gpu_logits) {
+                            agree += 1;
+                        }
+                    }
+                    let _ = (ref_logits, gpu_logits);
+                    println!(
+                        "Parity vs {}: max_KL={max_kl:.5} | top1_agree={agree}/{}",
+                        ref_path.display(),
+                        prompt.len()
+                    );
+                }
+            }
+            #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
+            {
+                let _ = (ocp, state, max_tokens, verify_parity);
+                bail!("rebuild cria-cli with `--features vulkan` or `--features cuda` to run on GPU");
+            }
+        }
+        Commands::Bench {
+            op,
+            backend,
+            m,
+            k,
+            iters,
+            warmup,
+        } => {
+            if op == "pack" {
+                bench_pack(m, k, iters)?;
+                return Ok(());
+            }
+            #[cfg(any(feature = "vulkan", feature = "cuda"))]
+            {
+                if op == "grouped-moe" {
+                    bench_grouped_moe(&backend, iters, warmup)?;
+                } else {
+                    bench_gpu_gemv(&op, &backend, m, k, iters, warmup)?;
+                }
+            }
+            #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
+            {
+                let _ = (backend, m, k, iters, warmup);
+                bail!("rebuild cria-cli with `--features vulkan` or `--features cuda` to run GPU benchmarks");
+            }
+        }
     }
     Ok(())
+}
+
+fn bench_pack(m: usize, k: usize, iters: usize) -> Result<()> {
+    let cols = k.min(4096);
+    let rows = m.min(16384);
+    let numel = rows * cols;
+    let src: Vec<f32> = (0..numel)
+        .map(|i| ((i as f32) * 0.0137).sin() * 0.7)
+        .collect();
+    let input_bytes = (numel * 2) as u64; // BF16 equivalent input size
+
+    // Warmup
+    let _ = quantize_tensor(&src, &[rows, cols], QuantFormat::Mxfp4E2m1)?;
+
+    let t0 = Instant::now();
+    for _ in 0..iters.max(1) {
+        let _ = quantize_tensor(&src, &[rows, cols], QuantFormat::Mxfp4E2m1)?;
+    }
+    let elapsed = t0.elapsed().as_secs_f64().max(1e-6);
+    let gb_s = ((input_bytes as f64) * (iters.max(1) as f64)) / (elapsed * 1e9);
+    println!(
+        "Bench pack (MXFP4, {rows}x{cols}, BF16-equiv input): {:.2} GB/s ({iters} iters in {:.3}s)",
+        gb_s, elapsed
+    );
+    Ok(())
+}
+
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
+fn open_cubecl_client(backend: &str) -> Result<cubecl::client::Client> {
+    match backend {
+        #[cfg(feature = "vulkan")]
+        "vulkan" => Ok(cubecl::Device::Wgpu(
+            cubecl::device::WgpuDevice::new(cubecl::device::WgpuDeviceKind::DiscreteGpu(0))
+                .on(cubecl::device::WgpuBackend::Vulkan),
+        )
+        .client()),
+        #[cfg(feature = "cuda")]
+        "cuda" => Ok(cubecl::Device::Cuda(cubecl::device::CudaDevice::new(0)).client()),
+        other => bail!("backend '{other}' is not enabled in this build (compiled: {:?})", compiled_backends()),
+    }
+}
+
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
+fn bench_gpu_gemv(
+    op: &str,
+    backend: &str,
+    m: usize,
+    k: usize,
+    iters: usize,
+    warmup: usize,
+) -> Result<()> {
+    let client = open_cubecl_client(backend)?;
+    let fmt = match op {
+        "gemv-mxfp4" => QuantFormat::Mxfp4E2m1,
+        "gemv-mxfp8" => QuantFormat::Mxfp8E4m3,
+        other => bail!("unknown bench op '{other}' (expected gemv-mxfp4, gemv-mxfp8, or pack)"),
+    };
+
+    // Synthesize random-like weights and quantize using cria-ocp
+    let mut w_f32 = vec![0.0f32; m * k];
+    for (i, slot) in w_f32.iter_mut().enumerate() {
+        let h = (i as u64).wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *slot = (((h >> 40) as f32) / (1u64 << 24) as f32 - 0.5) * 1.2;
+    }
+    let qt = quantize_tensor(&w_f32, &[m, k], fmt)?;
+    let x: Vec<f32> = (0..k).map(|i| ((i as f32) * 0.031).cos()).collect();
+
+    // Spot-check correctness on row 0 and row m/2 against CPU dequantized dot
+    let dq = dequantize_tensor(
+        &qt.data,
+        &qt.scales,
+        qt.tensor_scale,
+        &[m, k],
+        &qt.padded_shape,
+        fmt,
+    )?;
+
+    let w_data_h = upload_u32_padded(&client, &qt.data);
+    let w_scales_h = upload_u32_padded(&client, &qt.scales);
+    let x_h = client.create_from_slice(bytemuck::cast_slice(&x));
+    let out_h = client.empty(m * 4);
+
+    let launch_once = || match fmt {
+        QuantFormat::Mxfp4E2m1 => launch_gemv_mxfp4(
+            &client,
+            w_data_h.clone(),
+            w_scales_h.clone(),
+            x_h.clone(),
+            out_h.clone(),
+            m,
+            k,
+            1,
+        ),
+        QuantFormat::Mxfp8E4m3 => launch_gemv_mxfp8(
+            &client,
+            w_data_h.clone(),
+            w_scales_h.clone(),
+            x_h.clone(),
+            out_h.clone(),
+            m,
+            k,
+            1,
+        ),
+        _ => unreachable!(),
+    };
+
+    // Correctness check
+    launch_once();
+    let out_bytes = client
+        .read_one(out_h.clone())
+        .map_err(|e| anyhow::anyhow!("read_one failed: {e:?}"))?;
+    let gpu_out = bytemuck::cast_slice::<u8, f32>(&out_bytes);
+    let mut max_err = 0.0f32;
+    for r in [0, 1, m / 3, m / 2, m - 1] {
+        let mut cpu_dot = 0.0f32;
+        for j in 0..k {
+            cpu_dot += dq[r * k + j] * x[j];
+        }
+        max_err = max_err.max((gpu_out[r] - cpu_dot).abs());
+    }
+    if max_err > 1e-2 {
+        bail!("{op} correctness check failed on {backend}: max_err={max_err}");
+    }
+
+    // Warmup + timed loop
+    for _ in 0..warmup {
+        launch_once();
+    }
+    pollster::block_on(client.sync()).map_err(|e| anyhow::anyhow!("sync failed: {e:?}"))?;
+
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        launch_once();
+    }
+    pollster::block_on(client.sync()).map_err(|e| anyhow::anyhow!("sync failed: {e:?}"))?;
+    let elapsed = t0.elapsed().as_secs_f64().max(1e-9);
+
+    let total_bytes = (qt.data.len() + qt.scales.len() + k * 4 + m * 4) as f64;
+    let gb_s = (total_bytes * (iters as f64)) / (elapsed * 1e9);
+    let pct_4090 = (gb_s / 1008.0) * 100.0;
+    println!(
+        "Bench {op} [{backend}] {m}x{k} ({:.1} MB tensor): {:.1} GB/s ({:.1}% of 1008 GB/s peak) | max_err={max_err:.5} | {iters} iters in {:.4}s",
+        total_bytes / 1e6,
+        gb_s,
+        pct_4090,
+        elapsed
+    );
+    Ok(())
+}
+
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
+fn bench_grouped_moe(backend: &str, iters: usize, warmup: usize) -> Result<()> {
+    let client = open_cubecl_client(backend)?;
+    // Qwen4-35B-A3B MoE layer dimensions
+    let num_experts = 256usize;
+    let top_k = 8usize;
+    let hidden = 2048usize;
+    let moe_inter = 512usize;
+
+    let synth = |seed: usize, len: usize| -> Vec<f32> {
+        (0..len)
+            .map(|i| {
+                let h = (i as u64)
+                    .wrapping_add(seed as u64 * 1_000_003)
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (((h >> 40) as f32) / (1u64 << 24) as f32 - 0.5) * 0.6
+            })
+            .collect()
+    };
+
+    let gate_qt = quantize_tensor(
+        &synth(1, num_experts * moe_inter * hidden),
+        &[num_experts * moe_inter, hidden],
+        QuantFormat::Mxfp4E2m1,
+    )?;
+    let up_qt = quantize_tensor(
+        &synth(2, num_experts * moe_inter * hidden),
+        &[num_experts * moe_inter, hidden],
+        QuantFormat::Mxfp4E2m1,
+    )?;
+    let down_qt = quantize_tensor(
+        &synth(3, num_experts * hidden * moe_inter),
+        &[num_experts * hidden, moe_inter],
+        QuantFormat::Mxfp4E2m1,
+    )?;
+
+    let x = synth(4, hidden);
+    let expert_ids: Vec<u32> = vec![3, 17, 42, 88, 127, 165, 201, 250];
+    let expert_weights: Vec<f32> = vec![0.125; top_k];
+
+    let x_h = client.create_from_slice(bytemuck::cast_slice(&x));
+    let ids_h = client.create_from_slice(bytemuck::cast_slice(&expert_ids));
+    let wts_h = client.create_from_slice(bytemuck::cast_slice(&expert_weights));
+    let gd_h = upload_u32_padded(&client, &gate_qt.data);
+    let gs_h = upload_u32_padded(&client, &gate_qt.scales);
+    let ud_h = upload_u32_padded(&client, &up_qt.data);
+    let us_h = upload_u32_padded(&client, &up_qt.scales);
+    let dd_h = upload_u32_padded(&client, &down_qt.data);
+    let ds_h = upload_u32_padded(&client, &down_qt.scales);
+    let act_h = client.empty(top_k * moe_inter * 4);
+    let out_h = client.empty(hidden * 4);
+
+    let launch_once = || {
+        launch_grouped_moe_gate_up_swiglu_mxfp4(
+            &client,
+            x_h.clone(),
+            ids_h.clone(),
+            gd_h.clone(),
+            gs_h.clone(),
+            ud_h.clone(),
+            us_h.clone(),
+            act_h.clone(),
+            num_experts,
+            moe_inter,
+            hidden,
+            top_k,
+        );
+        launch_grouped_moe_down_reduce_mxfp4(
+            &client,
+            act_h.clone(),
+            ids_h.clone(),
+            wts_h.clone(),
+            dd_h.clone(),
+            ds_h.clone(),
+            out_h.clone(),
+            num_experts,
+            hidden,
+            moe_inter,
+            top_k,
+        );
+    };
+
+    // Correctness check against CPU dequant reference
+    launch_once();
+    let out_bytes = client
+        .read_one(out_h.clone())
+        .map_err(|e| anyhow::anyhow!("read_one failed: {e:?}"))?;
+    let gpu_out = bytemuck::cast_slice::<u8, f32>(&out_bytes);
+
+    let gate_dq = dequantize_tensor(
+        &gate_qt.data,
+        &gate_qt.scales,
+        gate_qt.tensor_scale,
+        &[num_experts * moe_inter, hidden],
+        &gate_qt.padded_shape,
+        QuantFormat::Mxfp4E2m1,
+    )?;
+    let up_dq = dequantize_tensor(
+        &up_qt.data,
+        &up_qt.scales,
+        up_qt.tensor_scale,
+        &[num_experts * moe_inter, hidden],
+        &up_qt.padded_shape,
+        QuantFormat::Mxfp4E2m1,
+    )?;
+    let down_dq = dequantize_tensor(
+        &down_qt.data,
+        &down_qt.scales,
+        down_qt.tensor_scale,
+        &[num_experts * hidden, moe_inter],
+        &down_qt.padded_shape,
+        QuantFormat::Mxfp4E2m1,
+    )?;
+    let mut cpu_out = vec![0.0f32; hidden];
+    for (&eid, &ew) in expert_ids.iter().zip(expert_weights.iter()) {
+        let e = eid as usize;
+        let mut act = vec![0.0f32; moe_inter];
+        for r in 0..moe_inter {
+            let base = (e * moe_inter + r) * hidden;
+            let mut g = 0.0f32;
+            let mut u = 0.0f32;
+            for j in 0..hidden {
+                g += gate_dq[base + j] * x[j];
+                u += up_dq[base + j] * x[j];
+            }
+            act[r] = (g / (1.0 + (-g).exp())) * u;
+        }
+        for r in 0..hidden {
+            let base = (e * hidden + r) * moe_inter;
+            let mut d = 0.0f32;
+            for j in 0..moe_inter {
+                d += down_dq[base + j] * act[j];
+            }
+            cpu_out[r] += ew * d;
+        }
+    }
+    let max_err = gpu_out
+        .iter()
+        .zip(cpu_out.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    if max_err > 1e-3 {
+        bail!("grouped-moe correctness check failed on {backend}: max_err={max_err}");
+    }
+
+    for _ in 0..warmup {
+        launch_once();
+    }
+    pollster::block_on(client.sync()).map_err(|e| anyhow::anyhow!("sync failed: {e:?}"))?;
+
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        launch_once();
+    }
+    pollster::block_on(client.sync()).map_err(|e| anyhow::anyhow!("sync failed: {e:?}"))?;
+    let elapsed = t0.elapsed().as_secs_f64().max(1e-9);
+    let us_per_layer = (elapsed / iters as f64) * 1e6;
+
+    // Active weight bytes read per layer (top_k experts * 3 matrices * 4.25 bpp)
+    let bytes_per_expert = (3 * moe_inter * hidden) as f64 * (4.25 / 8.0);
+    let active_bytes = bytes_per_expert * (top_k as f64);
+    let gb_s = (active_bytes * iters as f64) / (elapsed * 1e9);
+    println!(
+        "Bench grouped-moe [{backend}] E={num_experts} top_k={top_k} H={hidden} I={moe_inter} ({:.1} MB active): {us_per_layer:.1} us/layer | {:.1} GB/s ({:.1}% of 1008 GB/s peak) | max_err={max_err:.6}",
+        active_bytes / 1e6,
+        gb_s,
+        (gb_s / 1008.0) * 100.0
+    );
+    Ok(())
+}
+
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
+fn upload_u32_padded(client: &cubecl::client::Client, bytes: &[u8]) -> cubecl::server::Handle {
+    let rem = bytes.len() % 4;
+    if rem == 0 {
+        client.create_from_slice(bytes)
+    } else {
+        let mut padded = Vec::with_capacity(bytes.len() + (4 - rem));
+        padded.extend_from_slice(bytes);
+        padded.resize(bytes.len() + (4 - rem), 0);
+        client.create_from_slice(&padded)
+    }
 }
 
 fn compiled_backends() -> Vec<BackendKind> {

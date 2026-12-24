@@ -1,6 +1,6 @@
 [package]
 name = "cria-kernels"
-description = "Write-once CubeCL (=0.11.4) + CubeK (=0.3.1) kernel trait boundary and QuantScheme bridge (zero runtime features)."
+description = "Write-once CubeCL (=0.11.4) + CubeK (=0.3.1) fused MXFP4/MXFP8 kernels, grouped MoE dispatch, zero-copy PLE lookup, and CollectiveTransport (zero runtime features)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,7 +11,10 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+bytemuck = { workspace = true }
+cria-ocp = { workspace = true }
 cria-recipes = { workspace = true }
 cubecl = { workspace = true, features = ["std", "stdlib"] }
 cubek = { workspace = true, features = ["std", "matmul", "quantization", "attention", "reduce"] }
+half = { workspace = true }
 thiserror = { workspace = true }
