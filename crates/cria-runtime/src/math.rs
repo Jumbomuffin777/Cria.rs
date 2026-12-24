@@ -279,8 +279,8 @@ pub fn qsa_attention_step(
     v_in: &[f32],
     q_norm_w: Option<&[f32]>,
     k_norm_w: Option<&[f32]>,
-    indexer_q: &[f32],
-    indexer_k: &[f32],
+    indexer_q: Option<&[f32]>,
+    indexer_k: Option<&[f32]>,
     eps: f32,
     state: &mut QsaLayerState,
 ) -> Vec<f32> {
@@ -310,39 +310,42 @@ pub fn qsa_attention_step(
 
     state.k_cache.extend_from_slice(&k);
     state.v_cache.extend_from_slice(v_in);
-    state.indexer_k_cache.extend_from_slice(indexer_k);
+    if let Some(ik) = indexer_k {
+        state.indexer_k_cache.extend_from_slice(ik);
+    }
 
     let seq_len = pos + 1;
     let bs = state.block_size;
     let num_blocks = seq_len.div_ceil(bs);
 
-    // Sparse block selection via QSA indexer (select all blocks when num_blocks <= top_k_blocks).
-    let selected_tokens: Vec<usize> = if num_blocks <= state.top_k_blocks {
-        (0..seq_len).collect()
-    } else {
-        let mut block_scores = Vec::with_capacity(num_blocks);
-        for blk in 0..num_blocks {
-            let t_start = blk * bs;
-            let t_end = (t_start + bs).min(seq_len);
-            let mut mean_dot = 0.0f32;
-            for t in t_start..t_end {
-                let ik = &state.indexer_k_cache[t * hd..(t + 1) * hd];
-                for j in 0..hd {
-                    mean_dot += indexer_q[j] * ik[j];
+    // Sparse block selection via QSA indexer (select all blocks when dense or num_blocks <= top_k_blocks).
+    let selected_tokens: Vec<usize> = match indexer_q {
+        Some(iq) if num_blocks > state.top_k_blocks && !state.indexer_k_cache.is_empty() => {
+            let mut block_scores = Vec::with_capacity(num_blocks);
+            for blk in 0..num_blocks {
+                let t_start = blk * bs;
+                let t_end = (t_start + bs).min(seq_len);
+                let mut mean_dot = 0.0f32;
+                for t in t_start..t_end {
+                    let ik = &state.indexer_k_cache[t * hd..(t + 1) * hd];
+                    for j in 0..hd {
+                        mean_dot += iq[j] * ik[j];
+                    }
                 }
+                block_scores.push((blk, mean_dot / ((t_end - t_start) as f32)));
             }
-            block_scores.push((blk, mean_dot / ((t_end - t_start) as f32)));
+            block_scores.sort_by(|a, b| b.1.total_cmp(&a.1));
+            block_scores.truncate(state.top_k_blocks);
+            let mut toks = Vec::new();
+            for (blk, _) in block_scores {
+                let t_start = blk * bs;
+                let t_end = (t_start + bs).min(seq_len);
+                toks.extend(t_start..t_end);
+            }
+            toks.sort_unstable();
+            toks
         }
-        block_scores.sort_by(|a, b| b.1.total_cmp(&a.1));
-        block_scores.truncate(state.top_k_blocks);
-        let mut toks = Vec::new();
-        for (blk, _) in block_scores {
-            let t_start = blk * bs;
-            let t_end = (t_start + bs).min(seq_len);
-            toks.extend(t_start..t_end);
-        }
-        toks.sort_unstable();
-        toks
+        _ => (0..seq_len).collect(),
     };
 
     let kv_group = nh / nkv;

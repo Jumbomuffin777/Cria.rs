@@ -4,11 +4,13 @@
 //! (such as `cria-cli`) select concrete runtimes (`cuda`, `vulkan`, `hip`, `metal-native`, `cpu`).
 
 pub mod collective;
+pub mod cpu_simd;
 pub mod launch;
 pub mod ops;
 pub mod ple;
 
 pub use collective::*;
+pub use cpu_simd::*;
 pub use launch::*;
 pub use ple::*;
 

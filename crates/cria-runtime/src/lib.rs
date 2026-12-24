@@ -1,14 +1,26 @@
-//! `cria-runtime`: Qwen4 execution engine (`ReferenceEngine`, `GpuEngine`, and `MultiGpuEngine`).
+//! `cria-runtime`: Qwen4/Qwen3 execution engine (`ReferenceEngine`, `GpuEngine`),
+//! 3-tier adaptive expert cache, paged KV cache, Radix prefix tree, multi-agent slots,
+//! and real Hugging Face `tokenizers 1.0` + Jinja2 chat template support.
 
+pub mod expert_cache;
 pub mod gpu_engine;
 pub mod math;
+pub mod paged_kv;
+pub mod radix;
 pub mod reference;
+pub mod slots;
 pub mod state;
+pub mod tokenizer;
 
+pub use expert_cache::*;
 pub use gpu_engine::*;
 pub use math::*;
+pub use paged_kv::*;
+pub use radix::*;
 pub use reference::*;
+pub use slots::*;
 pub use state::*;
+pub use tokenizer::*;
 
 use thiserror::Error;
 

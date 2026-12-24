@@ -1,0 +1,490 @@
+//! v0.3 Verification Suite:
+//! 1. Native CPU SIMD (AVX2+FMA / NEON / optional AVX-512) MXFP4/MXFP8 exact parity.
+//! 2. 3-Tier Expert Hierarchy (VRAM ↔ RAM CPU-SIMD ↔ Async NVMe) under tight VRAM/RAM caps.
+//! 3. 8-Slot Radix-Tree Prefix Cache (QSA Paged KV + O(1) DeltaNet snapshots + PLE history):
+//!    - >= 90% warm-slot KV reuse, > 5× aggregate prefill compute reduction
+//!    - Bit-exact logits (`max_abs_diff < 1e-5`) vs cold uncached single-slot execution
+//!    - Zero page leaks on cancel / drain
+//!    - KV quantization formats (`Fp16`, `Fp8E4m3`, `Int8`) exact warm==cold parity
+//! 4. Real Hugging Face `tokenizer.json` (`tokenizers = "1.0"`) + Jinja2 chat template E2E.
+
+use cria_kernels::{
+    cpu_moe_expert_ffn_mxfp4, detect_cpu_simd_isa, dot_mxfp4_row_scalar, dot_mxfp8_row_scalar,
+    matvec_mxfp4_cpu, matvec_mxfp8_cpu,
+};
+use cria_ocp::{dequantize_tensor, quantize_tensor};
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
+use cria_ocp::{OcpBundle, PackOptions, open_source, pack_bundle};
+use cria_recipes::QuantFormat;
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
+use cria_recipes::{ModelRecipe, QuantRecipe};
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
+use cria_runtime::{
+    ChatMessage, CriaTokenizer, GpuEngine, KvCacheFormat, Qwen4State, SlotManager,
+    TieredExpertConfig, kl_divergence, top1_argmax,
+};
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
+use half::bf16;
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
+use safetensors::tensor::{Dtype, TensorView};
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
+use std::path::{Path, PathBuf};
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
+use std::sync::Arc;
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
+use tempfile::TempDir;
+
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+}
+
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
+fn synthetic_values(seed: usize, len: usize) -> Vec<f32> {
+    (0..len)
+        .map(|i| {
+            let t = (i.wrapping_add(seed * 97)) as f32;
+            ((t * 0.137).sin() * 0.35 + (t * 0.043).cos() * 0.2) * 0.5
+        })
+        .collect()
+}
+
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
+fn build_tiny_qwen4_bundle(tmp: &TempDir) -> (ModelRecipe, Arc<OcpBundle>) {
+    let root = repo_root();
+    let model = ModelRecipe::from_file(root.join("recipes/models/qwen4-tiny-fixture.toml")).unwrap();
+    let quant =
+        QuantRecipe::from_file(root.join("recipes/quants/mxfp4-moe-mxfp8-attn.toml")).unwrap();
+    let st_path = tmp.path().join("model.safetensors");
+    let specs = model.expected_tensor_specs();
+    let mut raw_bytes: Vec<(String, Vec<usize>, Vec<u8>)> = Vec::with_capacity(specs.len());
+    for (idx, spec) in specs.iter().enumerate() {
+        let mut vals = synthetic_values(idx + 1, spec.numel());
+        if spec.name == "lm_head.weight" {
+            let cols = spec.cols();
+            for row in 0..spec.rows() {
+                if row % 17 == 0 {
+                    let boost = 2.0 + (row % 5) as f32 * 0.4;
+                    for c in 0..cols {
+                        vals[row * cols + c] *= boost;
+                    }
+                }
+            }
+        }
+        let bf16_vals: Vec<bf16> = vals.iter().map(|&v| bf16::from_f32(v)).collect();
+        let bytes = bytemuck::cast_slice(&bf16_vals).to_vec();
+        raw_bytes.push((spec.name.clone(), spec.shape.clone(), bytes));
+    }
+    let views: Vec<(&str, TensorView<'_>)> = raw_bytes
+        .iter()
+        .map(|(name, shape, bytes)| {
+            (
+                name.as_str(),
+                TensorView::new(Dtype::BF16, shape.clone(), bytes).unwrap(),
+            )
+        })
+        .collect();
+    safetensors::tensor::serialize_to_file(views, None, &st_path).unwrap();
+
+    let bundle_dir = tmp.path().join("qwen4.cria");
+    let src = open_source(&st_path).unwrap();
+    pack_bundle(src.as_ref(), &model, &quant, &bundle_dir, PackOptions::default()).unwrap();
+    (model, Arc::new(OcpBundle::open(&bundle_dir).unwrap()))
+}
+
+#[test]
+fn cpu_simd_mxfp4_and_mxfp8_exact_parity() {
+    let isa = detect_cpu_simd_isa();
+    eprintln!("Detected CPU SIMD ISA: {}", isa.as_str());
+
+    let (m, k) = (96usize, 256usize);
+    let w: Vec<f32> = (0..m * k)
+        .map(|i| ((i as f32) * 0.097).sin() * 0.85)
+        .collect();
+    let x: Vec<f32> = (0..k).map(|i| ((i as f32) * 0.173).cos() * 0.7).collect();
+
+    // MXFP4
+    let qt4 = quantize_tensor(&w, &[m, k], QuantFormat::Mxfp4E2m1).unwrap();
+    let mut out4 = vec![0.0f32; m];
+    matvec_mxfp4_cpu(&qt4.data, &qt4.scales, &x, m, k, &mut out4);
+    let mut max_err4 = 0.0f32;
+    for (r, &v) in out4.iter().enumerate() {
+        let ref_v = dot_mxfp4_row_scalar(
+            &qt4.data[r * (k / 2)..(r + 1) * (k / 2)],
+            &qt4.scales[r * (k / 32)..(r + 1) * (k / 32)],
+            &x,
+        );
+        max_err4 = max_err4.max((v - ref_v).abs());
+    }
+    assert!(max_err4 < 1e-5, "MXFP4 SIMD err={max_err4}");
+
+    // MXFP8
+    let qt8 = quantize_tensor(&w, &[m, k], QuantFormat::Mxfp8E4m3).unwrap();
+    let mut out8 = vec![0.0f32; m];
+    matvec_mxfp8_cpu(&qt8.data, &qt8.scales, &x, m, k, &mut out8);
+    let mut max_err8 = 0.0f32;
+    for (r, &v) in out8.iter().enumerate() {
+        let ref_v = dot_mxfp8_row_scalar(
+            &qt8.data[r * k..(r + 1) * k],
+            &qt8.scales[r * (k / 32)..(r + 1) * (k / 32)],
+            &x,
+        );
+        max_err8 = max_err8.max((v - ref_v).abs());
+    }
+    assert!(max_err8 < 1e-5, "MXFP8 SIMD err={max_err8}");
+
+    // Full CPU MoE expert FFN
+    let (h, mi) = (128usize, 64usize);
+    let gw = quantize_tensor(
+        &(0..mi * h).map(|i| ((i as f32) * 0.03).sin()).collect::<Vec<_>>(),
+        &[mi, h],
+        QuantFormat::Mxfp4E2m1,
+    )
+    .unwrap();
+    let uw = quantize_tensor(
+        &(0..mi * h).map(|i| ((i as f32) * 0.05).cos()).collect::<Vec<_>>(),
+        &[mi, h],
+        QuantFormat::Mxfp4E2m1,
+    )
+    .unwrap();
+    let dw = quantize_tensor(
+        &(0..h * mi).map(|i| ((i as f32) * 0.07).sin()).collect::<Vec<_>>(),
+        &[h, mi],
+        QuantFormat::Mxfp4E2m1,
+    )
+    .unwrap();
+    let xh: Vec<f32> = (0..h).map(|i| ((i as f32) * 0.11).cos()).collect();
+    let mut acc = vec![0.0f32; h];
+    cpu_moe_expert_ffn_mxfp4(
+        &xh, &gw.data, &gw.scales, &uw.data, &uw.scales, &dw.data, &dw.scales, h, mi, 0.5, &mut acc,
+    );
+    let gd = dequantize_tensor(&gw.data, &gw.scales, None, &[mi, h], &gw.padded_shape, QuantFormat::Mxfp4E2m1).unwrap();
+    let ud = dequantize_tensor(&uw.data, &uw.scales, None, &[mi, h], &uw.padded_shape, QuantFormat::Mxfp4E2m1).unwrap();
+    let dd = dequantize_tensor(&dw.data, &dw.scales, None, &[h, mi], &dw.padded_shape, QuantFormat::Mxfp4E2m1).unwrap();
+    let act: Vec<f32> = (0..mi)
+        .map(|r| {
+            let g: f32 = (0..h).map(|j| gd[r * h + j] * xh[j]).sum();
+            let u: f32 = (0..h).map(|j| ud[r * h + j] * xh[j]).sum();
+            (g / (1.0 + (-g).exp())) * u
+        })
+        .collect();
+    let (max_moe_err, max_rel_err) = (0..h)
+        .map(|r| {
+            let expected: f32 = 0.5 * (0..mi).map(|j| dd[r * mi + j] * act[j]).sum::<f32>();
+            let abs = (acc[r] - expected).abs();
+            let rel = abs / expected.abs().max(1.0);
+            (abs, rel)
+        })
+        .fold((0.0f32, 0.0f32), |(ma, mr), (a, r)| (ma.max(a), mr.max(r)));
+    assert!(
+        max_rel_err < 1e-4,
+        "CPU MoE FFN abs_err={max_moe_err} rel_err={max_rel_err}"
+    );
+}
+
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
+fn run_tiered_expert_test(backend_name: &str, client: cubecl::client::Client) {
+    let tmp = TempDir::new().unwrap();
+    let (model, ocp) = build_tiny_qwen4_bundle(&tmp);
+
+    let full_eng = GpuEngine::load_single(Arc::clone(&ocp), client.clone()).unwrap();
+    let tiered_cfg = TieredExpertConfig {
+        max_vram_experts_per_layer: Some(2),
+        max_ram_experts_per_layer: Some(2),
+        promotion_threshold: 2,
+        prefetch_lookahead: 1,
+    };
+    let tiered_eng = GpuEngine::load_single_with_config(ocp, client, tiered_cfg).unwrap();
+
+    let mut full_state = Qwen4State::new(&model);
+    let mut tiered_state = Qwen4State::new(&model);
+    let seq: Vec<u32> = (0..32).map(|i| [1u32, 42, 7, 19][i % 4]).collect();
+
+    let mut max_kl = 0.0f32;
+    let mut max_diff = 0.0f32;
+    for &tok in &seq {
+        let lf = full_eng.forward_token(tok, &mut full_state).unwrap();
+        let lt = tiered_eng.forward_token(tok, &mut tiered_state).unwrap();
+        max_kl = max_kl.max(kl_divergence(&lf, &lt));
+        let d = lf
+            .iter()
+            .zip(lt.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        max_diff = max_diff.max(d);
+    }
+
+    let tel = tiered_eng.expert_telemetry();
+    for (vram, ram) in tiered_eng.layer_expert_counts() {
+        assert!(vram <= 2, "VRAM cap exceeded: {vram}");
+        assert!(ram <= 2, "RAM cap exceeded: {ram}");
+    }
+    eprintln!(
+        "[{backend_name}] 3-tier experts: T1={} T2_cpu={} prefetch={} T3_miss={} promos={} evicts={} hit_rate={:.1}% max_KL={max_kl:.6} max_diff={max_diff:.6}",
+        tel.tier1_hits,
+        tel.tier2_cpu_hits,
+        tel.prefetch_hits,
+        tel.tier3_nvme_misses,
+        tel.promotions,
+        tel.evictions,
+        tel.hot_hit_rate() * 100.0
+    );
+    assert!(tel.promotions > 0, "expected adaptive Tier-2 -> Tier-1 promotions");
+    assert!(tel.tier1_hits > 0, "expected Tier-1 VRAM hits");
+    assert!(
+        tel.tier2_cpu_hits + tel.tier3_nvme_misses > 0,
+        "expected Tier-2/Tier-3 execution"
+    );
+    assert!(max_kl < 0.001, "3-tier KL too high: {max_kl}");
+    assert!(max_diff < 1e-4, "3-tier max_diff too high: {max_diff}");
+}
+
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
+fn run_radix_8_slots_test(backend_name: &str, client: cubecl::client::Client) {
+    let tmp = TempDir::new().unwrap();
+    let (model, ocp) = build_tiny_qwen4_bundle(&tmp);
+    let eng = GpuEngine::load_single(ocp, client).unwrap();
+
+    // 256-token shared prefix (16 pages of page_size=16) + 8 distinct 16-token suffixes
+    let shared_prefix: Vec<u32> = (0..256).map(|i| ((i * 7 + 3) % 120) as u32).collect();
+    let mut prompts = Vec::with_capacity(8);
+    for s in 0..8usize {
+        let mut p = shared_prefix.clone();
+        for j in 0..16u32 {
+            p.push(((s as u32 * 13 + j * 5 + 1) % 120) + 1);
+        }
+        prompts.push(p);
+    }
+
+    // Ground-truth cold single-slot execution (uncached contiguous Qwen4State)
+    let mut cold_logits = Vec::with_capacity(8);
+    let mut cold_gen = Vec::with_capacity(8);
+    for p in &prompts {
+        let mut st = Qwen4State::new(&model);
+        let mut last = Vec::new();
+        for &tok in p {
+            last = eng.forward_token(tok, &mut st).unwrap();
+        }
+        let mut generated = Vec::new();
+        for _ in 0..4 {
+            let next = top1_argmax(&last) as u32;
+            generated.push(next);
+            last = eng.forward_token(next, &mut st).unwrap();
+        }
+        cold_logits.push(last);
+        cold_gen.push(generated);
+    }
+
+    // 8 concurrent slots sharing the Radix-Tree Prefix Cache
+    let mut mgr = SlotManager::new(&eng, 8, 16, 2048, KvCacheFormat::F32Exact, 1);
+    for p in &prompts {
+        mgr.submit_prompt(p.clone(), 4, None, Vec::new()).unwrap();
+    }
+    let outs = mgr.run_to_completion(&eng).unwrap();
+    let metrics = mgr.metrics();
+
+    eprintln!(
+        "[{backend_name}] 8-slot radix KV: reused={} computed={} agg_reuse={:.1}% warm_reuse={:.1}% prefill_reduction={:.2}x pages_alloc={} shared={}",
+        metrics.prefix_tokens_reused,
+        metrics.prefix_tokens_computed,
+        metrics.kv_reuse_ratio * 100.0,
+        metrics.warm_kv_reuse_ratio * 100.0,
+        metrics.prefill_compute_reduction,
+        metrics.pages_allocated,
+        metrics.pages_shared
+    );
+
+    assert!(
+        metrics.warm_kv_reuse_ratio >= 0.90,
+        "warm KV reuse ratio too low: {}",
+        metrics.warm_kv_reuse_ratio
+    );
+    assert!(
+        metrics.prefill_compute_reduction > 5.0,
+        "prefill compute reduction too low: {}",
+        metrics.prefill_compute_reduction
+    );
+    assert!(metrics.pages_shared > 0, "expected shared physical KV pages");
+
+    let mut worst_diff = 0.0f32;
+    for (i, out) in outs.iter().enumerate() {
+        assert_eq!(out.generated_tokens, cold_gen[i], "slot {i} token mismatch");
+        let d = out
+            .last_logits
+            .iter()
+            .zip(cold_logits[i].iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        worst_diff = worst_diff.max(d);
+    }
+    eprintln!("[{backend_name}] 8-slot bit-exactness worst_diff={worst_diff:.8}");
+    assert!(
+        worst_diff < 1e-5,
+        "8-slot radix logits diverged from cold prefill: {worst_diff}"
+    );
+
+    // Zero page leaks check
+    mgr.drain_and_clear();
+    assert_eq!(
+        mgr.kv_pool.allocated_pages(),
+        0,
+        "leaked KV pages after drain_and_clear"
+    );
+
+    // Also verify quantized KV formats (`Fp16`, `Fp8E4m3`, `Int8`) work cleanly and match warm==cold
+    for fmt in [KvCacheFormat::Fp16, KvCacheFormat::Fp8E4m3, KvCacheFormat::Int8] {
+        let mut qmgr = SlotManager::new(&eng, 2, 16, 256, fmt, 1);
+        qmgr.submit_prompt(prompts[0][..48].to_vec(), 2, None, Vec::new())
+            .unwrap();
+        qmgr.submit_prompt(prompts[0][..48].to_vec(), 2, None, Vec::new())
+            .unwrap();
+        let qouts = qmgr.run_to_completion(&eng).unwrap();
+        assert_eq!(qouts[0].generated_tokens, qouts[1].generated_tokens);
+        qmgr.drain_and_clear();
+        assert_eq!(qmgr.kv_pool.allocated_pages(), 0);
+    }
+}
+
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
+fn run_hf_tokenizer_e2e_test(backend_name: &str, client: cubecl::client::Client) {
+    let tmp = TempDir::new().unwrap();
+    let (model, ocp) = build_tiny_qwen4_bundle(&tmp);
+    let eng = GpuEngine::load_single(ocp, client).unwrap();
+
+    // Minimal real Hugging Face v1.0 WordLevel tokenizer.json + tokenizer_config.json
+    let tok_json = r#"{
+  "version": "1.0",
+  "truncation": null,
+  "padding": null,
+  "added_tokens": [
+    {"id": 0, "content": "<|endoftext|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+    {"id": 1, "content": "<|im_start|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+    {"id": 2, "content": "<|im_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+    {"id": 3, "content": "<think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+    {"id": 4, "content": "</think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+  ],
+  "normalizer": null,
+  "pre_tokenizer": {"type": "Whitespace"},
+  "post_processor": null,
+  "decoder": {"type": "WordPiece", "prefix": "\u0023\u0023", "cleanup": true},
+  "model": {
+    "type": "WordLevel",
+    "vocab": {
+      "<|endoftext|>": 0,
+      "<|im_start|>": 1,
+      "<|im_end|>": 2,
+      "<think>": 3,
+      "</think>": 4,
+      "system": 5,
+      "user": 6,
+      "assistant": 7,
+      "Hello": 8,
+      "world": 9,
+      "from": 10,
+      "cria": 11,
+      "Rust": 12
+    },
+    "unk_token": "<|endoftext|>"
+  }
+}"#;
+    let cfg_json = r#"{
+  "eos_token": "<|im_end|>",
+  "bos_token": "<|endoftext|>",
+  "chat_template": "{% for message in messages %}<|im_start|>{{ message.role }}\n{{ message.content }}<|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}"
+}"#;
+
+    let tok_dir = tmp.path().join("tok");
+    std::fs::create_dir_all(&tok_dir).unwrap();
+    std::fs::write(tok_dir.join("tokenizer.json"), tok_json).unwrap();
+    std::fs::write(tok_dir.join("tokenizer_config.json"), cfg_json).unwrap();
+
+    let tok = CriaTokenizer::from_dir(&tok_dir).unwrap();
+    let rendered = tok.apply_chat_template(
+        &[
+            ChatMessage {
+                role: "system".into(),
+                content: "Rust".into(),
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: "Hello world from cria".into(),
+            },
+        ],
+        true,
+        false,
+    );
+    assert!(rendered.contains("<|im_start|>system\nRust<|im_end|>"));
+    assert!(rendered.contains("<|im_start|>assistant\n"));
+
+    let ids = tok.encode(&rendered).unwrap();
+    assert!(!ids.is_empty());
+    let roundtrip = tok.decode(&ids, true).unwrap();
+    assert!(roundtrip.contains("Hello"), "roundtrip={roundtrip}");
+
+    let mut state = Qwen4State::new(&model);
+    let mut logits = Vec::new();
+    for &id in &ids {
+        logits = eng.forward_token(id, &mut state).unwrap();
+    }
+    let next = (top1_argmax(&logits) as u32) % 13;
+    let decoded = tok.decode(&[next], false).unwrap();
+    eprintln!("[{backend_name}] tokenizer E2E: prompt_ids={} next_id={next} decoded={decoded:?}", ids.len());
+    assert!(!decoded.is_empty());
+    assert!(tok.eos_token_ids().contains(&2));
+}
+
+#[cfg(feature = "vulkan")]
+#[test]
+fn tiered_expert_hierarchy_constrained_budget_vulkan() {
+    let client = cubecl::Device::Wgpu(
+        cubecl::device::WgpuDevice::new(cubecl::device::WgpuDeviceKind::DiscreteGpu(0))
+            .on(cubecl::device::WgpuBackend::Vulkan),
+    )
+    .client();
+    run_tiered_expert_test("vulkan", client);
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn tiered_expert_hierarchy_constrained_budget_cuda() {
+    let client = cubecl::Device::Cuda(cubecl::device::CudaDevice::new(0)).client();
+    run_tiered_expert_test("cuda", client);
+}
+
+#[cfg(feature = "vulkan")]
+#[test]
+fn radix_prefix_8_slots_bit_exact_and_reuse_vulkan() {
+    let client = cubecl::Device::Wgpu(
+        cubecl::device::WgpuDevice::new(cubecl::device::WgpuDeviceKind::DiscreteGpu(0))
+            .on(cubecl::device::WgpuBackend::Vulkan),
+    )
+    .client();
+    run_radix_8_slots_test("vulkan", client);
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn radix_prefix_8_slots_bit_exact_and_reuse_cuda() {
+    let client = cubecl::Device::Cuda(cubecl::device::CudaDevice::new(0)).client();
+    run_radix_8_slots_test("cuda", client);
+}
+
+#[cfg(feature = "vulkan")]
+#[test]
+fn hf_tokenizer_and_chat_template_e2e_vulkan() {
+    let client = cubecl::Device::Wgpu(
+        cubecl::device::WgpuDevice::new(cubecl::device::WgpuDeviceKind::DiscreteGpu(0))
+            .on(cubecl::device::WgpuBackend::Vulkan),
+    )
+    .client();
+    run_hf_tokenizer_e2e_test("vulkan", client);
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn hf_tokenizer_and_chat_template_e2e_cuda() {
+    let client = cubecl::Device::Cuda(cubecl::device::CudaDevice::new(0)).client();
+    run_hf_tokenizer_e2e_test("cuda", client);
+}

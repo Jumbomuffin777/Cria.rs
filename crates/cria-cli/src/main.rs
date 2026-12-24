@@ -2,7 +2,10 @@
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use cria_kernels::{BackendKind, quant_scheme_for};
+use cria_kernels::{
+    BackendKind, detect_cpu_simd_isa, dot_mxfp4_row_scalar, dot_mxfp8_row_scalar,
+    matvec_mxfp4_cpu, matvec_mxfp8_cpu, quant_scheme_for,
+};
 #[cfg(any(feature = "vulkan", feature = "cuda"))]
 use cria_kernels::{
     launch_gemv_mxfp4, launch_gemv_mxfp8, launch_grouped_moe_down_reduce_mxfp4,
@@ -13,9 +16,11 @@ use cria_ocp::{OcpBundle, PackOptions, open_source, pack_bundle, quantize_tensor
 use cria_ocp::dequantize_tensor;
 use cria_planner::{MemoryTopology, PlanRequest, build_plan, probe_system};
 use cria_recipes::{HardwareRecipe, ModelRecipe, QuantFormat, QuantRecipe};
-use cria_runtime::{Qwen4State, ReferenceEngine, top1_argmax};
+use cria_runtime::{
+    ChatMessage, CriaTokenizer, Qwen4State, ReferenceEngine, top1_argmax,
+};
 #[cfg(any(feature = "vulkan", feature = "cuda"))]
-use cria_runtime::{GpuEngine, kl_divergence};
+use cria_runtime::{GpuEngine, KvCacheFormat, SlotManager, TieredExpertConfig, kl_divergence};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -58,6 +63,9 @@ enum Commands {
         /// Verify SHA-256 digests of every shard after packing.
         #[arg(long, default_value_t = true)]
         verify: bool,
+        /// Skip copying `tokenizer.json` / `tokenizer_config.json` from the input directory.
+        #[arg(long, default_value_t = false)]
+        no_copy_tokenizer: bool,
     },
     /// Inspect a packed `.cria` bundle manifest and optionally verify SHA-256 digests.
     Inspect {
@@ -94,11 +102,35 @@ enum Commands {
     Run {
         #[arg(long)]
         bundle: PathBuf,
-        /// Comma-separated prompt token IDs (e.g. `1,42,7,19`).
+        /// Text prompt (requires `tokenizer.json` inside `--bundle` or via `--tokenizer`).
+        #[arg(long)]
+        prompt: Option<String>,
+        /// Optional system prompt applied with the chat template when `--prompt` is set.
+        #[arg(long)]
+        system: Option<String>,
+        /// Skip chat template formatting and tokenize `--prompt` verbatim.
+        #[arg(long, default_value_t = false)]
+        raw_prompt: bool,
+        /// Path to `tokenizer.json` (or directory containing it).
+        #[arg(long)]
+        tokenizer: Option<PathBuf>,
+        /// Comma-separated prompt token IDs (used when `--prompt` is omitted).
         #[arg(long, default_value = "1,42,7,19")]
         prompt_tokens: String,
         #[arg(long, default_value_t = 8)]
         max_tokens: usize,
+        /// Concurrent agent slots sharing a Radix-Tree Prefix Cache (`--slots N`).
+        #[arg(long, default_value_t = 1)]
+        slots: usize,
+        /// Cap Tier-1 VRAM routed experts per layer (enables 3-tier cache + CPU SIMD overflow).
+        #[arg(long)]
+        max_vram_experts: Option<usize>,
+        /// Cap Tier-2 RAM routed experts per layer.
+        #[arg(long)]
+        max_ram_experts: Option<usize>,
+        /// KV cache precision: `f32`, `fp16`, `fp8`, or `int8`.
+        #[arg(long, default_value = "f32")]
+        kv_format: String,
         /// Execution backend: `vulkan`, `cuda`, or `reference`.
         #[arg(long, default_value = "vulkan")]
         backend: String,
@@ -205,6 +237,7 @@ fn main() -> Result<()> {
             output,
             max_shard_gb,
             verify,
+            no_copy_tokenizer,
         } => {
             let model_recipe = ModelRecipe::from_file(&model)
                 .with_context(|| format!("failed to load model recipe {}", model.display()))?;
@@ -217,6 +250,14 @@ fn main() -> Result<()> {
                 verify,
             };
             let report = pack_bundle(source.as_ref(), &model_recipe, &quant_recipe, &output, opts)?;
+            if !no_copy_tokenizer && input.is_dir() {
+                for fname in ["tokenizer.json", "tokenizer_config.json", "generation_config.json"] {
+                    let src_f = input.join(fname);
+                    if src_f.exists() {
+                        std::fs::copy(&src_f, output.join(fname))?;
+                    }
+                }
+            }
             println!("Packed {} -> {}", input.display(), output.display());
             println!(
                 "  Tensors: {} | Shards: {} | Expert slices: {}",
@@ -376,16 +417,68 @@ fn main() -> Result<()> {
         }
         Commands::Run {
             bundle,
+            prompt,
+            system,
+            raw_prompt,
+            tokenizer,
             prompt_tokens,
             max_tokens,
+            slots,
+            max_vram_experts,
+            max_ram_experts,
+            kv_format,
             backend,
             verify_parity,
         } => {
-            let prompt: Vec<u32> = prompt_tokens
-                .split(',')
-                .map(|s| s.trim().parse::<u32>())
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .context("invalid --prompt-tokens CSV")?;
+            let tok_opt = if let Some(ref tp) = tokenizer {
+                if tp.is_dir() {
+                    Some(CriaTokenizer::from_dir(tp)?)
+                } else {
+                    let cfg = tp.parent().map(|d| d.join("tokenizer_config.json"));
+                    Some(CriaTokenizer::from_files(tp, cfg.as_deref())?)
+                }
+            } else if bundle.join("tokenizer.json").exists() {
+                Some(CriaTokenizer::from_dir(&bundle)?)
+            } else {
+                None
+            };
+
+            let prompt_ids: Vec<u32> = if let Some(ref text) = prompt {
+                let tok = tok_opt.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "--prompt requires tokenizer.json inside {} or passed via --tokenizer",
+                        bundle.display()
+                    )
+                })?;
+                let formatted = if raw_prompt {
+                    text.clone()
+                } else {
+                    let mut msgs = Vec::new();
+                    if let Some(ref sys) = system {
+                        msgs.push(ChatMessage {
+                            role: "system".into(),
+                            content: sys.clone(),
+                        });
+                    }
+                    msgs.push(ChatMessage {
+                        role: "user".into(),
+                        content: text.clone(),
+                    });
+                    tok.apply_chat_template(&msgs, true, false)
+                };
+                tok.encode(&formatted)?
+            } else {
+                prompt_tokens
+                    .split(',')
+                    .map(|s| s.trim().parse::<u32>())
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .context("invalid --prompt-tokens CSV")?
+            };
+            let eos_ids = tok_opt
+                .as_ref()
+                .map(CriaTokenizer::eos_token_ids)
+                .unwrap_or_default();
+
             let ocp = Arc::new(OcpBundle::open(&bundle)?);
             let model = ocp.manifest.model_recipe.clone();
             let mut state = Qwen4State::new(&model);
@@ -395,40 +488,120 @@ fn main() -> Result<()> {
                 let eng = ReferenceEngine::from_source(model, src.as_ref())?;
                 let mut generated = Vec::new();
                 let mut last_logits = Vec::new();
-                for &tok in &prompt {
+                for &tok in &prompt_ids {
                     last_logits = eng.forward_token(tok, &mut state)?;
                 }
                 for _ in 0..max_tokens {
                     let next = top1_argmax(&last_logits) as u32;
                     generated.push(next);
+                    if eos_ids.contains(&next) {
+                        break;
+                    }
                     last_logits = eng.forward_token(next, &mut state)?;
                 }
-                println!("Generated tokens (reference): {generated:?}");
+                if let Some(ref tok) = tok_opt {
+                    println!("Output (reference): {}", tok.decode(&generated, true)?);
+                } else {
+                    println!("Generated tokens (reference): {generated:?}");
+                }
                 return Ok(());
             }
 
             #[cfg(any(feature = "vulkan", feature = "cuda"))]
             {
                 let client = open_cubecl_client(&backend)?;
-                let eng = GpuEngine::load_single(Arc::clone(&ocp), client)?;
+                let tiered_cfg = TieredExpertConfig {
+                    max_vram_experts_per_layer: max_vram_experts,
+                    max_ram_experts_per_layer: max_ram_experts,
+                    ..TieredExpertConfig::default()
+                };
+                let eng = GpuEngine::load_single_with_config(Arc::clone(&ocp), client, tiered_cfg)?;
                 println!(
-                    "Loaded {} on backend={backend} | stages={} | gpu_ple_bytes={}",
+                    "Loaded {} on backend={backend} | stages={} | gpu_ple_bytes={} | prompt_tokens={}",
                     model.meta.id,
                     eng.stage_count(),
-                    eng.gpu_ple_bytes()
+                    eng.gpu_ple_bytes(),
+                    prompt_ids.len()
                 );
 
-                let mut last_logits = Vec::new();
-                for &tok in &prompt {
-                    last_logits = eng.forward_token(tok, &mut state)?;
+                if slots > 1 {
+                    let fmt = KvCacheFormat::from_cli(&kv_format)?;
+                    let max_pages = (prompt_ids.len() + max_tokens + 64) * slots;
+                    let mut mgr = SlotManager::new(&eng, slots, 16, max_pages, fmt, 1);
+                    for s in 0..slots {
+                        let mut sp = prompt_ids.clone();
+                        if s > 0 {
+                            sp.push((1000 + s) as u32);
+                        }
+                        mgr.submit_prompt(sp, max_tokens, None, eos_ids.clone())?;
+                    }
+                    let t0 = Instant::now();
+                    let outs = mgr.run_to_completion(&eng)?;
+                    let elapsed = t0.elapsed().as_secs_f64().max(1e-9);
+                    let m = mgr.metrics();
+                    println!(
+                        "Multi-slot ({slots} slots, kv={kv_format}) done in {:.2}s | reuse={:.1}% (warm={:.1}%) | prefill_reduction={:.2}x | pages_alloc={} shared={}",
+                        elapsed,
+                        m.kv_reuse_ratio * 100.0,
+                        m.warm_kv_reuse_ratio * 100.0,
+                        m.prefill_compute_reduction,
+                        m.pages_allocated,
+                        m.pages_shared
+                    );
+                    if let Some(ref tok) = tok_opt
+                        && let Some(first) = outs.first()
+                    {
+                        println!("Slot 0 output: {}", tok.decode(&first.generated_tokens, true)?);
+                    }
+                } else {
+                    let t_prefill = Instant::now();
+                    let mut last_logits = Vec::new();
+                    for &tok in &prompt_ids {
+                        last_logits = eng.forward_token(tok, &mut state)?;
+                    }
+                    let prefill_s = t_prefill.elapsed().as_secs_f64().max(1e-9);
+
+                    let t_dec = Instant::now();
+                    let mut generated = Vec::new();
+                    for _ in 0..max_tokens {
+                        let next = top1_argmax(&last_logits) as u32;
+                        generated.push(next);
+                        if eos_ids.contains(&next) {
+                            break;
+                        }
+                        last_logits = eng.forward_token(next, &mut state)?;
+                    }
+                    let dec_s = t_dec.elapsed().as_secs_f64().max(1e-9);
+
+                    if let Some(ref tok) = tok_opt {
+                        println!("Output ({backend}): {}", tok.decode(&generated, true)?);
+                    } else {
+                        println!("Generated tokens ({backend}): {generated:?}");
+                    }
+                    println!(
+                        "Timing: prefill={:.1} tok/s ({} tok in {:.2}s) | decode={:.2} tok/s ({} tok in {:.2}s)",
+                        prompt_ids.len() as f64 / prefill_s,
+                        prompt_ids.len(),
+                        prefill_s,
+                        generated.len() as f64 / dec_s,
+                        generated.len(),
+                        dec_s
+                    );
                 }
-                let mut generated = Vec::new();
-                for _ in 0..max_tokens {
-                    let next = top1_argmax(&last_logits) as u32;
-                    generated.push(next);
-                    last_logits = eng.forward_token(next, &mut state)?;
+
+                if max_vram_experts.is_some() {
+                    let tel = eng.expert_telemetry();
+                    println!(
+                        "Expert cache: T1_hits={} T2_cpu_hits={} prefetch_hits={} T3_misses={} promos={} evicts={} hot_hit_rate={:.1}%",
+                        tel.tier1_hits,
+                        tel.tier2_cpu_hits,
+                        tel.prefetch_hits,
+                        tel.tier3_nvme_misses,
+                        tel.promotions,
+                        tel.evictions,
+                        tel.hot_hit_rate() * 100.0
+                    );
                 }
-                println!("Generated tokens ({backend}): {generated:?}");
 
                 if let Some(ref_path) = verify_parity {
                     let src = open_source(&ref_path)?;
@@ -437,27 +610,24 @@ fn main() -> Result<()> {
                     let mut gpu_state = Qwen4State::new(&model);
                     let mut max_kl = 0.0f32;
                     let mut agree = 0usize;
-                    let mut ref_logits = Vec::new();
-                    let mut gpu_logits = Vec::new();
-                    for &tok in &prompt {
-                        ref_logits = ref_eng.forward_token(tok, &mut ref_state)?;
-                        gpu_logits = eng.forward_token(tok, &mut gpu_state)?;
+                    for &tok in &prompt_ids {
+                        let ref_logits = ref_eng.forward_token(tok, &mut ref_state)?;
+                        let gpu_logits = eng.forward_token(tok, &mut gpu_state)?;
                         max_kl = max_kl.max(kl_divergence(&ref_logits, &gpu_logits));
                         if top1_argmax(&ref_logits) == top1_argmax(&gpu_logits) {
                             agree += 1;
                         }
                     }
-                    let _ = (ref_logits, gpu_logits);
                     println!(
                         "Parity vs {}: max_KL={max_kl:.5} | top1_agree={agree}/{}",
                         ref_path.display(),
-                        prompt.len()
+                        prompt_ids.len()
                     );
                 }
             }
             #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
             {
-                let _ = (ocp, state, max_tokens, verify_parity);
+                let _ = (ocp, state, max_tokens, slots, max_vram_experts, max_ram_experts, kv_format, verify_parity, eos_ids);
                 bail!("rebuild cria-cli with `--features vulkan` or `--features cuda` to run on GPU");
             }
         }
@@ -471,6 +641,10 @@ fn main() -> Result<()> {
         } => {
             if op == "pack" {
                 bench_pack(m, k, iters)?;
+                return Ok(());
+            }
+            if op == "cpu-simd-mxfp4" || op == "cpu-simd-mxfp8" {
+                bench_cpu_simd(&op, m, k, iters, warmup)?;
                 return Ok(());
             }
             #[cfg(any(feature = "vulkan", feature = "cuda"))]
@@ -488,6 +662,70 @@ fn main() -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+fn bench_cpu_simd(op: &str, m: usize, k: usize, iters: usize, warmup: usize) -> Result<()> {
+    let fmt = match op {
+        "cpu-simd-mxfp4" => QuantFormat::Mxfp4E2m1,
+        "cpu-simd-mxfp8" => QuantFormat::Mxfp8E4m3,
+        other => bail!("unknown cpu simd op '{other}'"),
+    };
+    let isa = detect_cpu_simd_isa();
+    let w_f32: Vec<f32> = (0..m * k)
+        .map(|i| {
+            let h = (i as u64)
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (((h >> 40) as f32) / (1u64 << 24) as f32 - 0.5) * 1.2
+        })
+        .collect();
+    let qt = quantize_tensor(&w_f32, &[m, k], fmt)?;
+    let x: Vec<f32> = (0..k).map(|i| ((i as f32) * 0.031).cos()).collect();
+    let mut out = vec![0.0f32; m];
+
+    let run_once = |dst: &mut [f32]| match fmt {
+        QuantFormat::Mxfp4E2m1 => matvec_mxfp4_cpu(&qt.data, &qt.scales, &x, m, k, dst),
+        QuantFormat::Mxfp8E4m3 => matvec_mxfp8_cpu(&qt.data, &qt.scales, &x, m, k, dst),
+        _ => unreachable!(),
+    };
+
+    run_once(&mut out);
+    let mut max_err = 0.0f32;
+    for r in [0, 1, m / 3, m / 2, m - 1] {
+        let ref_v = match fmt {
+            QuantFormat::Mxfp4E2m1 => dot_mxfp4_row_scalar(
+                &qt.data[r * (k / 2)..(r + 1) * (k / 2)],
+                &qt.scales[r * (k / 32)..(r + 1) * (k / 32)],
+                &x,
+            ),
+            QuantFormat::Mxfp8E4m3 => dot_mxfp8_row_scalar(
+                &qt.data[r * k..(r + 1) * k],
+                &qt.scales[r * (k / 32)..(r + 1) * (k / 32)],
+                &x,
+            ),
+            _ => unreachable!(),
+        };
+        max_err = max_err.max((out[r] - ref_v).abs());
+    }
+
+    for _ in 0..warmup {
+        run_once(&mut out);
+    }
+    let t0 = Instant::now();
+    for _ in 0..iters.max(1) {
+        run_once(&mut out);
+    }
+    let elapsed = t0.elapsed().as_secs_f64().max(1e-9);
+    let total_bytes = (qt.data.len() + qt.scales.len() + k * 4 + m * 4) as f64;
+    let gb_s = (total_bytes * (iters.max(1) as f64)) / (elapsed * 1e9);
+    println!(
+        "Bench {op} [{}] {m}x{k} ({:.1} MB tensor): {:.1} GB/s | max_err={max_err:.6} | {iters} iters in {:.4}s",
+        isa.as_str(),
+        total_bytes / 1e6,
+        gb_s,
+        elapsed
+    );
     Ok(())
 }
 
@@ -757,7 +995,7 @@ fn bench_grouped_moe(backend: &str, iters: usize, warmup: usize) -> Result<()> {
     for (&eid, &ew) in expert_ids.iter().zip(expert_weights.iter()) {
         let e = eid as usize;
         let mut act = vec![0.0f32; moe_inter];
-        for r in 0..moe_inter {
+        for (r, act_slot) in act.iter_mut().enumerate().take(moe_inter) {
             let base = (e * moe_inter + r) * hidden;
             let mut g = 0.0f32;
             let mut u = 0.0f32;
@@ -765,15 +1003,15 @@ fn bench_grouped_moe(backend: &str, iters: usize, warmup: usize) -> Result<()> {
                 g += gate_dq[base + j] * x[j];
                 u += up_dq[base + j] * x[j];
             }
-            act[r] = (g / (1.0 + (-g).exp())) * u;
+            *act_slot = (g / (1.0 + (-g).exp())) * u;
         }
-        for r in 0..hidden {
+        for (r, out_slot) in cpu_out.iter_mut().enumerate().take(hidden) {
             let base = (e * hidden + r) * moe_inter;
             let mut d = 0.0f32;
             for j in 0..moe_inter {
                 d += down_dq[base + j] * act[j];
             }
-            cpu_out[r] += ew * d;
+            *out_slot += ew * d;
         }
     }
     let max_err = gpu_out

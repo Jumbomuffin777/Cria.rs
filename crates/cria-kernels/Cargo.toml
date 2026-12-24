@@ -17,4 +17,5 @@ cria-recipes = { workspace = true }
 cubecl = { workspace = true, features = ["std", "stdlib"] }
 cubek = { workspace = true, features = ["std", "matmul", "quantization", "attention", "reduce"] }
 half = { workspace = true }
+rayon = { workspace = true }
 thiserror = { workspace = true }

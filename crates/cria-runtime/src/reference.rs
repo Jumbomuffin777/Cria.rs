@@ -205,8 +205,6 @@ impl ReferenceEngine {
                     let mut q = vec![0.0f32; q_dim];
                     let mut k = vec![0.0f32; kv_dim];
                     let mut vv = vec![0.0f32; kv_dim];
-                    let mut iq = vec![0.0f32; attn.head_dim];
-                    let mut ik = vec![0.0f32; attn.head_dim];
                     matvec_f32(
                         self.w(&format!("model.layers.{layer}.self_attn.q_proj.weight"))?,
                         &x_norm,
@@ -228,20 +226,27 @@ impl ReferenceEngine {
                         h,
                         &mut vv,
                     );
-                    matvec_f32(
-                        self.w(&format!("model.layers.{layer}.self_attn.indexer_q.weight"))?,
-                        &x_norm,
-                        attn.head_dim,
-                        h,
-                        &mut iq,
-                    );
-                    matvec_f32(
-                        self.w(&format!("model.layers.{layer}.self_attn.indexer_k.weight"))?,
-                        &x_norm,
-                        attn.head_dim,
-                        h,
-                        &mut ik,
-                    );
+                    let (iq, ik) = if attn.kind == cria_recipes::AttentionKind::Qsa {
+                        let mut iq_v = vec![0.0f32; attn.head_dim];
+                        let mut ik_v = vec![0.0f32; attn.head_dim];
+                        matvec_f32(
+                            self.w(&format!("model.layers.{layer}.self_attn.indexer_q.weight"))?,
+                            &x_norm,
+                            attn.head_dim,
+                            h,
+                            &mut iq_v,
+                        );
+                        matvec_f32(
+                            self.w(&format!("model.layers.{layer}.self_attn.indexer_k.weight"))?,
+                            &x_norm,
+                            attn.head_dim,
+                            h,
+                            &mut ik_v,
+                        );
+                        (Some(iq_v), Some(ik_v))
+                    } else {
+                        (None, None)
+                    };
                     let qn = if attn.qk_norm {
                         Some(self.w(&format!("model.layers.{layer}.self_attn.q_norm.weight"))?)
                     } else {
@@ -255,8 +260,18 @@ impl ReferenceEngine {
                     let LayerState::Qsa(ref mut ls) = state.layers[layer] else {
                         return Err(RuntimeError::Model("layer state mismatch".into()));
                     };
-                    let attn_out =
-                        qsa_attention_step(attn, &q, &k, &vv, qn, kn, &iq, &ik, eps, ls);
+                    let attn_out = qsa_attention_step(
+                        attn,
+                        &q,
+                        &k,
+                        &vv,
+                        qn,
+                        kn,
+                        iq.as_deref(),
+                        ik.as_deref(),
+                        eps,
+                        ls,
+                    );
                     let mut delta = vec![0.0f32; h];
                     matvec_f32(
                         self.w(&format!("model.layers.{layer}.self_attn.o_proj.weight"))?,
@@ -287,100 +302,153 @@ impl ReferenceEngine {
             let mut moe_in = vec![0.0f32; h];
             rmsnorm(&streams[..h], post_norm_w, eps, &mut moe_in);
 
-            let moe = self.model.moe.as_ref().expect("validated");
-            let mut router_logits = vec![0.0f32; moe.num_routed_experts];
-            matvec_f32(
-                self.w(&format!("model.layers.{layer}.mlp.gate.weight"))?,
-                &moe_in,
-                moe.num_routed_experts,
-                h,
-                &mut router_logits,
-            );
-            let (exp_ids, exp_weights) = top_k_softmax(
-                &router_logits,
-                moe.num_experts_per_tok,
-                moe.norm_topk_prob,
-            );
-
-            let mi = moe.moe_intermediate_size;
-            let mut ffn_delta = vec![0.0f32; h];
-            for (&eid, &ew) in exp_ids.iter().zip(exp_weights.iter()) {
-                let mut g = vec![0.0f32; mi];
-                let mut u = vec![0.0f32; mi];
+            let ffn_delta = if matches!(
+                kind,
+                LayerKind::DeltaNetMoe | LayerKind::QsaMoe | LayerKind::GqaMoe
+            ) {
+                let moe = self.model.moe.as_ref().expect("validated");
+                let mut router_logits = vec![0.0f32; moe.num_routed_experts];
                 matvec_f32(
-                    self.w(&format!("model.layers.{layer}.mlp.experts.{eid}.gate_proj.weight"))?,
+                    self.w(&format!("model.layers.{layer}.mlp.gate.weight"))?,
                     &moe_in,
-                    mi,
+                    moe.num_routed_experts,
+                    h,
+                    &mut router_logits,
+                );
+                let (exp_ids, exp_weights) = top_k_softmax(
+                    &router_logits,
+                    moe.num_experts_per_tok,
+                    moe.norm_topk_prob,
+                );
+
+                let mi = moe.moe_intermediate_size;
+                let mut delta = vec![0.0f32; h];
+                for (&eid, &ew) in exp_ids.iter().zip(exp_weights.iter()) {
+                    let mut g = vec![0.0f32; mi];
+                    let mut u = vec![0.0f32; mi];
+                    matvec_f32(
+                        self.w(&format!(
+                            "model.layers.{layer}.mlp.experts.{eid}.gate_proj.weight"
+                        ))?,
+                        &moe_in,
+                        mi,
+                        h,
+                        &mut g,
+                    );
+                    matvec_f32(
+                        self.w(&format!(
+                            "model.layers.{layer}.mlp.experts.{eid}.up_proj.weight"
+                        ))?,
+                        &moe_in,
+                        mi,
+                        h,
+                        &mut u,
+                    );
+                    let mut act = vec![0.0f32; mi];
+                    for i in 0..mi {
+                        act[i] = silu(g[i]) * u[i];
+                    }
+                    let mut d = vec![0.0f32; h];
+                    matvec_f32(
+                        self.w(&format!(
+                            "model.layers.{layer}.mlp.experts.{eid}.down_proj.weight"
+                        ))?,
+                        &act,
+                        h,
+                        mi,
+                        &mut d,
+                    );
+                    for i in 0..h {
+                        delta[i] += ew * d[i];
+                    }
+                }
+
+                if moe.num_shared_experts > 0 {
+                    let si = moe.shared_intermediate_size;
+                    let mut g = vec![0.0f32; si];
+                    let mut u = vec![0.0f32; si];
+                    matvec_f32(
+                        self.w(&format!(
+                            "model.layers.{layer}.mlp.shared_expert.gate_proj.weight"
+                        ))?,
+                        &moe_in,
+                        si,
+                        h,
+                        &mut g,
+                    );
+                    matvec_f32(
+                        self.w(&format!(
+                            "model.layers.{layer}.mlp.shared_expert.up_proj.weight"
+                        ))?,
+                        &moe_in,
+                        si,
+                        h,
+                        &mut u,
+                    );
+                    let mut act = vec![0.0f32; si];
+                    for i in 0..si {
+                        act[i] = silu(g[i]) * u[i];
+                    }
+                    let mut sd = vec![0.0f32; h];
+                    matvec_f32(
+                        self.w(&format!(
+                            "model.layers.{layer}.mlp.shared_expert.down_proj.weight"
+                        ))?,
+                        &act,
+                        h,
+                        si,
+                        &mut sd,
+                    );
+                    let mut sgate = [0.0f32; 1];
+                    matvec_f32(
+                        self.w(&format!("model.layers.{layer}.mlp.shared_expert_gate.weight"))?,
+                        &moe_in,
+                        1,
+                        h,
+                        &mut sgate,
+                    );
+                    let sg = sigmoid(sgate[0]);
+                    for i in 0..h {
+                        delta[i] += sg * sd[i];
+                    }
+                }
+                delta
+            } else {
+                let inter = self
+                    .model
+                    .dimensions
+                    .intermediate_size
+                    .expect("dense layer requires intermediate_size");
+                let mut g = vec![0.0f32; inter];
+                let mut u = vec![0.0f32; inter];
+                matvec_f32(
+                    self.w(&format!("model.layers.{layer}.mlp.gate_proj.weight"))?,
+                    &moe_in,
+                    inter,
                     h,
                     &mut g,
                 );
                 matvec_f32(
-                    self.w(&format!("model.layers.{layer}.mlp.experts.{eid}.up_proj.weight"))?,
+                    self.w(&format!("model.layers.{layer}.mlp.up_proj.weight"))?,
                     &moe_in,
-                    mi,
+                    inter,
                     h,
                     &mut u,
                 );
-                let mut act = vec![0.0f32; mi];
-                for i in 0..mi {
+                let mut act = vec![0.0f32; inter];
+                for i in 0..inter {
                     act[i] = silu(g[i]) * u[i];
                 }
                 let mut d = vec![0.0f32; h];
                 matvec_f32(
-                    self.w(&format!("model.layers.{layer}.mlp.experts.{eid}.down_proj.weight"))?,
+                    self.w(&format!("model.layers.{layer}.mlp.down_proj.weight"))?,
                     &act,
                     h,
-                    mi,
+                    inter,
                     &mut d,
                 );
-                for i in 0..h {
-                    ffn_delta[i] += ew * d[i];
-                }
-            }
-
-            if moe.num_shared_experts > 0 {
-                let si = moe.shared_intermediate_size;
-                let mut g = vec![0.0f32; si];
-                let mut u = vec![0.0f32; si];
-                matvec_f32(
-                    self.w(&format!("model.layers.{layer}.mlp.shared_expert.gate_proj.weight"))?,
-                    &moe_in,
-                    si,
-                    h,
-                    &mut g,
-                );
-                matvec_f32(
-                    self.w(&format!("model.layers.{layer}.mlp.shared_expert.up_proj.weight"))?,
-                    &moe_in,
-                    si,
-                    h,
-                    &mut u,
-                );
-                let mut act = vec![0.0f32; si];
-                for i in 0..si {
-                    act[i] = silu(g[i]) * u[i];
-                }
-                let mut sd = vec![0.0f32; h];
-                matvec_f32(
-                    self.w(&format!("model.layers.{layer}.mlp.shared_expert.down_proj.weight"))?,
-                    &act,
-                    h,
-                    si,
-                    &mut sd,
-                );
-                let mut sgate = [0.0f32; 1];
-                matvec_f32(
-                    self.w(&format!("model.layers.{layer}.mlp.shared_expert_gate.weight"))?,
-                    &moe_in,
-                    1,
-                    h,
-                    &mut sgate,
-                );
-                let sg = sigmoid(sgate[0]);
-                for i in 0..h {
-                    ffn_delta[i] += sg * sd[i];
-                }
-            }
+                d
+            };
 
             if let Some(ref mix) = res_mix {
                 gated_multi_branch_update(&mut streams, branches, h, mix, &ffn_delta);

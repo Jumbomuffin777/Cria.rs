@@ -17,5 +17,11 @@ cria-ocp = { workspace = true }
 cria-recipes = { workspace = true }
 cubecl = { workspace = true, features = ["std", "stdlib"] }
 half = { workspace = true }
+minijinja = { workspace = true }
+parking_lot = { workspace = true }
 rayon = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
+tokenizers = { workspace = true }
+tracing = { workspace = true }

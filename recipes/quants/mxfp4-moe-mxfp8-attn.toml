@@ -22,6 +22,7 @@ match = [
     "*conv1d*",
     "*A_log*",
     "*dt_bias*",
+    "*bias*",
 ]
 format = "bf16"
 tier_hint = "vram"
@@ -46,9 +47,17 @@ hadamard_block = 0
 tier_hint = "adaptive_hot"
 pack_layout = "expert_grouped"
 
-# 4. Attention (QSA/GQA), Gated DeltaNet, shared experts, and MTP heads -> OCP MXFP8 (k=32, UE8M0)
+# 4. Attention (QSA/GQA), Gated DeltaNet, shared experts, dense FFN, and MTP heads -> OCP MXFP8 (k=32, UE8M0)
 [[rules]]
-match = ["*.self_attn.*", "*.linear_attn.*", "*.shared_expert*", "mtp.*"]
+match = [
+    "*.self_attn.*",
+    "*.linear_attn.*",
+    "*.shared_expert*",
+    "*.mlp.gate_proj*",
+    "*.mlp.up_proj*",
+    "*.mlp.down_proj*",
+    "mtp.*",
+]
 format = "mxfp8_e4m3"
 block_size = 32
 scale_dtype = "ue8m0"

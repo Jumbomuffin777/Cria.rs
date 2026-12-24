@@ -42,6 +42,8 @@ globset = "0.4"
 half = { version = "2.7", features = ["bytemuck", "serde"] }
 hex = "0.4"
 memmap2 = "0.9"
+minijinja = "3.1"
+parking_lot = "0.13"
 pollster = "0.4"
 rayon = "1.12"
 safetensors = "0.8"
@@ -51,6 +53,7 @@ sha2 = "0.10"
 sysinfo = "0.40"
 tempfile = "3.27"
 thiserror = "2"
+tokenizers = { version = "1.0", features = ["regex"] }
 toml = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

@@ -1,0 +1,64 @@
+schema_version = 1
+
+[meta]
+id = "qwen3-0.6b"
+family = "qwen3"
+display_name = "Qwen3-0.6B"
+
+[dimensions]
+vocab_size = 151936
+hidden_size = 1024
+num_layers = 28
+intermediate_size = 3072
+rms_norm_eps = 1e-6
+tie_word_embeddings = true
+max_position_embeddings = 40960
+
+[residual]
+kind = "standard"
+branches = 1
+bottleneck_rank = 0
+
+[layer_pattern]
+repeat = ["gqa_dense"]
+
+[attention]
+kind = "gqa"
+num_heads = 16
+num_kv_heads = 8
+head_dim = 128
+qk_norm = true
+rope_theta = 1000000.0
+rope_style = "neox"
+
+[ple]
+enabled = false
+inject_layer = 0
+ngram_orders = []
+table_entries = 0
+embed_dim = 0
+table_dtype = "fp8_e4m3"
+tier_hint = "vram"
+
+[mtp]
+enabled = false
+num_draft_heads = 0
+prefix = "mtp.{head}"
+
+[tensor_map]
+embed = "model.embed_tokens.weight"
+final_norm = "model.norm.weight"
+input_norm = "model.layers.{layer}.input_layernorm.weight"
+post_attn_norm = "model.layers.{layer}.post_attention_layernorm.weight"
+attn_q = "model.layers.{layer}.self_attn.q_proj.weight"
+attn_k = "model.layers.{layer}.self_attn.k_proj.weight"
+attn_v = "model.layers.{layer}.self_attn.v_proj.weight"
+attn_o = "model.layers.{layer}.self_attn.o_proj.weight"
+attn_q_norm = "model.layers.{layer}.self_attn.q_norm.weight"
+attn_k_norm = "model.layers.{layer}.self_attn.k_norm.weight"
+
+[chat]
+template = "chatml"
+tool_call_format = "hermes_json"
+stop_tokens = ["<|im_end|>", "<|endoftext|>"]
+reasoning_tags = ["<think>", "</think>"]

@@ -22,6 +22,10 @@ path = "../../tests/qwen4_fixture_e2e.rs"
 name = "qwen4_v02_parity"
 path = "../../tests/qwen4_v02_parity.rs"
 
+[[test]]
+name = "qwen4_v03_tiers_and_slots"
+path = "../../tests/qwen4_v03_tiers_and_slots.rs"
+
 [features]
 default = []
 vulkan = ["dep:cubecl", "cubecl/vulkan"]
