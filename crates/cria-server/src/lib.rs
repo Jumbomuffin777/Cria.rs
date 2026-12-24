@@ -166,7 +166,9 @@ impl Server {
         for (name, _) in given.filter(|(name, _)| !harmless.contains(&name.as_str())) {
             let mut unknown = self.unknown.lock().unwrap_or_else(PoisonError::into_inner);
             if unknown.len() < 100 && unknown.insert(name.clone()) {
-                tracing::warn!("requests contain '{name}', which has no effect here");
+                // The name comes from outside, so it must not be able to write lines of its own.
+                let name: String = name.chars().take(40).collect();
+                tracing::warn!("requests contain {name:?}, which has no effect here");
             }
         }
     }

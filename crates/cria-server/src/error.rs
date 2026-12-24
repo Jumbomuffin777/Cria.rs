@@ -71,6 +71,11 @@ impl ApiError {
         Self::new(StatusCode::SERVICE_UNAVAILABLE, "api_error", message)
     }
 
+    /// Whether it helps to ask again in a moment.
+    pub fn is_busy(&self) -> bool {
+        self.kind == "overloaded_error"
+    }
+
     pub fn body(&self) -> Value {
         let mut error = json!({
             "type": self.kind,
@@ -120,7 +125,7 @@ impl From<JsonRejection> for ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let mut response = (self.status, Json(self.body())).into_response();
-        if self.kind == "overloaded_error" {
+        if self.is_busy() {
             response.headers_mut().insert(RETRY_AFTER, 1.into());
         }
         response

@@ -305,8 +305,8 @@ pub async fn messages(
     let hidden = display.is_some_and(|d| d != "summarized");
     let job = request.job(&server)?;
     let completion = server.start(job).await.map_err(|mut error| {
-        // This API has a status of its own for a server that is too busy.
-        if error.status == StatusCode::SERVICE_UNAVAILABLE {
+        // This API has a status of its own for that.
+        if error.is_busy() {
             error.status = StatusCode::from_u16(529).expect("a valid status");
         }
         error

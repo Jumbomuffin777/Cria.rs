@@ -861,6 +861,27 @@ fn a_failed_step_ends_all_requests_and_nothing_else() {
 }
 
 #[test]
+fn a_dead_engine_is_reported() {
+    let mut server = start(None, SLOW);
+    let endless = request("</think>on and ...", json!({ "stream": true })).to_string();
+    let client = server.open("POST", CHAT, &[], &endless);
+    server.wait_for("busy", |slots| {
+        slots[0]["generated_tokens"].as_u64() > Some(3)
+    });
+    assert_eq!(server.ask(CHAT, "!panic", json!({})).status, 503);
+    let (_, last) = read(client).events().pop().unwrap();
+    assert!(last.contains("the engine has stopped"), "{last}");
+    for path in ["/health", "/slots", "/metrics"] {
+        assert_eq!(server.get(path).status, 503);
+    }
+    assert_eq!(server.ask(MESSAGES, "x", json!({})).status, 503);
+    // `cria serve` waits for this and ends as well.
+    let ended = server.ended.take().unwrap();
+    let ended = async { tokio::time::timeout(Duration::from_secs(5), ended).await };
+    assert!(server.runtime.block_on(ended).is_ok());
+}
+
+#[test]
 fn stopping_ends_running_requests() {
     let mut server = start(None, SLOW);
     let endless = request("</think>on and ...", json!({ "stream": true })).to_string();

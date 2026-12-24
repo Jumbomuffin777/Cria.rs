@@ -40,10 +40,12 @@ impl Sampling {
             top_p: Option<f32>,
         }
         let path = dir.join("generation_config.json");
-        let file: File = match std::fs::read(&path) {
-            Ok(json) => serde_json::from_slice(&json)
-                .map_err(|e| RuntimeError::Model(format!("{}: {e}", path.display())))?,
-            Err(_) => File::default(),
+        let fail =
+            |e: &dyn std::fmt::Display| RuntimeError::Model(format!("{}: {e}", path.display()));
+        let file = match std::fs::read(&path) {
+            Ok(json) => serde_json::from_slice(&json).map_err(|e| fail(&e))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => File::default(),
+            Err(e) => return Err(fail(&e)),
         };
         if file.do_sample == Some(false) {
             return Ok(Self::default());

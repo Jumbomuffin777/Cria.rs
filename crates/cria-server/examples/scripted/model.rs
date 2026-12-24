@@ -1,8 +1,8 @@
 //! A stand-in for a model that says what the conversation tells it to say.
 //!
 //! The last `[[...]]` of a conversation is the answer, with control tokens written as text. An answer
-//! that ends with `...` repeats forever, and `[[!fail]]` breaks the engine. This makes every shape of
-//! an answer testable without a GPU and without luck.
+//! that ends with `...` repeats forever, `[[!fail]]` breaks one step, and `[[!panic]]` the engine. This
+//! makes every shape of an answer testable without a GPU and without luck.
 
 use cria_recipes::ModelRecipe;
 use cria_runtime::{
@@ -52,6 +52,7 @@ impl Scripted {
         if script == "!fail" {
             return Err(RuntimeError::Readback("the script says so".into()));
         }
+        assert_ne!(script, "!panic", "the script says so");
         let done = tokens.len() - start;
         let endless = script.strip_suffix("...");
         let script = self.tokenizer.encode(endless.unwrap_or(script))?;
