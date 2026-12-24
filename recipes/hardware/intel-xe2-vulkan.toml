@@ -1,0 +1,52 @@
+schema_version = 1
+
+[meta]
+id = "intel-xe2-vulkan"
+vendor = "intel"
+arch = "xe2"
+
+[backend]
+preferred = "vulkan"
+fallback = "webgpu"
+allow_ptx_escape_hatch = false
+
+[compute]
+plane_width = 16
+cooperative_matrix = true
+manual_mma = false
+native_fp8 = false
+native_fp4 = false
+scaled_mma = false
+
+[tiles.decode]
+bm = 1
+bn = 32
+bk = 128
+stages = 2
+num_planes = 8
+
+[tiles.prefill]
+bm = 64
+bn = 64
+bk = 32
+stages = 2
+num_planes = 8
+
+[memory]
+vram_reserve_mb = 768
+peak_bandwidth_gbps = 456.0
+alignment_bytes = 4096
+kv_cache_dtype = "fp16"
+
+[multi_gpu]
+parallelism_policy = "auto"
+asymmetric_weighting = "vram_proportional"
+tp_min_interconnect_gbps = 50.0
+collective_transport = "pinned_host_ring"
+expert_hot_cache_fraction = 0.60
+
+[host_tiers]
+ram_budget_fraction = 0.75
+cpu_simd_overflow = true
+nvme_direct_io = true
+nvme_prefetch_layers = 2

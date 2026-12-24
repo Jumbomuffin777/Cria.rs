@@ -1,0 +1,53 @@
+schema_version = 1
+
+[meta]
+id = "nvfp4-moe-mxfp8-attn"
+description = "Routed MoE experts in two-level NVFP4 (k=16, E4M3 block scale + F32 tensor scale, 4.50 bpp), attention & shared experts in MXFP8, PLE in FP8 (RAM/NVMe mmap)."
+
+[defaults]
+format = "bf16"
+tier_hint = "vram"
+pack_layout = "row_major"
+
+[[rules]]
+match = [
+    "*norm*",
+    "*gated_residual*",
+    "*mlp.gate.weight",
+    "*shared_expert_gate*",
+    "lm_head.weight",
+    "model.embed_tokens.weight",
+    "*vision*",
+    "*conv1d*",
+    "*A_log*",
+    "*dt_bias*",
+]
+format = "bf16"
+tier_hint = "vram"
+pack_layout = "row_major"
+
+[[rules]]
+match = ["*ple*", "*ngram*", "*engram*"]
+format = "fp8_e4m3"
+tensor_scale = "f32"
+tier_hint = "ram_or_nvme"
+pack_layout = "row_major"
+
+[[rules]]
+match = ["*.mlp.experts.*"]
+format = "nvfp4_e2m1"
+block_size = 16
+scale_dtype = "e4m3"
+tensor_scale = "f32"
+hadamard_block = 0
+tier_hint = "adaptive_hot"
+pack_layout = "expert_grouped"
+
+[[rules]]
+match = ["*.self_attn.*", "*.linear_attn.*", "*.shared_expert*", "mtp.*"]
+format = "mxfp8_e4m3"
+block_size = 32
+scale_dtype = "ue8m0"
+tensor_scale = "none"
+tier_hint = "vram"
+pack_layout = "row_major"

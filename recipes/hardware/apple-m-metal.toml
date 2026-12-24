@@ -1,0 +1,52 @@
+schema_version = 1
+
+[meta]
+id = "apple-m-metal"
+vendor = "apple"
+arch = "apple-gpu-family9"
+
+[backend]
+preferred = "metal-native"
+fallback = "vulkan"
+allow_ptx_escape_hatch = false
+
+[compute]
+plane_width = 32
+cooperative_matrix = true
+manual_mma = false
+native_fp8 = false
+native_fp4 = false
+scaled_mma = false
+
+[tiles.decode]
+bm = 1
+bn = 64
+bk = 64
+stages = 2
+num_planes = 4
+
+[tiles.prefill]
+bm = 32
+bn = 64
+bk = 32
+stages = 2
+num_planes = 4
+
+[memory]
+vram_reserve_mb = 2048
+peak_bandwidth_gbps = 400.0
+alignment_bytes = 4096
+kv_cache_dtype = "fp16"
+
+[multi_gpu]
+parallelism_policy = "auto"
+asymmetric_weighting = "vram_proportional"
+tp_min_interconnect_gbps = 50.0
+collective_transport = "pinned_host_ring"
+expert_hot_cache_fraction = 0.80
+
+[host_tiers]
+ram_budget_fraction = 0.80
+cpu_simd_overflow = false
+nvme_direct_io = false
+nvme_prefetch_layers = 1

@@ -1,0 +1,57 @@
+schema_version = 1
+
+[meta]
+id = "mxfp4-moe-mxfp8-attn"
+description = "Routed MoE experts in OCP MXFP4 (4.25 bpp), attention & shared experts in MXFP8 (8.25 bpp), PLE/n-gram tables in FP8 (RAM/NVMe mmap), sensitive scalars/routers/residuals in BF16."
+
+[defaults]
+format = "bf16"
+tier_hint = "vram"
+pack_layout = "row_major"
+
+# 1. Sensitive scalars, norms, 4-branch gated residuals, routers, embeddings, and SSM/conv params stay BF16
+[[rules]]
+match = [
+    "*norm*",
+    "*gated_residual*",
+    "*mlp.gate.weight",
+    "*shared_expert_gate*",
+    "lm_head.weight",
+    "model.embed_tokens.weight",
+    "*vision*",
+    "*conv1d*",
+    "*A_log*",
+    "*dt_bias*",
+]
+format = "bf16"
+tier_hint = "vram"
+pack_layout = "row_major"
+
+# 2. Large n-gram / PLE / Engram tables stay FP8 in RAM or NVMe via zero-copy mmap
+[[rules]]
+match = ["*ple*", "*ngram*", "*engram*"]
+format = "fp8_e4m3"
+tensor_scale = "f32"
+tier_hint = "ram_or_nvme"
+pack_layout = "row_major"
+
+# 3. Routed MoE experts -> OCP MXFP4 (k=32, UE8M0) in 4 KiB-aligned expert-grouped slices
+[[rules]]
+match = ["*.mlp.experts.*"]
+format = "mxfp4_e2m1"
+block_size = 32
+scale_dtype = "ue8m0"
+tensor_scale = "none"
+hadamard_block = 0
+tier_hint = "adaptive_hot"
+pack_layout = "expert_grouped"
+
+# 4. Attention (QSA/GQA), Gated DeltaNet, shared experts, and MTP heads -> OCP MXFP8 (k=32, UE8M0)
+[[rules]]
+match = ["*.self_attn.*", "*.linear_attn.*", "*.shared_expert*", "mtp.*"]
+format = "mxfp8_e4m3"
+block_size = 32
+scale_dtype = "ue8m0"
+tensor_scale = "none"
+tier_hint = "vram"
+pack_layout = "row_major"

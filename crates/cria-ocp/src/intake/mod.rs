@@ -1,0 +1,59 @@
+//! Universal checkpoint intake (`Safetensors` and `GGUF`).
+
+pub mod gguf;
+pub mod safetensors;
+
+pub use gguf::*;
+pub use safetensors::*;
+
+use crate::OcpError;
+use std::path::Path;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceDtype {
+    F32,
+    F16,
+    Bf16,
+    F8E4m3,
+    F8E5m2,
+    GgufQ4_0,
+    GgufQ8_0,
+    GgufQ4K,
+}
+
+#[derive(Debug, Clone)]
+pub struct SourceTensorInfo {
+    pub name: String,
+    pub shape: Vec<usize>,
+    pub dtype: SourceDtype,
+    pub byte_len: u64,
+}
+
+/// Abstract read-only source of checkpoint tensors backed by `mmap`.
+pub trait TensorSource: Send + Sync {
+    fn format_name(&self) -> &'static str;
+    fn source_path(&self) -> &str;
+    fn tensors(&self) -> &[SourceTensorInfo];
+    fn read_f32(&self, name: &str) -> Result<Vec<f32>, OcpError>;
+}
+
+/// Auto-detect and open a Safetensors file/directory or a GGUF file.
+pub fn open_source(path: impl AsRef<Path>) -> Result<Box<dyn TensorSource>, OcpError> {
+    let path = path.as_ref();
+    if path.is_dir() {
+        return Ok(Box::new(SafetensorsSource::open(path)?));
+    }
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("gguf") => Ok(Box::new(GgufSource::open(path)?)),
+        Some("safetensors") => Ok(Box::new(SafetensorsSource::open(path)?)),
+        _ => Err(OcpError::InvalidHeader(format!(
+            "cannot detect source format for {}",
+            path.display()
+        ))),
+    }
+}

@@ -1,0 +1,23 @@
+[package]
+name = "cria-planner"
+description = "Hardware prober (CUDA, Vulkan/Metal, CPU SIMD, RAM, NVMe) and asymmetric multi-GPU + 3-tier memory planner for cria.rs."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+cria-ocp = { workspace = true }
+cria-recipes = { workspace = true }
+cudarc = { workspace = true }
+pollster = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sysinfo = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+wgpu = { workspace = true }

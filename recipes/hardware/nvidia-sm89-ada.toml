@@ -1,0 +1,52 @@
+schema_version = 1
+
+[meta]
+id = "nvidia-sm89-ada"
+vendor = "nvidia"
+arch = "sm_89"
+
+[backend]
+preferred = "cuda"
+fallback = "vulkan"
+allow_ptx_escape_hatch = false
+
+[compute]
+plane_width = 32
+cooperative_matrix = true
+manual_mma = true
+native_fp8 = true
+native_fp4 = false
+scaled_mma = false
+
+[tiles.decode]
+bm = 1
+bn = 64
+bk = 128
+stages = 2
+num_planes = 4
+
+[tiles.prefill]
+bm = 64
+bn = 128
+bk = 64
+stages = 3
+num_planes = 4
+
+[memory]
+vram_reserve_mb = 768
+peak_bandwidth_gbps = 1008.0
+alignment_bytes = 4096
+kv_cache_dtype = "fp8_e4m3"
+
+[multi_gpu]
+parallelism_policy = "auto"
+asymmetric_weighting = "vram_proportional"
+tp_min_interconnect_gbps = 50.0
+collective_transport = "auto"
+expert_hot_cache_fraction = 0.65
+
+[host_tiers]
+ram_budget_fraction = 0.75
+cpu_simd_overflow = true
+nvme_direct_io = true
+nvme_prefetch_layers = 2

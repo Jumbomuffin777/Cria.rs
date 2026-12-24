@@ -1,0 +1,69 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/cria-recipes",
+    "crates/cria-ocp",
+    "crates/cria-planner",
+    "crates/cria-kernels",
+    "crates/cria-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Jumbomuffin777/cria.rs"
+
+[workspace.dependencies]
+cria-recipes = { path = "crates/cria-recipes" }
+cria-ocp = { path = "crates/cria-ocp" }
+cria-planner = { path = "crates/cria-planner" }
+cria-kernels = { path = "crates/cria-kernels" }
+
+# Pinned CubeCL & CubeK (no runtime features enabled in workspace default)
+cubecl = { version = "=0.11.4", default-features = false }
+cubek = { version = "=0.3.1", default-features = false }
+
+# Core utilities (aligned with cubecl 0.11.4 transitive versions where shared)
+anyhow = "1.0"
+bytemuck = { version = "1.25", features = ["derive"] }
+clap = { version = "4.6", features = ["derive"] }
+cudarc = { version = "0.19", default-features = false, features = [
+    "std",
+    "driver",
+    "fallback-dynamic-loading",
+    "cuda-version-from-build-system",
+    "fallback-latest",
+] }
+globset = "0.4"
+half = { version = "2.7", features = ["bytemuck", "serde"] }
+hex = "0.4"
+memmap2 = "0.9"
+pollster = "0.4"
+rayon = "1.12"
+safetensors = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+sysinfo = "0.40"
+tempfile = "3.27"
+thiserror = "2"
+toml = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+wgpu = "30"
+
+[workspace.lints.rust]
+warnings = "warn"
+
+[profile.dev.package.pliron]
+opt-level = 3
+[profile.dev.package.pliron-llvm]
+opt-level = 3
+[profile.dev.package.cubecl-opt]
+opt-level = 3
+[profile.dev.package.cubecl-llvm]
+opt-level = 3
+[profile.dev.package.naga]
+opt-level = 3

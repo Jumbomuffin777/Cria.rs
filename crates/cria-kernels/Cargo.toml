@@ -1,0 +1,17 @@
+[package]
+name = "cria-kernels"
+description = "Write-once CubeCL (=0.11.4) + CubeK (=0.3.1) kernel trait boundary and QuantScheme bridge (zero runtime features)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+cria-recipes = { workspace = true }
+cubecl = { workspace = true, features = ["std", "stdlib"] }
+cubek = { workspace = true, features = ["std", "matmul", "quantization", "attention", "reduce"] }
+thiserror = { workspace = true }

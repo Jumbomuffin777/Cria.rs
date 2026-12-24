@@ -1,0 +1,47 @@
+[package]
+name = "cria-cli"
+description = "CLI frontend for cria.rs (`cria probe`, `cria pack`, `cria inspect`, `cria plan`). Owns CubeCL backend Cargo features."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "cria"
+path = "src/main.rs"
+
+[[test]]
+name = "qwen4_fixture_e2e"
+path = "../../tests/qwen4_fixture_e2e.rs"
+
+[features]
+default = []
+vulkan = ["dep:cubecl", "cubecl/vulkan"]
+cuda = ["dep:cubecl", "cubecl/cuda"]
+cuda-cpp = ["dep:cubecl", "cubecl/cuda", "cubecl/cuda-cpp"]
+hip = ["dep:cubecl", "cubecl/hip"]
+metal-native = ["dep:cubecl", "cubecl/metal-native"]
+cpu = ["dep:cubecl", "cubecl/cpu"]
+persistence = ["dep:cubecl", "cubecl/persistence"]
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+cria-kernels = { workspace = true }
+cria-ocp = { workspace = true }
+cria-planner = { workspace = true }
+cria-recipes = { workspace = true }
+cubecl = { workspace = true, optional = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+bytemuck = { workspace = true }
+half = { workspace = true }
+safetensors = { workspace = true }
+tempfile = { workspace = true }

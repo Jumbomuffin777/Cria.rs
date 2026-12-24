@@ -1,28 +1,30 @@
-# cria.rs — Architecture & Technical Specification (Phase 0)
+# cria.rs — Architecture & Technical Specification
 
-> **Status:** Specification approved for review before `v0.1` implementation. No `Cargo.toml` or `.rs` code is committed yet.
+> **Status:** `v0.1` confirmed & locked (`cubecl = "=0.11.4"`, `cubek = "=0.3.1"`, primary target `Qwen4-35B-A3B`, initial backends `cuda` LLVM→NVPTX + `vulkan` `wgpu-spirv`).
 
 This document captures:
 1. The verified **CubeCL / CubeK** crate ecosystem audit (as of December 2026).
-2. The proposed **Cargo workspace layout** and acyclic dependency DAG.
-3. The declarative **`cria-recipes` TOML schemas** (Model Graph, OCP Quantization, Hardware & Multi-GPU).
+2. The **Cargo workspace layout** and acyclic dependency DAG.
+3. The declarative **`cria-recipes` TOML schemas** (Model Graph with `Qwen4-35B-A3B` primary, OCP Quantization, Hardware & Multi-GPU).
 4. The canonical **OCP Microscaling `.cria` binary bundle layout**.
-5. The **4-phase milestone plan (`v0.1`–`v0.4`)** with concrete verification and benchmark gates.
+5. The **4-phase milestone plan (`v0.1`–`v0.4`)** with concrete verification and benchmark gates (including v0.2 PLE/n-gram `mmap` offload and the 2-layer synthetic Qwen4 CI fixture).
 
 ---
 
 ## 1. Verified CubeCL & CubeK Ecosystem Audit (Dec 2026)
 
-### 1.1 Recommended Version Pin
+### 1.1 Locked Version Pin
 
-| Crate | Stable Pin | Prerelease Watchlist | Notes |
+| Crate | Locked Pin | Prerelease Watchlist | Notes |
 |-------|-----------|----------------------|-------|
 | `cubecl` | **`=0.11.4`** | `0.12.0-pre.4` | `edition = "2024"`, MSRV `rust-version = "1.95"` (verified host: `rustc 1.100.0`) |
 | `cubek` | **`=0.3.1`** | `0.4.0-pre.4` | Requires `cubecl = "^0.11.1"`; includes `cubek-matmul`, `cubek-quant`, `cubek-attention`, `cubek-reduce`, `cubek-std`, `cubek-tile` |
 
-> **Prerelease Watchlist (`0.12.0-pre.4` / `0.4.0-pre.4`):** The upcoming `0.12`/`0.4` cycle adds `cubek-rms-norm`, `cubek-swiglu`, `cubek-microkernel`, and `cubek-compose`, and renames the `metal-native` feature flag to `metal`. Keep `cria-kernels` cleanly abstracted behind internal traits so upgrading to stable `0.12`/`0.4` is low-friction.
+> **Prerelease Watchlist (`0.12.0-pre.4` / `0.4.0-pre.4`):** The upcoming `0.12`/`0.4` cycle adds `cubek-rms-norm`, `cubek-swiglu`, `cubek-microkernel`, and `cubek-compose`, and renames the `metal-native` feature flag to `metal`. `cria-kernels` isolates CubeCL/CubeK behind internal traits so upgrading to stable `0.12`/`0.4` later is low-friction.
 
 ### 1.2 Exact `cubecl 0.11.4` Feature Flags
+
+Initial v0.1–v0.2 backends are **`cuda` (LLVM → NVPTX)** and **`vulkan` (`wgpu-spirv`)**.
 
 | Feature Flag | Underlying Crate / Path | Notes |
 |--------------|-------------------------|-------|
@@ -67,8 +69,6 @@ opt-level = 3
 - **NVMe:** Lexar SSD NM790 4TB + Fanxiang S500Pro 1TB
 - **Rust:** `rustc 1.100.0` / `cargo 1.100.0` (`x86_64-pc-windows-msvc`)
 
-Both **CUDA (LLVM → NVPTX)** and **Vulkan (`wgpu-spirv`)** work immediately on this host without installing the CUDA Toolkit.
-
 ### 1.3 Multi-Device Context Handling, Graph Capture & Collectives
 
 - **Runtime-agnostic device IDs** (`cubecl_runtime::device`):
@@ -77,30 +77,19 @@ Both **CUDA (LLVM → NVPTX)** and **Vulkan (`wgpu-spirv`)** work immediately on
   - `MetalDevice::{DiscreteGpu, IntegratedGpu}(idx)`
   - `WgpuDevice::new(WgpuDeviceKind::DiscreteGpu(idx)).on(WgpuBackend::Vulkan)`
   - `CpuDevice`
-- **Actor-isolated `Client`:** Each device obtains a `Client` (`DeviceHandle<dyn Server>`) with:
-  - Explicit stream routing (`StreamId`, `set_stream`)
-  - Hardware capability probing (`DeviceProperties`: `max_memory`, alignment, plane/subgroup width, `MatmulFeatures`)
-  - **Graph Capture:** `Client::start_capture()` / `Client::stop_capture() -> Graph` and `Graph::replay()` (CUDA/HIP Graphs + wgpu pre-encoded replay) — major latency win for token-by-token decode loops.
-- **Collectives Portability Pitfall:** `Client::all_reduce` / `send` / `recv` in `cubecl-cuda 0.11.4` rely on NCCL over a dedicated `comm_stream` (Linux CUDA only; `cubecl-wgpu` has no built-in collective server). Therefore `cria-kernels` defines a `CollectiveTransport` trait with three implementations:
+- **Actor-isolated `Client`:** Each device obtains a `Client` (`DeviceHandle<dyn Server>`) with explicit stream routing (`StreamId`, `set_stream`), capability probing (`DeviceProperties`), and **Graph Capture** (`Client::start_capture()` / `stop_capture() -> Graph`, `Graph::replay()`).
+- **Collectives Portability:** `Client::all_reduce` / `send` / `recv` in `cubecl-cuda 0.11.4` rely on NCCL over a dedicated `comm_stream` (Linux CUDA only; `cubecl-wgpu` has no built-in collective server). `cria-kernels` defines a `CollectiveTransport` trait with:
   1. `CubeClNativeCollective` — NCCL (Linux CUDA) / RCCL (Linux HIP).
   2. `CudaP2pCollective` — Optional direct CUDA peer copy where P2P is available.
   3. `PinnedHostRingCollective` — Universal portable fallback via pinned host staging buffers (works on Windows, Vulkan, Metal, asymmetric VRAM, and mixed-vendor rigs).
 
 ### 1.4 `comptime!`, Cooperative Matrix (`cmma`), Scaled MMA & Microscaling Types
 
-- **Built-in Microscaling Types (`cubecl-common`):**
-  - `e2m1`, `e2m1x2` (`fp4` feature)
-  - `e2m3`, `e3m2` (FP6)
-  - `e4m3`, `e5m2` (`fp8` feature)
-  - `ue8m0` (OCP MX shared exponent scale)
-  - `QuantScheme` supporting both:
-    - Single-level OCP MX: `per_block([32], ScaleDtype::UE8M0)`
-    - Two-level NVFP4: `per_block([16], ScaleDtype::UE4M3).per_tensor(ScaleDtype::F32)`
-- **Three Queryable Matrix Core Tiers (`cubecl_core::frontend::cmma` via `client.properties().features.matmul`):**
+- **Built-in Microscaling Types (`cubecl-common`):** `e2m1`, `e2m1x2` (`fp4`), `e2m3`, `e3m2` (FP6), `e4m3`, `e5m2` (`fp8`), `ue8m0`, and `QuantScheme` supporting both single-level OCP MX (`per_block([32], ScaleDtype::UE8M0)`) and two-level NVFP4 (`per_block([16], ScaleDtype::UE4M3).per_tensor(ScaleDtype::F32)`).
+- **Three Queryable Matrix Core Tiers (`cubecl_core::frontend::cmma`):**
   1. `cmma::Matrix` (`cmma` / `cube_mma`) — Portable cooperative matrix across CUDA WMMA, HIP rocWMMA, Vulkan `VK_KHR_cooperative_matrix`, and Metal `simdgroup_matrix`.
-  2. `MmaDefinition::new` (`mma`) — Manual warp-level MMA with `ldmatrix` / `stmatrix` (SM80+ / SM89 RTX 4090 / CDNA).
-  3. `MmaDefinition::new_scaled` + `execute_scaled` (`scaled_mma`) — Native Blackwell (`sm_120f`) hardware block-scaled MMA (`m16n8`) for `E2M1x2` / `E4M3` / `E5M2` / `E3M2` / `E2M3` with `UE8M0` or `E4M3` scales (via `cubecl-cpp` / PTX escape hatch).
-- **`#[cube]` + `#[comptime]`:** Specializes quantization format, tile dimensions, plane/subgroup width, and MMA tier at JIT compile time with zero runtime branching.
+  2. `MmaDefinition::new` (`mma`) — Manual warp-level MMA with `ldmatrix` / `stmatrix` (SM80+ / SM89 / CDNA).
+  3. `MmaDefinition::new_scaled` + `execute_scaled` (`scaled_mma`) — Native Blackwell (`sm_120f`) hardware block-scaled MMA (`m16n8`) via `cubecl-cpp` / PTX escape hatch.
 
 ---
 
@@ -110,21 +99,29 @@ Both **CUDA (LLVM → NVPTX)** and **Vulkan (`wgpu-spirv`)** work immediately on
 cria.rs/
 ├── Cargo.toml                  # Workspace root + compiler-crate dev opt-level=3 overrides
 ├── recipes/
-│   ├── models/                 # qwen3-30b-a3b.toml, qwen4-35b-a3b.toml, ...
-│   ├── quants/                 # mxfp4-moe-mxfp8-attn.toml, nvfp4-moe-mxfp8-attn.toml, ...
-│   └── hardware/               # nvidia-sm89-ada.toml, amd-rdna3-vulkan.toml, ...
+│   ├── models/
+│   │   ├── qwen4-35b-a3b.toml       # Primary target (40L, 3:1 DeltaNet+QSA, 4-branch residual, PLE)
+│   │   ├── qwen4-tiny-fixture.toml  # Synthetic 2-layer Qwen4 CI fixture
+│   │   └── qwen3-30b-a3b.toml       # Secondary reference MoE recipe
+│   ├── quants/
+│   │   ├── mxfp4-moe-mxfp8-attn.toml
+│   │   └── nvfp4-moe-mxfp8-attn.toml
+│   └── hardware/
+│       ├── nvidia-sm89-ada.toml
+│       ├── nvidia-sm120-blackwell.toml
+│       ├── amd-rdna4-vulkan.toml
+│       ├── intel-xe2-vulkan.toml
+│       └── apple-m-metal.toml
 ├── crates/
 │   ├── cria-recipes/           # Declarative TOML/JSON schema, validation, tensor-name matcher
 │   ├── cria-ocp/               # Safetensors & GGUF streaming intake, OCP packer, mmap reader + SHA-256
 │   ├── cria-planner/           # Hardware prober (cria probe), asymmetric multi-GPU PP/EP/TP + 3-tier planner
-│   ├── cria-kernels/           # Write-once #[cube] kernels (no runtime feature!), CollectiveTransport,
-│   │                           # optional PTX/cuda-cpp hook, native CPU SIMD overflow expert runner
-│   ├── cria-runtime/           # Graph executor, 3-tier hot-expert cache, paged KV + Radix prefix cache,
-│   │                           # continuous batching + chunked prefill scheduler, MTP drafter
-│   ├── cria-server/            # Axum OpenAI + Anthropic HTTP/SSE API, tool calling, /slots & /metrics
-│   └── cria-cli/               # `cria` binary (probe, pack, inspect, plan, run, serve, bench)
-│                               # — owns CubeCL backend Cargo features
-├── benches/                    # Criterion & GPU microbenchmarks (GEMV BW, MoE dispatch, KV reuse, TTFT/ITL)
+│   ├── cria-kernels/           # Pinned cubecl=0.11.4 + cubek=0.3.1 traits & #[cube] kernels (no runtime feature)
+│   ├── cria-runtime/           # (v0.2+) Graph executor, PLE offload, 3-tier expert cache, paged KV + Radix
+│   ├── cria-server/            # (v0.4) Axum OpenAI + Anthropic HTTP/SSE API, /slots & /metrics
+│   └── cria-cli/               # `cria` binary — owns CubeCL backend Cargo features
+├── tests/
+│   └── qwen4_fixture_e2e.rs    # Fast-CI 2-layer synthetic Qwen4 E2E pack/verify/GGUF/plan suite
 └── docs/
     └── architecture.md
 ```
@@ -136,9 +133,9 @@ flowchart TD
     recipes["cria-recipes (zero GPU deps)"]
     ocp["cria-ocp"]
     planner["cria-planner"]
-    kernels["cria-kernels (cubecl, no runtime)"]
-    runtime["cria-runtime"]
-    server["cria-server"]
+    kernels["cria-kernels (cubecl =0.11.4, no runtime)"]
+    runtime["cria-runtime (v0.2+)"]
+    server["cria-server (v0.4)"]
     cli["cria-cli (enables backend features)"]
 
     ocp --> recipes
@@ -154,81 +151,19 @@ flowchart TD
     cli --> ocp
     cli --> planner
     cli --> kernels
-    cli --> runtime
-    cli --> server
 ```
 
 ---
 
 ## 3. `cria-recipes` Declarative TOML Schemas (`schema_version = 1`)
 
-### 3.1 Model Graph Recipe
+### 3.1 Primary Model Graph Recipe: `recipes/models/qwen4-35b-a3b.toml`
 
-#### Complete example: `recipes/models/qwen3-30b-a3b.toml`
-
-```toml
-schema_version = 1
-
-[meta]
-id = "qwen3-30b-a3b"
-family = "qwen3_moe"
-display_name = "Qwen3-30B-A3B"
-
-[dimensions]
-vocab_size = 151936
-hidden_size = 2048
-num_layers = 48
-intermediate_size = 6144
-rms_norm_eps = 1e-6
-tie_word_embeddings = false
-
-[layer_pattern]
-# Every layer uses full GQA attention + routed MoE
-repeat = ["gqa_moe"]
-
-[attention.gqa]
-num_heads = 32
-num_kv_heads = 4
-head_dim = 128
-qk_norm = true
-rope_theta = 1_000_000.0
-rope_style = "neox"
-max_position_embeddings = 40960
-
-[moe]
-num_routed_experts = 128
-num_experts_per_tok = 8
-moe_intermediate_size = 768
-num_shared_experts = 0
-router_activation = "softmax"
-norm_topk_prob = true
-expert_activation = "swiglu"
-
-[tensor_map]
-embed = "model.embed_tokens.weight"
-final_norm = "model.norm.weight"
-lm_head = "lm_head.weight"
-input_norm = "model.layers.{layer}.input_layernorm.weight"
-post_attn_norm = "model.layers.{layer}.post_attention_layernorm.weight"
-attn_q = "model.layers.{layer}.self_attn.q_proj.weight"
-attn_k = "model.layers.{layer}.self_attn.k_proj.weight"
-attn_v = "model.layers.{layer}.self_attn.v_proj.weight"
-attn_o = "model.layers.{layer}.self_attn.o_proj.weight"
-attn_q_norm = "model.layers.{layer}.self_attn.q_norm.weight"
-attn_k_norm = "model.layers.{layer}.self_attn.k_norm.weight"
-moe_gate = "model.layers.{layer}.mlp.gate.weight"
-expert_gate = "model.layers.{layer}.mlp.experts.{expert}.gate_proj.weight"
-expert_up = "model.layers.{layer}.mlp.experts.{expert}.up_proj.weight"
-expert_down = "model.layers.{layer}.mlp.experts.{expert}.down_proj.weight"
-
-[chat]
-template = "chatml"
-tool_call_format = "hermes_json"
-stop_tokens = ["<|im_end|>", "<|endoftext|>"]
-reasoning_tags = ["<think>", "</think>"]
-```
-
-#### Hybrid excerpt: `recipes/models/qwen4-35b-a3b.toml` (v0.3 target)
+`Qwen4-35B-A3B` exercises every key primitive in `cria.rs` from day one:
+- **Hybrid 3:1 backbone:** 30 Gated DeltaNet linear-attention layers + 10 Qwen Sparse Attention (QSA) layers (40 total).
+- **4-branch gated residual (HyperConnections):** 4 parallel residual streams with bottleneck rank `256` mixing.
+- **256-expert MoE + 1 shared expert:** 8 active routed experts + 1 always-active shared expert per token.
+- **Layer-2 PLE / n-gram table (~20.5B params):** Isolated in `shard-ple-00000.ocp` (`tier_hint = "ram_or_nvme"`). With **zero-copy `mmap` PLE offload in v0.2**, core MXFP4/MXFP8 GPU weights (~20–21 GB) fit inside a single 24 GB RTX 4090 without waiting for v0.3.
 
 ```toml
 schema_version = 1
@@ -239,27 +174,41 @@ family = "qwen4_moe"
 display_name = "Qwen4-35B-A3B"
 
 [dimensions]
+vocab_size = 248320
 hidden_size = 2048
 num_layers = 40
-# ...
+rms_norm_eps = 1e-6
+tie_word_embeddings = false
+max_position_embeddings = 1048576
+
+[residual]
+kind = "gated_multi_branch"
+branches = 4
+bottleneck_rank = 256
 
 [layer_pattern]
-# 3:1 hybrid Gated DeltaNet + Qwen Sparse Attention (QSA) with MoE
 repeat = ["deltanet_moe", "deltanet_moe", "deltanet_moe", "qsa_moe"]
 
-[gated_deltanet]
+[linear_attention]
+kind = "gated_deltanet"
 num_k_heads = 16
 num_v_heads = 32
-head_dim = 128
+key_head_dim = 128
+value_head_dim = 128
 conv_kernel = 4
 gate_activation = "silu"
+state_dtype = "bf16"
 
-[sparse_attention]
+[attention]
+kind = "qsa"
 num_heads = 16
 num_kv_heads = 2
 head_dim = 256
-indexer_block_size = 64
-top_k_blocks = 32
+qk_norm = true
+rope_theta = 10000000.0
+rope_style = "neox"
+indexer_block_size = 4
+top_k_blocks = 512
 
 [moe]
 num_routed_experts = 256
@@ -267,128 +216,38 @@ num_experts_per_tok = 8
 moe_intermediate_size = 512
 num_shared_experts = 1
 shared_intermediate_size = 512
+router_activation = "softmax"
+norm_topk_prob = true
 expert_activation = "swiglu"
+
+[ple]
+enabled = true
+inject_layer = 2
+ngram_orders = [2, 3]
+table_entries = 10000000
+embed_dim = 2048
+table_dtype = "fp8_e4m3"
+tier_hint = "ram_or_nvme"
 
 [mtp]
 enabled = true
 num_draft_heads = 1
 prefix = "mtp.{head}"
-
-[ple]
-enabled = true
-ngram_orders = [2, 3]
-table_dtype = "fp8_e4m3"
-tier_hint = "nvme"
 ```
+
+`recipes/models/qwen4-tiny-fixture.toml` mirrors this exact topology at CI scale (2 layers: `deltanet_moe` + `qsa_moe`, 4-branch residual, 8 routed + 1 shared expert, 1024-entry PLE table). `recipes/models/qwen3-30b-a3b.toml` serves as a secondary pure-GQA MoE reference recipe.
 
 ### 3.2 OCP Quantization Recipe
 
-Rules are evaluated **top-down, first-match-wins** against canonical tensor names.
-
-```toml
-schema_version = 1
-
-[meta]
-id = "mxfp4-moe-mxfp8-attn"
-description = "Routed MoE experts in OCP MXFP4 (4.25 bpp), attention & shared experts in MXFP8 (8.25 bpp), sensitive layers in BF16."
-
-[defaults]
-format = "bf16"
-tier_hint = "vram"
-pack_layout = "row_major"
-
-# 1. Sensitive scalars, routers, output head, and vision towers stay BF16
-[[rules]]
-match = ["*norm*", "*mlp.gate.weight", "lm_head.weight", "model.embed_tokens.weight", "*vision*"]
-format = "bf16"
-tier_hint = "vram"
-
-# 2. Large n-gram / PLE tables stay FP8 on NVMe with async prefetch
-[[rules]]
-match = ["*ple*", "*ngram*"]
-format = "fp8_e4m3"
-tensor_scale = "f32"
-tier_hint = "nvme"
-pack_layout = "row_major"
-
-# 3. Routed MoE experts → OCP MXFP4 (or swap to nvfp4_e2m1 / block_size=16 / scale_dtype="e4m3" / tensor_scale="f32")
-[[rules]]
-match = ["*.mlp.experts.*"]
-format = "mxfp4_e2m1"
-block_size = 32
-scale_dtype = "ue8m0"
-tensor_scale = "none"
-hadamard_block = 0        # Optional rotation (0 = disabled; 32/64/128 = enabled)
-tier_hint = "adaptive_hot"
-pack_layout = "expert_grouped"
-
-# 4. Attention & shared experts → OCP MXFP8
-[[rules]]
-match = ["*.self_attn.*", "*.linear_attn.*", "*.shared_expert*"]
-format = "mxfp8_e4m3"
-block_size = 32
-scale_dtype = "ue8m0"
-tensor_scale = "none"
-tier_hint = "vram"
-pack_layout = "row_major"
-```
+Rules are evaluated **top-down, first-match-wins** against canonical tensor names:
+- Rule 1: norms, `*gated_residual*`, `*mlp.gate.weight`, `lm_head.weight`, `model.embed_tokens.weight`, `*vision*`, `*conv1d*`, `*A_log*`, `*dt_bias*` → `bf16` (`tier_hint = "vram"`).
+- Rule 2: `*ple*`, `*ngram*`, `*engram*` → `fp8_e4m3` + per-tensor `f32` scale (`tier_hint = "ram_or_nvme"`).
+- Rule 3: `*.mlp.experts.*` → `mxfp4_e2m1` (`k=32`, `ue8m0`) or `nvfp4_e2m1` (`k=16`, `e4m3` + `f32` tensor scale), `tier_hint = "adaptive_hot"`, `pack_layout = "expert_grouped"`.
+- Rule 4: `*.self_attn.*`, `*.linear_attn.*`, `*.shared_expert*`, `mtp.*` → `mxfp8_e4m3` (`k=32`, `ue8m0`), `tier_hint = "vram"`.
 
 ### 3.3 Hardware & Multi-GPU Recipe
 
-```toml
-schema_version = 1
-
-[meta]
-id = "nvidia-sm89-ada"
-vendor = "nvidia"
-arch = "sm_89"
-
-[backend]
-preferred = "cuda"          # cuda | hip | metal-native | vulkan | webgpu | cpu
-fallback = "vulkan"
-allow_ptx_escape_hatch = false
-
-[compute]
-plane_width = 32            # warp / wavefront / subgroup width
-cooperative_matrix = true
-manual_mma = true
-native_fp8 = true
-native_fp4 = false          # true on Blackwell sm_120f
-scaled_mma = false          # true on Blackwell sm_120f
-
-[tiles.decode]
-bm = 1
-bn = 64
-bk = 128
-stages = 2
-num_planes = 4
-
-[tiles.prefill]
-bm = 64
-bn = 128
-bk = 64
-stages = 3
-num_planes = 4
-
-[memory]
-vram_reserve_mb = 768       # Leave headroom for driver + OS compositor
-peak_bandwidth_gbps = 1008.0
-alignment_bytes = 4096
-kv_cache_dtype = "fp8_e4m3" # fp16 | fp8_e4m3 | int8
-
-[multi_gpu]
-parallelism_policy = "auto" # auto | pp | ep | tp | pp_ep
-asymmetric_weighting = "vram_proportional"
-tp_min_interconnect_gbps = 50.0
-collective_transport = "auto" # auto | nccl | cuda_p2p | pinned_host_ring
-expert_hot_cache_fraction = 0.65
-
-[host_tiers]
-ram_budget_fraction = 0.75
-cpu_simd_overflow = true    # AVX2 / AVX-512 / VNNI / NEON Tier-2 runner
-nvme_direct_io = true
-nvme_prefetch_layers = 2
-```
+Each recipe under `recipes/hardware/` captures `[meta]`, `[backend]`, `[compute]`, `[tiles.decode]`, `[tiles.prefill]`, `[memory]`, `[multi_gpu]`, and `[host_tiers]`.
 
 ---
 
@@ -400,13 +259,11 @@ nvme_prefetch_layers = 2
 <model>.cria/
 ├── cria.manifest.json
 └── shards/
-    ├── shard-00000.ocp     # Dense, norms, attention, shared experts (Tier 1 VRAM)
-    ├── shard-00001.ocp     # Routed MoE expert slices (grouped by layer/expert)
+    ├── shard-00000.ocp     # Dense, norms, 4-branch residual, attention, shared experts (Tier 1 VRAM)
+    ├── shard-00001.ocp     # Routed MoE expert slices (4 KiB-aligned, grouped by L{l}.E{e})
     ├── ...
-    └── shard-ple-00000.ocp # Optional PLE / n-gram tables (Tier 3 NVMe)
+    └── shard-ple-00000.ocp # PLE / n-gram lookup tables (Tier 2 RAM / Tier 3 NVMe mmap)
 ```
-
-Grouping shards by tier/layer/expert allows cold NVMe experts and massive PLE tables to stay isolated from the hot Tier-1 bundle and be served directly via `mmap` / direct page reads.
 
 ### 4.2 `.ocp` Shard Header (4096 Bytes / 1 OS Page, Little-Endian)
 
@@ -424,103 +281,61 @@ Grouping shards by tier/layer/expert allows cold NVMe experts and massive PLE ta
 
 ### 4.3 Split Data + Scale Planes (SoA) & Expert-Grouped Slices
 
-Every tensor is stored as **separate contiguous Data and Scale planes** (Structure-of-Arrays):
 - **Internal plane alignment:** 64 bytes (for 128-bit coalesced GPU loads and SIMD alignment).
 - **Tensor / Expert slice alignment:** 4096 bytes (page-aligned for zero-copy `mmap`, Direct I/O, and NVMe async reads).
-- **Why SoA?** Guarantees 128-bit coalesced vector loads across packed nibbles/bytes **and** matches CubeCL `MmaDefinition::execute_scaled` / Blackwell `tcgen05` separate data+scale pointers without runtime repacking.
-- **Why Expert-Grouped 4 KiB Slices?** For MoE layers with `pack_layout = "expert_grouped"`, one expert's `(w_gate, w_up, w_down)` data + scale planes are packed consecutively inside a single 4096-byte-aligned slice. A Tier-3 NVMe cold-expert miss becomes **one contiguous async read** instead of 6 scattered seeks.
+- **Expert-Grouped Slices:** Packs `(gate_proj, up_proj, down_proj)` data + scale planes for one `(layer, expert)` contiguously into a single 4 KiB-aligned slice (`expert_slice_id = "L{l}.E{e}"`), turning a cold NVMe expert miss into one contiguous async read.
 
 ### 4.4 Exact Bit Packing & Effective Bits-Per-Parameter
 
 | Format | Elem Type | Block Size ($k$) | Scale Type | Tensor Scale | Packing Rule | Effective bpp |
 |--------|-----------|------------------|------------|--------------|--------------|---------------|
-| `MXFP4` | `e2m1x2` | 32 | `ue8m0` (1 B) | none | Low nibble = even elem `2i`, high nibble = odd elem `2i+1` (16 B data + 1 B scale per 32 elems) | **4.25 bpp** |
-| `NVFP4` | `e2m1x2` | 16 | `e4m3` (1 B) | `f32` | Same nibble order (8 B data + 1 B scale per 16 elems) + 1 global `f32` scale | **4.50 bpp** |
+| `MXFP4` | `e2m1x2` | 32 | `ue8m0` (1 B) | none | Low nibble = even elem `2i`, high nibble = odd elem `2i+1` (16 B data + 1 B scale / 32 elems) | **4.25 bpp** |
+| `NVFP4` | `e2m1x2` | 16 | `e4m3` (1 B) | `f32` | Same nibble order (8 B data + 1 B scale / 16 elems) + 1 global `f32` scale | **4.50 bpp** |
 | `MXFP6` | `e3m2` / `e2m3` | 32 | `ue8m0` (1 B) | none | 32 elems = 24 bytes = `6 × u32` bit-packed + 1 B scale | **6.25 bpp** |
-| `MXFP8` | `e4m3` / `e5m2` | 32 | `ue8m0` (1 B) | none | 1 B/elem (32 B data + 1 B scale per 32 elems) | **8.25 bpp** |
+| `MXFP8` | `e4m3` / `e5m2` | 32 | `ue8m0` (1 B) | none | 1 B/elem (32 B data + 1 B scale / 32 elems) | **8.25 bpp** |
 | `BF16` / `FP16` | native | — | — | none | Contiguous row-major (2 B/elem) | **16.0 bpp** |
 | `FP8` | `e4m3` / `e5m2` | — | — | optional `f32` | Contiguous row-major (1 B/elem) | **8.0 bpp** |
-
-### 4.5 `cria.manifest.json` Schema Summary
-
-```json
-{
-  "schema_version": 1,
-  "model_recipe": { "...snapshot..." },
-  "quant_recipe": { "...snapshot..." },
-  "source": { "format": "safetensors", "repo_or_path": "..." },
-  "shards": [
-    {
-      "index": 0,
-      "path": "shards/shard-00000.ocp",
-      "byte_len": 0,
-      "payload_sha256": "..."
-    }
-  ],
-  "tensors": [
-    {
-      "name": "model.layers.0.mlp.experts.0.gate_proj.weight",
-      "shard": 1,
-      "data_offset": 4096,
-      "data_len": 786432,
-      "scale_offset": 790528,
-      "scale_len": 49152,
-      "tensor_scale": null,
-      "logical_shape": [768, 2048],
-      "padded_shape": [768, 2048],
-      "format": "mxfp4_e2m1",
-      "block_size": 32,
-      "scale_dtype": "ue8m0",
-      "layout": "expert_grouped",
-      "tier_hint": "adaptive_hot",
-      "expert_slice_id": "L0.E0"
-    }
-  ]
-}
-```
-
-### 4.6 Streaming Packer Guarantee
-
-`cria pack` `mmap`-reads input Safetensors/GGUF shards one tensor/expert slice at a time across a bounded Rayon worker pool, streaming quantized output directly into `.ocp` shards while computing incremental SHA-256 digests. **Peak host RAM stays `< 4 GB` even on 700B+ MoE checkpoints.**
 
 ---
 
 ## 5. 4-Phase Milestone Plan & Verification Gates
 
-### v0.1 — Hardware Probe, Recipes & Universal OCP Intake/Packer
+### v0.1 — Hardware Probe, Recipes, Universal OCP Intake/Packer & Static Planner
 - **Deliverables:**
-  - `cria-recipes` (Model, Quant, Hardware TOML/JSON parsing, validation, rule matching).
-  - `cria-ocp` (Safetensors + GGUF streaming intake, MXFP4/NVFP4/MXFP6/MXFP8/BF16 packer, zero-copy `mmap` reader, SHA-256 verifier).
-  - `cria-planner` (`cria probe` multi-GPU/CPU/RAM/NVMe detector + static asymmetric multi-GPU & 3-tier memory estimator).
+  - `cria-recipes` (`qwen4-35b-a3b`, `qwen4-tiny-fixture`, `qwen3-30b-a3b`, quant & hardware recipes).
+  - `cria-ocp` (Safetensors + GGUF v2/v3 streaming intake, MXFP4/NVFP4/MXFP6/MXFP8/BF16/FP16/FP8 packer, zero-copy `mmap` reader, SHA-256 verifier).
+  - `cria-planner` (`cria probe` CUDA+Vulkan+CPU SIMD+RAM+NVMe detector + static asymmetric multi-GPU & 3-tier memory estimator).
+  - `cria-kernels` (pinned `cubecl = "=0.11.4"` + `cubek = "=0.3.1"` internal trait boundary + `QuantScheme` bridge + `#[cube]` smoke kernel).
   - `cria-cli` (`probe`, `pack`, `inspect`, `plan`).
-- **Verification & Benchmark Gates:**
-  - 100% unit tests passing: MXFP4/NVFP4/MXFP6/MXFP8 encode/decode round-trip accuracy, GGUF dequant parity, `mmap` zero-copy read, SHA-256 tamper detection.
-  - `cria probe --json` verified on local RTX 4090 + i9-13900KF + 63.8 GB RAM + NVMe.
-  - Simulated asymmetric multi-GPU planner tests pass (`24G + 12G`, `24G + 16G + 8G`) with proportional layer/expert budgets.
-  - `cria pack` on `Qwen3-30B-A3B` sustains **≥ 1.5 GB/s** with **`< 4 GB` peak RSS**.
+  - `tests/qwen4_fixture_e2e.rs` (2-layer synthetic Qwen4 E2E fixture CI suite).
+- **Verification Gates:**
+  - 100% unit + E2E tests passing (`MXFP4`/`NVFP4`/`MXFP6`/`MXFP8` round-trip, GGUF `F16`/`Q8_0`/`Q4_0`/`Q4_K` parity, SHA-256 1-bit tamper detection).
+  - `Qwen4-35B-A3B` plan on single 24 GB RTX 4090 + 64 GB RAM verifies `fits_core_in_vram == true` with PLE offloaded to Tier-2 RAM/NVMe.
+  - Asymmetric simulated multi-GPU tests (`24G + 12G`, `24G + 16G + 8G`) verify proportional layer & hot-expert allocation.
+  - `cria probe --json --bench-io` verified on local RTX 4090 host; `vulkan` (`wgpu-spirv`) backend resolves cleanly.
 
-### v0.2 — Fused MXFP4/MXFP8 CubeCL Forward Pass & Grouped MoE Dispatch
+### v0.2 — Fused MXFP4/MXFP8 CubeCL Forward Pass + Qwen4 Core + Zero-Copy PLE Offload
 - **Deliverables:**
-  - `cria-kernels`: fused register-dequant MXFP4/NVFP4/MXFP8 GEMV & CMMA GEMM, grouped MoE GEMM, RMSNorm, RoPE, SwiGLU, GQA Flash Attention, `CollectiveTransport` (`CubeClNativeCollective` + `PinnedHostRingCollective`).
+  - `cria-kernels`: fused register-dequant MXFP4/NVFP4/MXFP8 GEMV & CMMA GEMM, grouped MoE GEMM, RMSNorm, RoPE, SwiGLU, Gated DeltaNet recurrence scan, QSA sparse attention, 4-branch gated residual mixer, `CollectiveTransport` (`CubeClNativeCollective` + `PinnedHostRingCollective`).
+  - **Pulled forward from v0.3:** zero-copy `mmap` RAM/NVMe **PLE / n-gram table lookup** so `Qwen4-35B-A3B` core MXFP4/MXFP8 weights (~20–21 GB) run inside a single 24 GB RTX 4090 immediately.
   - `cria-runtime`: single-stream executor with `Client::start_capture` / `Graph::replay`.
-  - `cria run` and `cria bench` verified on **CUDA (LLVM → NVPTX)** and **Vulkan (`wgpu-spirv`)**, plus asymmetric multi-GPU PP/EP.
-- **Verification & Benchmark Gates:**
-  - `Qwen3-30B-A3B` logits: **KL-divergence < 0.05** and **≥ 95% top-1 token agreement** vs BF16/Q8_0.
-  - Fused MXFP4 GEMV achieves **≥ 85% of measured peak VRAM bandwidth** (≥ 850 GB/s on RTX 4090) with zero unpacked weight buffers materialized in VRAM.
-  - End-to-end single-stream decode: **≥ 140 tok/s on RTX 4090 CUDA**, and **≥ 75% of CUDA speed on Vulkan SPIR-V**.
-  - Asymmetric multi-GPU split passes proportional VRAM allocation and logit parity tests.
+  - `cria run` & `cria bench` verified on **CUDA (LLVM → NVPTX)** and **Vulkan (`wgpu-spirv`)**, plus asymmetric multi-GPU PP/EP.
+- **Verification Gates:**
+  - Synthetic 2-layer `qwen4-tiny-fixture` matches BF16 reference logits within strict tolerance on both CUDA and Vulkan.
+  - Full `Qwen4-35B-A3B` logits: **KL-divergence < 0.05** and **≥ 95% top-1 token agreement** vs BF16/Q8_0.
+  - Fused MXFP4 GEMV achieves **≥ 85% peak VRAM bandwidth** (≥ 850 GB/s on RTX 4090) with zero unpacked weight buffers in VRAM.
+  - Zero-copy PLE lookup adds `< 5%` decode step overhead with `0 B` of PLE table stored in VRAM.
 
-### v0.3 — 3-Tier Adaptive Memory Hierarchy, CPU SIMD Overflow & Multi-Agent KV/Radix Cache
+### v0.3 — 3-Tier Adaptive Expert Hierarchy, CPU SIMD Overflow & Multi-Agent KV/Radix Cache
 - **Deliverables:**
   - Tier-1 distributed LFU/LRU hot-expert cache across GPUs.
   - Tier-2 pinned system RAM pool + native CPU SIMD (`AVX2` / `AVX-512` / `VNNI` / `NEON`) overflow expert runner.
-  - Tier-3 async overlapped NVMe expert & PLE/n-gram streaming.
+  - Tier-3 async overlapped NVMe expert streaming.
   - Paged Flash Attention with FP16 / FP8 / INT8 KV cache + Radix-Tree prefix cache across `--slots N`.
-  - Second model recipe: **`Qwen4-35B-A3B`** (Gated DeltaNet + Qwen Sparse Attention).
-- **Verification & Benchmark Gates:**
-  - Zero-OOM 3-tier execution under constrained caps (`--vram-budget 8G --ram-budget 12G` or 100B+ MoE) with **> 85% hot-expert hit rate** and **≥ 70% I/O–compute overlap**.
+- **Verification Gates:**
+  - Zero-OOM 3-tier execution under constrained caps (`--vram-budget 8G --ram-budget 12G`) with **> 85% hot-expert hit rate** and **≥ 70% I/O–compute overlap**.
   - Native CPU SIMD MXFP4/MXFP8 matvec achieves **≥ 70% of host DDR5 bandwidth**.
-  - 8 concurrent slots sharing a 16K-token prefix achieve **≥ 90% KV block reuse** and **> 5× prefill TTFT reduction** with bit-exact logits vs uncached prefill.
+  - 8 concurrent slots sharing a 16K-token prefix achieve **≥ 90% KV block reuse** and **> 5× prefill TTFT reduction** (bit-exact logits).
 
 ### v0.4 — Autotuning, MTP Speculative Drafting, Chunked Prefill & OpenAI/Anthropic Server
 - **Deliverables:**
@@ -529,7 +344,7 @@ Every tensor is stored as **separate contiguous Data and Scale planes** (Structu
   - MTP speculative drafting & lossless verification.
   - Continuous batching with chunked prefill.
   - `cria-server`: OpenAI (`/v1/chat/completions`) & Anthropic (`/v1/messages`) HTTP/SSE API, tool calling, reasoning-effort controls, `/slots` and `/metrics` live telemetry.
-- **Verification & Benchmark Gates:**
-  - 32K prefill on Slot 0 induces **< 15% p95 ITL jitter** on actively decoding Slots 1–7.
+- **Verification Gates:**
+  - 32K prefill on Slot 0 induces **< 15% p95 ITL jitter** on decoding Slots 1–7.
   - MTP achieves **≥ 1.6× decode speedup** with lossless acceptance.
-  - 16-slot 30-minute soak test passes OpenAI + Anthropic SDK conformance suites with zero VRAM leak (baseline ±1% on drain).
+  - 16-slot 30-minute soak test passes OpenAI + Anthropic SDK conformance suites with zero VRAM leak (±1% on drain).
