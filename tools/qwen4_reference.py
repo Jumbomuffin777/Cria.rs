@@ -17,6 +17,9 @@ Rust implementation, so it also checks the packer.
 `prompts.json` is a list of {"name": str, "tokens": [int], "keep": [int]}. `keep` lists the
 positions whose logits and activations are stored (all positions when omitted).
 
+With `--mtp`, `NAME.mtp_logits` holds the logits of the checkpoint's draft layer after each kept
+position and the token that follows it. The last position has no known successor and is left out.
+
 `NAME.router_margin` holds, per layer and token, how far the last selected expert is ahead of the
 first rejected one. Where that is within rounding error, a correct runtime may choose differently.
 Requires torch, numpy, safetensors and transformers >= 5.27.
@@ -36,11 +39,22 @@ import torch
 from safetensors.torch import save_file
 from torch import nn
 from transformers import AutoConfig
+from transformers.cache_utils import MtpCache
+from transformers.modeling_layers import MtpModel
 from transformers.models.qwen4_moe import modeling_qwen4_moe as qwen4
 
 E4M3 = torch.arange(256, dtype=torch.uint8).view(torch.float8_e4m3fn).to(torch.float32)
 E2M1 = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6], dtype=torch.float32)
 
+
+# Published names of the draft layer's tensors, by the start of their name in `MtpLayerHC`.
+MTP_NAMES = {
+    "enorm.": "pre_fc_norm_embedding.",
+    "hnorm.": "pre_fc_norm_hidden.",
+    "e_proj.": "fc_embedding.",
+    "h_proj.": "fc_hidden.",
+    "mtp_block.": "layers.0.",
+}
 
 POOL = ThreadPoolExecutor(16)
 
@@ -231,14 +245,19 @@ class Streamer:
         self.source, self.lock = source, threading.Lock()
         self.barrier, self.seconds = threading.Barrier(prompts), 0.0
 
-    def attach(self, module, prefix):
+    def attach(self, module, prefix, renames=()):
         names = [name for name, _ in module.named_parameters()]
+
+        def published(name):
+            start = next((old for old in renames if name.startswith(old)), "")
+            return prefix + (renames[start] + name[len(start) :] if start else name)
+
         buffers = [name for name, _ in module.named_buffers()]
 
         def load():
             start = time.time()
             for name in names:
-                key = prefix + name
+                key = published(name)
                 if name.endswith("experts.gate_up_proj") or name.endswith("experts.down_proj"):
                     base, leaf = key.rsplit(".", 1)
                     count, rows, cols = module.get_parameter(name).shape
@@ -283,6 +302,7 @@ def main():
         "--override", action="append", default=[], help="PATTERN=KIND:DIR, repeatable: tensors to take from elsewhere"
     )
     args.add_argument("--prompts", required=True)
+    args.add_argument("--mtp", action="store_true", help="also run the draft layer")
     args.add_argument("--out", required=True)
     args.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = args.parse_args()
@@ -342,6 +362,23 @@ def main():
         streamer.attach(layer, f"model.layers.{i}.")
     streamer.attach(model.model.hyper_connection_mixer, "model.hyper_connection_mixer.")
     streamer.attach(model.lm_head, "lm_head.")
+    if args.mtp:
+        with torch.device("meta"):
+            mtp = MtpModel(model, 1).eval()
+        streamer.attach(mtp.layers[0], "mtp.", MTP_NAMES)
+
+        def keep_streams(_module, _inputs, output):
+            context.streams = output[0] if isinstance(output, tuple) else output
+
+        model.model.layers[-1].register_forward_hook(keep_streams)
+
+    def draft(name, ids):
+        """Logits after token `i + 1` for every kept position `i`, given the streams of `i`."""
+        positions = torch.arange(1, ids.shape[1], device=device)[None]
+        cache = MtpCache(config=model.config.get_mtp_config())
+        hidden = mtp.forward_layer(0, context.streams[:, :-1], positions, cache, input_ids=ids[:, 1:])
+        keep = context.keep[context.keep < ids.shape[1] - 1]
+        result[f"{name}.mtp_logits"] = model.lm_head(hidden[:, keep.to(device)])[0].float().cpu().contiguous()
 
     failures = []
 
@@ -353,6 +390,8 @@ def main():
             with torch.inference_mode():
                 ids = torch.tensor([tokens], device=device)
                 logits = model(input_ids=ids, use_cache=False, logits_to_keep=context.keep.to(device)).logits
+                if args.mtp:
+                    draft(context.name, ids)
             result[f"{context.name}.logits"] = logits[0].float().cpu().contiguous()
             result[f"{context.name}.tokens"] = torch.tensor(tokens, dtype=torch.int64)
             result[f"{context.name}.keep"] = context.keep.to(torch.int64)
