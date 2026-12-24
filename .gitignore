@@ -1,0 +1,24 @@
+# Rust build outputs
+/target
+**/*.rs.bk
+*.pdb
+
+# cria.rs local state, autotune cache, and compiled kernel persistence
+.cria/
+
+# Model checkpoints & packed bundles (never commit large weights)
+*.safetensors
+*.gguf
+*.ocp
+*.bin
+*.pt
+*.pth
+models/
+checkpoints/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.env
+.vscode/
+.idea/
