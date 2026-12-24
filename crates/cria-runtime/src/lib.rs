@@ -3,6 +3,7 @@
 //! and real Hugging Face `tokenizers 1.0` + Jinja2 chat template support.
 
 pub mod chat;
+pub mod executor;
 pub mod expert_cache;
 pub mod gpu_engine;
 pub mod math;
@@ -10,17 +11,22 @@ pub mod paged_kv;
 mod qwen4;
 pub mod radix;
 pub mod reference;
+pub mod sampling;
+pub mod serving;
 pub mod slots;
 pub mod state;
 pub mod tokenizer;
 
 pub use chat::*;
+pub use executor::*;
 pub use expert_cache::*;
 pub use gpu_engine::*;
 pub use math::*;
 pub use paged_kv::*;
 pub use radix::*;
 pub use reference::*;
+pub use sampling::*;
+pub use serving::*;
 pub use slots::*;
 pub use state::*;
 pub use tokenizer::*;
@@ -37,6 +43,9 @@ pub enum RuntimeError {
 
     #[error("model error: {0}")]
     Model(String),
+
+    #[error("all slots are busy and the queue is full")]
+    Busy,
 
     #[error("device readback error: {0}")]
     Readback(String),

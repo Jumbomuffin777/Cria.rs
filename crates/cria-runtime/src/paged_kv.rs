@@ -213,6 +213,22 @@ impl PagedKvPool {
         Ok(id)
     }
 
+    /// Allocate page `id` itself, for a caller that manages page numbers on its own.
+    pub(crate) fn ensure(&mut self, id: PageId) {
+        assert!((id as usize) < self.max_pages);
+        while self.pages.len() <= id as usize {
+            self.free_list.push(self.pages.len() as PageId);
+            self.pages.push(None);
+        }
+        if self.pages[id as usize].is_none() {
+            // `alloc_page` takes the last free number.
+            let at = self.free_list.iter().position(|&f| f == id);
+            let last = self.free_list.len() - 1;
+            self.free_list.swap(at.expect("free page"), last);
+            self.alloc_page().expect("page number is free");
+        }
+    }
+
     pub fn inc_ref(&mut self, id: PageId) {
         if let Some(Some(p)) = self.pages.get_mut(id as usize) {
             p.ref_count = p.ref_count.saturating_add(1);

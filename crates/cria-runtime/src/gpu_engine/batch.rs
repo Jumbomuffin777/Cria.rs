@@ -2,6 +2,7 @@
 
 use super::hybrid::Hyper;
 use super::*;
+use crate::executor::StepTimes;
 use crate::expert_cache::host_expert;
 use cria_kernels::batch::attention::{
     AttentionBuffers, AttentionStep, PAGE, PageFormat, PageLayout, TAIL, attention_columns,
@@ -23,8 +24,8 @@ use cria_kernels::cpu_experts;
 use cria_kernels::recurrent::LexicalWeights;
 use cubecl::bytes::Bytes;
 use cubecl::server::ServerError;
-use rayon::prelude::*;
 use std::future::Future;
+use std::time::Instant;
 
 /// Sizes of the fixed device buffers. They bound every step and never grow.
 #[derive(Debug, Clone, Copy)]
@@ -214,6 +215,7 @@ pub struct BatchEngine {
     snapshots: Handle,
     table: Vec<u32>,
     table_dirty: bool,
+    times: StepTimes,
 }
 
 fn matrix(m: &GpuQuantMatrix) -> Result<Matrix, RuntimeError> {
@@ -243,9 +245,11 @@ fn joined(m: &Option<GpuQuantMatrix>) -> Result<Matrix, RuntimeError> {
 
 /// Launch shape of a product. Few, wide rows are split so that enough planes take part.
 fn geometry(w: &Matrix, rows: usize) -> Geometry {
+    // Reading a huge matrix takes longer than using it, so more rows share each read.
+    let huge = w.m > 1 << 16;
     Geometry {
-        tile: rows.min(8),
-        run: if w.m <= 512 || w.m > 1 << 16 { 4 } else { 2 },
+        tile: rows.min(if huge { 16 } else { 8 }),
+        run: if w.m <= 512 || huge { 4 } else { 2 },
         split: w.m <= 512,
     }
 }
@@ -538,6 +542,7 @@ impl BatchEngine {
             snapshots: floats((config.snapshots * stride).max(1)),
             table: vec![0; config.slots * table_stride],
             table_dirty: true,
+            times: StepTimes::default(),
             embed_name: engine.embed_name.clone(),
             bundle: engine.bundle.clone(),
             client: c,
@@ -561,6 +566,15 @@ impl BatchEngine {
 
     pub fn config(&self) -> &BatchConfig {
         &self.config
+    }
+
+    /// Host time by kind of work since the engine started.
+    pub fn times(&self) -> StepTimes {
+        self.times
+    }
+
+    pub fn vocab(&self) -> usize {
+        self.model.dimensions.vocab_size
     }
 
     /// Device memory of the engine's buffers, without weights.
@@ -713,12 +727,8 @@ impl BatchEngine {
                     })
                 })
                 .collect();
-            let model = &self.model;
-            let found = histories
-                .par_iter()
-                .map(|tokens| lexical.tables.embedding(model, tokens))
-                .collect::<Result<Vec<_>, _>>()?;
-            self.refresh(&self.buffers.lexical_rows, &found.concat());
+            let found = lexical.tables.embeddings(&self.model, &histories)?;
+            self.refresh(&self.buffers.lexical_rows, &found);
         }
         let count = outputs.len();
         self.refresh(
@@ -756,9 +766,16 @@ impl BatchEngine {
     /// Run one step. Returns the logits of every requested row in segment order.
     pub fn step(&mut self, segments: &[Segment<'_>]) -> Result<Vec<Vec<f32>>, RuntimeError> {
         self.check(segments)?;
+        let start = Instant::now();
         let (shape, outputs) = self.prepare(segments)?;
+        self.times.inputs += start.elapsed().as_secs_f64();
+        let start = Instant::now();
+        let other = self.times.picks + self.times.experts + self.times.swaps;
         let rows = segments.iter().map(|s| s.tokens.len()).sum();
         self.launch(shape, rows)?;
+        let other = self.times.picks + self.times.experts + self.times.swaps - other;
+        self.times.launch += start.elapsed().as_secs_f64() - other;
+        let start = Instant::now();
         if outputs == 0 {
             return Ok(Vec::new());
         }
@@ -766,6 +783,7 @@ impl BatchEngine {
         let logits = &self.buffers.logits;
         let rest = logits.size_in_used() - (outputs * vocab * 4) as u64;
         let all = read_f32_handle(&self.client, logits.clone().offset_end(rest))?;
+        self.times.logits += start.elapsed().as_secs_f64();
         Ok(all.chunks_exact(vocab).map(<[f32]>::to_vec).collect())
     }
 
@@ -817,7 +835,9 @@ impl BatchEngine {
         if shape.outputs > 0 {
             self.finish(shape);
         }
+        let start = Instant::now();
         self.swap_experts(active);
+        self.times.swaps += start.elapsed().as_secs_f64();
         Ok(())
     }
 
@@ -1041,8 +1061,11 @@ impl BatchEngine {
         active: usize,
         reading: impl Future<Output = Result<Vec<Bytes>, ServerError>>,
     ) -> Result<bool, RuntimeError> {
+        let start = Instant::now();
         let read =
             pollster::block_on(reading).map_err(|e| RuntimeError::Readback(format!("{e:?}")))?;
+        self.times.picks += start.elapsed().as_secs_f64();
+        let start = Instant::now();
         let ids: &[u32] = bytemuck::cast_slice(&read[0]);
         let weights: &[f32] = bytemuck::cast_slice(&read[1]);
         let input: &[f32] = bytemuck::cast_slice(&read[2]);
@@ -1074,6 +1097,7 @@ impl BatchEngine {
             }
         }
         self.refresh(&self.buffers.overflow, &sums);
+        self.times.experts += start.elapsed().as_secs_f64();
         Ok(true)
     }
 

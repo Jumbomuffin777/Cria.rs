@@ -1,0 +1,205 @@
+//! Open a model for many requests: plan its memory, load it, and put a scheduler on top.
+
+use crate::RuntimeError;
+use crate::executor::{Executor, Limits, PAGE_TOKENS, SequentialExecutor};
+use crate::expert_cache::TieredExpertConfig;
+use crate::gpu_engine::GpuEngine;
+use crate::paged_kv::KvCacheFormat;
+use crate::qwen4::Lexical;
+use crate::slots::{SlotConfig, SlotManager};
+use cria_ocp::OcpBundle;
+use cria_planner::{
+    ExecutionPlan, KvFormat, MemoryTopology, PlanRequest, SystemProbe, build_auto_plan, build_plan,
+};
+use cria_recipes::{HardwareRecipe, QuantFormat};
+use cubecl::prelude::Client;
+use std::sync::Arc;
+
+/// Capacities to open a model with.
+#[derive(Debug, Clone)]
+pub struct ServingOptions {
+    pub slots: usize,
+    /// Tokens one request can hold, prompt and answer together.
+    pub context: usize,
+    /// Tokens per step.
+    pub rows: usize,
+    /// Tokens that all requests and cached prefixes hold together.
+    pub kv_tokens: usize,
+    /// `None` takes the most exact format that keeps all experts in VRAM.
+    pub kv_format: Option<KvFormat>,
+    pub drafts: usize,
+    /// Memory for prefix snapshots.
+    pub snapshot_bytes: usize,
+    /// VRAM to use, instead of what is free now.
+    pub vram_budget: Option<u64>,
+    pub config: SlotConfig,
+}
+
+impl ServingOptions {
+    pub fn new(slots: usize, context: usize) -> Self {
+        Self {
+            slots,
+            context,
+            rows: 64,
+            kv_tokens: slots * context,
+            kv_format: None,
+            drafts: 0,
+            snapshot_bytes: cria_recipes::DEFAULT_CHECKPOINT_BYTES,
+            vram_budget: None,
+            config: SlotConfig::default(),
+        }
+    }
+}
+
+/// A loaded model with its scheduler.
+pub struct Serving {
+    pub engine: Arc<GpuEngine>,
+    pub slots: SlotManager,
+    /// Memory plan of batched models.
+    pub plan: Option<ExecutionPlan>,
+}
+
+/// Plan `bundle` for device `gpu` of `topology`.
+pub fn plan_serving(
+    bundle: &OcpBundle,
+    probe: &SystemProbe,
+    gpu: usize,
+    o: &ServingOptions,
+) -> Result<ExecutionPlan, RuntimeError> {
+    let fail = |e: &dyn std::fmt::Display| RuntimeError::Model(format!("planning failed: {e}"));
+    let mut topology = MemoryTopology::from_probe(probe);
+    topology.gpus.retain(|g| g.index == gpu);
+    let hardware = HardwareRecipe::from_toml_str(include_str!(
+        "../../../recipes/hardware/nvidia-sm89-ada.toml"
+    ))
+    .map_err(|e| fail(&e))?;
+    let request = PlanRequest {
+        context_len: o.context,
+        slots: o.slots,
+        checkpoint_budget_bytes: o.snapshot_bytes,
+        batch_rows: o.rows,
+        drafts: o.drafts,
+        kv_tokens: Some(o.kv_tokens),
+        vram_budget_override: o.vram_budget,
+        int8_kv: o.kv_format == Some(KvFormat::Int8),
+        kv_cache_dtype: match o.kv_format {
+            Some(KvFormat::Fp16) => Some(QuantFormat::Fp16),
+            Some(KvFormat::Fp8) => Some(QuantFormat::Fp8E4m3),
+            _ => None,
+        },
+        ..PlanRequest::default()
+    };
+    let build = if o.kv_format.is_some() {
+        build_plan
+    } else {
+        build_auto_plan
+    };
+    let m = &bundle.manifest;
+    build(
+        &m.model_recipe,
+        &m.quant_recipe,
+        &hardware,
+        &topology,
+        &request,
+        Some(m),
+    )
+    .map_err(|e| fail(&e))
+}
+
+/// Load `bundle` on one device. `gpu` is its index in the probe.
+pub fn open_serving(
+    bundle: Arc<OcpBundle>,
+    client: Client,
+    probe: &SystemProbe,
+    gpu: usize,
+    o: &ServingOptions,
+) -> Result<Serving, RuntimeError> {
+    if bundle.manifest.model_recipe.qwen4.is_some() {
+        let plan = plan_serving(&bundle, probe, gpu, o)?;
+        return open_planned(bundle, client, plan, o.config);
+    }
+    let engine = Arc::new(GpuEngine::load_single(bundle, client)?);
+    let format = match o.kv_format {
+        None | Some(KvFormat::F32) => KvCacheFormat::F32Exact,
+        Some(KvFormat::Fp16) => KvCacheFormat::Fp16,
+        Some(KvFormat::Int8) => KvCacheFormat::Int8,
+        Some(KvFormat::Fp8) => KvCacheFormat::Fp8E4m3,
+    };
+    let limits = Limits {
+        slots: o.slots,
+        rows: o.rows.max(o.slots * (1 + o.drafts)),
+        outputs: o.slots * (1 + o.drafts),
+        context: o.context,
+        pages: o.kv_tokens.div_ceil(PAGE_TOKENS),
+        drafts: o.drafts,
+        snapshots: 0,
+        // Filled in from the model.
+        vocab: 0,
+        recurrent: false,
+    };
+    let mut executor = SequentialExecutor::new(Arc::clone(&engine), format, limits);
+    if executor.limits().recurrent {
+        let bytes = executor.snapshot_bytes().max(1);
+        let limits = Limits {
+            snapshots: o.snapshot_bytes / bytes,
+            ..limits
+        };
+        executor = SequentialExecutor::new(Arc::clone(&engine), format, limits);
+    }
+    Ok(Serving {
+        slots: SlotManager::new(Box::new(executor), o.config),
+        engine,
+        plan: None,
+    })
+}
+
+/// Load a model with a finished plan for batched steps.
+pub fn open_planned(
+    bundle: Arc<OcpBundle>,
+    client: Client,
+    plan: ExecutionPlan,
+    config: SlotConfig,
+) -> Result<Serving, RuntimeError> {
+    let batch = plan
+        .batch
+        .ok_or_else(|| RuntimeError::Model("the plan has no batched steps".into()))?;
+    warm_tables(&bundle);
+    let tiers = TieredExpertConfig::default();
+    let engine = GpuEngine::from_plan(bundle, &plan, |_| Ok(client.clone()), tiers)?;
+    let executor = engine.batch(batch.shape.into())?;
+    Ok(Serving {
+        engine: Arc::new(engine),
+        slots: SlotManager::new(Box::new(executor), config),
+        plan: Some(plan),
+    })
+}
+
+/// Read the n-gram tables into the system's file cache, in the background and only if most of the
+/// free memory stays free. Every token needs rows from random places, and each one that is not in
+/// memory waits for the disk. The system takes the cache back whenever a program needs memory.
+fn warm_tables(bundle: &Arc<OcpBundle>) {
+    let names = Lexical::table_names(&bundle.manifest.model_recipe);
+    let len = |name: &String| Some(bundle.tensor_view(name).ok()?.data.len() as u64);
+    let bytes: u64 = names.iter().filter_map(len).sum();
+    let free = sysinfo::System::new().map_or(0, |mut system| {
+        system.refresh_memory();
+        system.available_memory()
+    });
+    if bytes == 0 || free < 2 * bytes {
+        return;
+    }
+    let bundle = Arc::clone(bundle);
+    let read = move || {
+        for name in names {
+            let Ok(view) = bundle.tensor_view(&name) else {
+                return;
+            };
+            let touched = view.data.iter().step_by(4096).fold(0u8, |x, b| x ^ b);
+            std::hint::black_box(touched);
+        }
+    };
+    // Without the thread, lookups are only slower.
+    let _ = std::thread::Builder::new()
+        .name("cria-warm".into())
+        .spawn(read);
+}

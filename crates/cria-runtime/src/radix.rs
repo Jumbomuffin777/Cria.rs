@@ -1,304 +1,345 @@
-//! Page-granular Radix-Tree Prefix Cache for hybrid Qwen4 (QSA/GQA paged KV + O(1) DeltaNet state).
+//! Prefix cache: a tree of token pages that finished prompts leave behind.
 //!
-//! Each tree node owns one `page_size`-token block, its reference-counted `PageId` per attention
-//! layer, and an optional [`RadixCheckpoint`] containing exact Gated DeltaNet recurrent/conv
-//! states and trailing `recent_tokens` (for PLE n-gram hashing).
+//! Every node owns one page of tokens with its keys and values. A new prompt that starts with the
+//! same tokens reuses those pages. Models with recurrent state can only resume at nodes that also
+//! hold a snapshot of that state.
 
-use crate::paged_kv::{PageId, PagedKvPool};
-use crate::state::DeltaNetLayerState;
+use crate::executor::PAGE_TOKENS;
+use crate::paged_kv::PageId;
 use std::collections::HashMap;
 
-/// Exact recurrent + PLE history snapshot stored at a radix checkpoint node.
+/// Hands out pool pages and counts their users.
 #[derive(Debug, Clone)]
-pub struct RadixCheckpoint {
-    pub deltanet_states: Vec<DeltaNetLayerState>,
-    pub recent_tokens: Vec<u32>,
+pub struct PageAllocator {
+    users: Vec<u32>,
+    free: Vec<PageId>,
 }
 
-struct RadixNode {
-    parent: Option<usize>,
-    token_block: Vec<u32>,
-    /// One `PageId` per attention layer (owned by the radix tree via `ref_count`).
-    kv_pages: Vec<PageId>,
-    checkpoint: Option<RadixCheckpoint>,
+impl PageAllocator {
+    pub fn new(pages: usize) -> Self {
+        Self {
+            users: vec![0; pages],
+            free: (0..pages as PageId).rev().collect(),
+        }
+    }
+
+    pub fn alloc(&mut self) -> Option<PageId> {
+        let page = self.free.pop()?;
+        self.users[page as usize] = 1;
+        Some(page)
+    }
+
+    pub fn retain(&mut self, page: PageId) {
+        assert!(self.users[page as usize] > 0, "page {page} is free");
+        self.users[page as usize] += 1;
+    }
+
+    /// Give up one use. Returns whether the page is free now.
+    pub fn release(&mut self, page: PageId) -> bool {
+        let users = &mut self.users[page as usize];
+        assert!(*users > 0, "page {page} is free");
+        *users -= 1;
+        if *users == 0 {
+            self.free.push(page);
+        }
+        *users == 0
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.users.len()
+    }
+
+    pub fn available(&self) -> usize {
+        self.free.len()
+    }
+
+    pub fn used(&self) -> usize {
+        self.users.len() - self.free.len()
+    }
+
+    /// Pages with more than one user.
+    pub fn shared(&self) -> usize {
+        self.users.iter().filter(|&&u| u > 1).count()
+    }
+}
+
+struct Node {
+    parent: usize,
+    block: Vec<u32>,
+    page: PageId,
+    snapshot: Option<usize>,
     children: HashMap<Vec<u32>, usize>,
-    pin_count: u32,
-    last_access: u64,
+    /// Active slots whose sequence runs through this node.
+    pins: u32,
+    used: u64,
 }
 
-/// Result of matching a prompt against [`RadixPrefixCache`].
+/// The longest reusable start of a prompt.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PrefixMatch {
-    pub matched_tokens: usize,
-    /// Per-attention-layer list of shared `PageId`s (`caller` must `inc_ref` if attaching!).
-    pub layer_kv_pages: Vec<Vec<PageId>>,
-    pub deltanet_states: Vec<DeltaNetLayerState>,
-    pub recent_tokens: Vec<u32>,
-    pub matched_node_id: usize,
+    pub tokens: usize,
+    pub pages: Vec<PageId>,
+    pub snapshot: Option<usize>,
+    pub node: usize,
 }
 
-/// Page-aligned Radix Prefix Cache storing shared KV pages and DeltaNet state snapshots.
+/// Pages and snapshots that an eviction gave back.
+#[derive(Debug, Default)]
+pub struct Evicted {
+    pub pages: Vec<PageId>,
+    pub snapshots: Vec<usize>,
+}
+
+/// Tree of cached prompt pages. Node 0 is the empty prefix.
 pub struct RadixPrefixCache {
-    pub page_size: usize,
-    pub num_attn_layers: usize,
-    pub checkpoint_stride_pages: usize,
-    nodes: Vec<Option<RadixNode>>,
-    tick: u64,
+    nodes: Vec<Option<Node>>,
     vacant: Vec<usize>,
+    clock: u64,
+    /// Whether a sequence can only resume at a snapshot.
+    recurrent: bool,
 }
 
 impl RadixPrefixCache {
-    pub fn new(page_size: usize, num_attn_layers: usize, checkpoint_stride_pages: usize) -> Self {
-        let root = RadixNode {
-            parent: None,
-            token_block: Vec::new(),
-            kv_pages: Vec::new(),
-            checkpoint: None,
+    pub fn new(recurrent: bool) -> Self {
+        let root = Node {
+            parent: 0,
+            block: Vec::new(),
+            page: 0,
+            snapshot: None,
             children: HashMap::new(),
-            pin_count: 1, // Root is permanently pinned.
-            last_access: 0,
+            pins: 1,
+            used: 0,
         };
         Self {
-            page_size: page_size.max(1),
-            num_attn_layers,
-            checkpoint_stride_pages: checkpoint_stride_pages.max(1),
             nodes: vec![Some(root)],
-            tick: 0,
             vacant: Vec::new(),
+            clock: 0,
+            recurrent,
         }
     }
 
-    pub fn node_count(&self) -> usize {
-        self.nodes.iter().filter(|n| n.is_some()).count()
+    fn node(&self, id: usize) -> &Node {
+        self.nodes[id].as_ref().expect("live node")
+    }
+
+    fn node_mut(&mut self, id: usize) -> &mut Node {
+        self.nodes[id].as_mut().expect("live node")
+    }
+
+    fn live(&self) -> impl Iterator<Item = (usize, &Node)> {
+        let nodes = self.nodes.iter().enumerate().skip(1);
+        nodes.filter_map(|(id, n)| Some((id, n.as_ref()?)))
     }
 
     pub fn cached_pages(&self) -> usize {
-        self.nodes
-            .iter()
-            .filter_map(|n| n.as_ref())
-            .map(|n| n.kv_pages.len())
-            .sum()
+        self.live().count()
     }
 
-    /// Match the longest prefix of `tokens` aligned to `page_size` AND a valid checkpoint node.
-    ///
-    /// Leaves at least 1 token unmatched so the caller always runs the final prompt token to
-    /// produce logits for sampling.
-    pub fn match_prefix(
+    pub fn snapshot_count(&self) -> usize {
+        self.live().filter(|(_, n)| n.snapshot.is_some()).count()
+    }
+
+    /// Find the longest cached start of `tokens`. At least one token is always left to run, because
+    /// its logits are needed.
+    pub fn find(&mut self, tokens: &[u32]) -> PrefixMatch {
+        self.clock += 1;
+        let mut best = PrefixMatch::default();
+        let mut pages = Vec::new();
+        let mut at = 0;
+        let whole = tokens.len().saturating_sub(1) / PAGE_TOKENS;
+        for block in tokens.as_chunks::<PAGE_TOKENS>().0.iter().take(whole) {
+            let Some(&child) = self.node(at).children.get(&block[..]) else {
+                break;
+            };
+            at = child;
+            let clock = self.clock;
+            let recurrent = self.recurrent;
+            let node = self.node_mut(at);
+            node.used = clock;
+            pages.push(node.page);
+            if node.snapshot.is_some() || !recurrent {
+                best = PrefixMatch {
+                    tokens: pages.len() * PAGE_TOKENS,
+                    pages: Vec::new(),
+                    snapshot: node.snapshot,
+                    node: at,
+                };
+            }
+        }
+        pages.truncate(best.tokens / PAGE_TOKENS);
+        best.pages = pages;
+        best
+    }
+
+    /// Protect a node and its ancestors from eviction.
+    pub fn pin(&mut self, mut id: usize) {
+        while id != 0 {
+            let node = self.node_mut(id);
+            node.pins += 1;
+            id = node.parent;
+        }
+    }
+
+    pub fn unpin(&mut self, mut id: usize) {
+        while id != 0 {
+            let node = self.node_mut(id);
+            node.pins -= 1;
+            id = node.parent;
+        }
+    }
+
+    /// Cache `page` for `block` after `parent`, unless the same tokens are cached already.
+    pub fn insert(
         &mut self,
-        tokens: &[u32],
-        default_deltanet: &[DeltaNetLayerState],
-    ) -> PrefixMatch {
-        self.tick += 1;
-        let max_match_tokens = tokens.len().saturating_sub(1);
-        let max_blocks = max_match_tokens / self.page_size;
-
-        let mut cur = 0usize;
-        let mut collected_pages: Vec<Vec<PageId>> =
-            (0..self.num_attn_layers).map(|_| Vec::new()).collect();
-        let mut best_node = 0usize;
-        let mut best_blocks = 0usize;
-
-        for blk_idx in 0..max_blocks {
-            let start = blk_idx * self.page_size;
-            let block = &tokens[start..start + self.page_size];
-            let next_id = self.nodes[cur]
-                .as_ref()
-                .and_then(|n| n.children.get(block).copied());
-            let Some(child_id) = next_id else {
-                break;
-            };
-            cur = child_id;
-            let node = self.nodes[cur].as_mut().unwrap();
-            node.last_access = self.tick;
-            for (l, &pid) in node.kv_pages.iter().enumerate() {
-                collected_pages[l].push(pid);
-            }
-            if node.checkpoint.is_some() {
-                best_node = cur;
-                best_blocks = blk_idx + 1;
-            }
-        }
-
-        for pages in &mut collected_pages {
-            pages.truncate(best_blocks);
-        }
-        match self.nodes[best_node]
-            .as_ref()
-            .and_then(|n| n.checkpoint.clone())
-        {
-            Some(cp) => PrefixMatch {
-                matched_tokens: best_blocks * self.page_size,
-                layer_kv_pages: collected_pages,
-                deltanet_states: cp.deltanet_states,
-                recent_tokens: cp.recent_tokens,
-                matched_node_id: best_node,
-            },
-            None => PrefixMatch {
-                matched_tokens: 0,
-                layer_kv_pages: (0..self.num_attn_layers).map(|_| Vec::new()).collect(),
-                deltanet_states: default_deltanet.to_vec(),
-                recent_tokens: Vec::new(),
-                matched_node_id: 0,
-            },
-        }
-    }
-
-    pub fn checkpoint_count(&self) -> usize {
-        self.nodes
-            .iter()
-            .flatten()
-            .filter(|n| n.checkpoint.is_some())
-            .count()
-    }
-
-    // Live slots own state copies. A snapshot can be dropped even on a pinned path.
-    pub(crate) fn reserve_checkpoint(&mut self, capacity: usize) -> bool {
-        if capacity == 0 {
-            return false;
-        }
-        if capacity != usize::MAX
-            && self.checkpoint_count() >= capacity
-            && let Some(n) = self
-                .nodes
-                .iter_mut()
-                .flatten()
-                .filter(|n| n.checkpoint.is_some())
-                .min_by_key(|n| n.last_access)
-        {
-            n.checkpoint = None;
-        }
-        true
-    }
-
-    /// Increment pin count along the path from `node_id` up to root.
-    pub fn pin_path(&mut self, mut node_id: usize) {
-        while node_id != 0 {
-            let parent = if let Some(Some(n)) = self.nodes.get_mut(node_id) {
-                n.pin_count = n.pin_count.saturating_add(1);
-                n.parent
-            } else {
-                break;
-            };
-            match parent {
-                Some(p) => node_id = p,
-                None => break,
-            }
-        }
-    }
-
-    /// Decrement pin count along the path from `node_id` up to root.
-    pub fn unpin_path(&mut self, mut node_id: usize) {
-        while node_id != 0 {
-            let parent = if let Some(Some(n)) = self.nodes.get_mut(node_id) {
-                n.pin_count = n.pin_count.saturating_sub(1);
-                n.parent
-            } else {
-                break;
-            };
-            match parent {
-                Some(p) => node_id = p,
-                None => break,
-            }
-        }
-    }
-
-    /// Insert or reuse a child node for `block` under `parent_node`.
-    /// Increments `pool.inc_ref` on newly cached `layer_page_ids`.
-    pub fn insert_page_step(
-        &mut self,
-        parent_node: usize,
+        parent: usize,
         block: &[u32],
-        layer_page_ids: Vec<PageId>,
-        checkpoint: Option<RadixCheckpoint>,
-        pool: &mut PagedKvPool,
+        page: PageId,
+        pages: &mut PageAllocator,
     ) -> usize {
-        self.tick += 1;
-        if let Some(existing) = self.nodes[parent_node]
-            .as_ref()
-            .and_then(|n| n.children.get(block).copied())
-        {
-            let node = self.nodes[existing].as_mut().unwrap();
-            node.last_access = self.tick;
-            if node.checkpoint.is_none() && checkpoint.is_some() {
-                node.checkpoint = checkpoint;
-            }
-            return existing;
+        self.clock += 1;
+        if let Some(&known) = self.node(parent).children.get(block) {
+            self.node_mut(known).used = self.clock;
+            return known;
         }
-
-        for &pid in &layer_page_ids {
-            pool.inc_ref(pid);
-        }
-        let new_id = self.vacant.pop().unwrap_or(self.nodes.len());
-        let node = RadixNode {
-            parent: Some(parent_node),
-            token_block: block.to_vec(),
-            kv_pages: layer_page_ids,
-            checkpoint,
+        pages.retain(page);
+        let node = Node {
+            parent,
+            block: block.to_vec(),
+            page,
+            snapshot: None,
             children: HashMap::new(),
-            pin_count: 0,
-            last_access: self.tick,
+            pins: 0,
+            used: self.clock,
         };
-        if new_id == self.nodes.len() {
+        let id = self.vacant.pop().unwrap_or(self.nodes.len());
+        if id == self.nodes.len() {
             self.nodes.push(Some(node));
         } else {
-            self.nodes[new_id] = Some(node);
+            self.nodes[id] = Some(node);
         }
-        if let Some(Some(parent)) = self.nodes.get_mut(parent_node) {
-            parent.children.insert(block.to_vec(), new_id);
-        }
-        new_id
+        self.node_mut(parent).children.insert(block.to_vec(), id);
+        id
     }
 
-    /// Evict unpinned leaf nodes in LRU order until at least `target_free_pages` are freed.
-    pub fn evict_lru_leaves(&mut self, pool: &mut PagedKvPool, target_free_pages: usize) -> usize {
-        let mut freed = 0usize;
-        while freed < target_free_pages {
-            let victim = self
-                .nodes
-                .iter()
-                .enumerate()
-                .skip(1)
-                .filter_map(|(id, opt)| {
-                    let n = opt.as_ref()?;
-                    if n.pin_count == 0 && n.children.is_empty() {
-                        Some((id, n.last_access))
-                    } else {
-                        None
-                    }
-                })
-                .min_by_key(|&(_, ts)| ts)
-                .map(|(id, _)| id);
-            let Some(victim_id) = victim else {
+    pub fn snapshot(&self, id: usize) -> Option<usize> {
+        self.node(id).snapshot
+    }
+
+    pub fn set_snapshot(&mut self, id: usize, snapshot: usize) {
+        self.node_mut(id).snapshot = Some(snapshot);
+    }
+
+    /// Take back the snapshot that was not used for the longest time. Running slots have their own
+    /// state, so this never disturbs them.
+    pub fn take_oldest_snapshot(&mut self) -> Option<usize> {
+        let holders = self.live().filter(|(_, n)| n.snapshot.is_some());
+        let (id, _) = holders.min_by_key(|(_, n)| n.used)?;
+        self.node_mut(id).snapshot.take()
+    }
+
+    /// Drop unused leaves, oldest first, until `need` pages are free or nothing is left to drop.
+    pub fn evict(&mut self, pages: &mut PageAllocator, need: usize) -> Evicted {
+        let mut evicted = Evicted::default();
+        while evicted.pages.len() < need {
+            let leaves = self
+                .live()
+                .filter(|(_, n)| n.pins == 0 && n.children.is_empty());
+            let Some((id, _)) = leaves.min_by_key(|(_, n)| n.used) else {
                 break;
             };
-            let node = self.nodes[victim_id].take().unwrap();
-            self.vacant.push(victim_id);
-            if let Some(parent_id) = node.parent
-                && let Some(Some(parent)) = self.nodes.get_mut(parent_id)
-            {
-                parent.children.remove(&node.token_block);
-            }
-            for pid in node.kv_pages {
-                pool.dec_ref(pid);
-                freed += usize::from(pool.ref_count(pid) == 0);
-            }
+            self.remove(id, pages, &mut evicted);
         }
-        freed
+        evicted
     }
 
-    /// Release all cached pages in the radix tree (for clean shutdown / leak verification).
-    pub fn clear_all(&mut self, pool: &mut PagedKvPool) {
-        for slot in self.nodes.iter_mut().skip(1) {
-            if let Some(node) = slot.take() {
-                for pid in node.kv_pages {
-                    pool.dec_ref(pid);
-                }
+    fn remove(&mut self, id: usize, pages: &mut PageAllocator, evicted: &mut Evicted) {
+        let node = self.nodes[id].take().expect("live node");
+        self.vacant.push(id);
+        if let Some(parent) = self.nodes[node.parent].as_mut() {
+            parent.children.remove(&node.block);
+        }
+        evicted.snapshots.extend(node.snapshot);
+        if pages.release(node.page) {
+            evicted.pages.push(node.page);
+        }
+    }
+
+    /// Drop every node. No slot may be active.
+    pub fn clear(&mut self, pages: &mut PageAllocator) -> Evicted {
+        let mut evicted = Evicted::default();
+        for id in 1..self.nodes.len() {
+            if self.nodes[id].is_some() {
+                self.remove(id, pages, &mut evicted);
             }
         }
-        if let Some(Some(root)) = self.nodes.get_mut(0) {
-            root.children.clear();
-            self.nodes.truncate(1);
-            self.vacant.clear();
+        self.nodes.truncate(1);
+        self.vacant.clear();
+        evicted
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn block(n: u32) -> Vec<u32> {
+        vec![n; PAGE_TOKENS]
+    }
+
+    #[test]
+    fn recurrent_sequences_resume_only_at_snapshots() {
+        let mut pages = PageAllocator::new(8);
+        for recurrent in [true, false] {
+            let mut cache = RadixPrefixCache::new(recurrent);
+            let own: Vec<_> = (0..3).map(|_| pages.alloc().unwrap()).collect();
+            let mut at = 0;
+            for (i, &page) in own.iter().enumerate() {
+                at = cache.insert(at, &block(i as u32), page, &mut pages);
+                if i == 1 {
+                    cache.set_snapshot(at, 7);
+                }
+            }
+            let mut prompt = [block(0), block(1), block(2)].concat();
+            // The last page stays unmatched while it holds the last token.
+            let found = cache.find(&prompt);
+            assert_eq!((found.tokens, found.snapshot), (32, Some(7)));
+            assert_eq!(found.pages, own[..2]);
+            prompt.push(9);
+            assert_eq!(cache.find(&prompt).tokens, if recurrent { 32 } else { 48 });
+            prompt[20] = 9;
+            assert_eq!(cache.find(&prompt).tokens, if recurrent { 0 } else { 16 });
+            for page in own {
+                pages.release(page);
+            }
+            assert_eq!(pages.used(), 3);
+            assert_eq!(cache.clear(&mut pages).snapshots, [7]);
+            assert_eq!(pages.used(), 0);
         }
+    }
+
+    #[test]
+    fn eviction_spares_pinned_paths_and_prefers_old_leaves() {
+        let mut pages = PageAllocator::new(8);
+        let mut cache = RadixPrefixCache::new(false);
+        let mut add = |cache: &mut RadixPrefixCache, parent, n| {
+            let page = pages.alloc().unwrap();
+            let id = cache.insert(parent, &block(n), page, &mut pages);
+            pages.release(page);
+            id
+        };
+        let root = add(&mut cache, 0, 1);
+        let old = add(&mut cache, root, 2);
+        let new = add(&mut cache, root, 3);
+        let pinned = add(&mut cache, root, 4);
+        cache.pin(pinned);
+        cache.find(&[block(1), block(3), block(0)].concat());
+        assert_eq!(cache.evict(&mut pages, 1).pages.len(), 1);
+        assert!(cache.nodes[old].is_none() && cache.nodes[new].is_some());
+        // Only the pinned path remains, no matter how much is asked for.
+        assert_eq!(cache.evict(&mut pages, 8).pages.len(), 1);
+        assert_eq!(cache.cached_pages(), 2);
+        cache.unpin(pinned);
+        assert_eq!(cache.evict(&mut pages, 8).pages.len(), 2);
+        assert_eq!(pages.available(), 8);
     }
 }
