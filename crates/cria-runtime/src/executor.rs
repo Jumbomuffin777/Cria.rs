@@ -5,6 +5,7 @@
 
 use crate::RuntimeError;
 use crate::gpu_engine::{BatchEngine, GpuEngine, Outputs, Segment};
+use crate::math::top1_argmax;
 use crate::paged_kv::{KvCacheFormat, PageId, PagedKvPool};
 use crate::state::DeltaNetLayerState;
 use cria_recipes::{AttentionKind, LayerKind};
@@ -31,6 +32,14 @@ pub struct Limits {
     /// Whether a sequence has state beside its pages. Such a sequence can only resume where a
     /// snapshot was taken.
     pub recurrent: bool,
+}
+
+/// Result of a row that was asked for one.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Output {
+    /// The most likely token, for greedy segments.
+    Best(u32),
+    Logits(Vec<f32>),
 }
 
 /// Where the host spent its time, in seconds since the start.
@@ -74,8 +83,8 @@ pub trait Executor {
     /// Page `page` is not used by any slot or cached prefix anymore.
     fn free_page(&mut self, page: PageId);
 
-    /// Advance one segment per slot and return the requested logits in segment order.
-    fn step(&mut self, segments: &[Segment<'_>]) -> Result<Vec<Vec<f32>>, RuntimeError>;
+    /// Advance one segment per slot and return the requested outputs in segment order.
+    fn step(&mut self, segments: &[Segment<'_>]) -> Result<Vec<Output>, RuntimeError>;
 
     /// Time spent so far, if the executor measures it.
     fn times(&self) -> StepTimes {
@@ -122,7 +131,7 @@ impl Executor for BatchEngine {
     /// The pool is one device buffer, so there is nothing to give back.
     fn free_page(&mut self, _page: PageId) {}
 
-    fn step(&mut self, segments: &[Segment<'_>]) -> Result<Vec<Vec<f32>>, RuntimeError> {
+    fn step(&mut self, segments: &[Segment<'_>]) -> Result<Vec<Output>, RuntimeError> {
         BatchEngine::step(self, segments)
     }
 
@@ -244,8 +253,8 @@ impl Executor for SequentialExecutor {
         }
     }
 
-    fn step(&mut self, segments: &[Segment<'_>]) -> Result<Vec<Vec<f32>>, RuntimeError> {
-        let mut logits = Vec::new();
+    fn step(&mut self, segments: &[Segment<'_>]) -> Result<Vec<Output>, RuntimeError> {
+        let mut outputs = Vec::new();
         for s in segments {
             let sequence = &mut self.slots[s.slot];
             if !sequence.drafted.is_empty() {
@@ -267,10 +276,14 @@ impl Executor for SequentialExecutor {
                 }
                 let last = i + 1 == s.tokens.len();
                 if s.outputs == Outputs::All || (s.outputs == Outputs::Last && last) {
-                    logits.push(out);
+                    outputs.push(if s.greedy {
+                        Output::Best(top1_argmax(&out) as u32)
+                    } else {
+                        Output::Logits(out)
+                    });
                 }
             }
         }
-        Ok(logits)
+        Ok(outputs)
     }
 }

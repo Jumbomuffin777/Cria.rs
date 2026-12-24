@@ -4,14 +4,19 @@
 //! How many depends on measured time: prompts may slow decoding slots down by a set fraction, and
 //! run at full speed while nothing decodes. Finished prompts stay in a prefix cache. When pages run
 //! out, cached prefixes go first, and then the youngest request goes back to the queue.
+//!
+//! With a [`SpeculativeDrafter`], decoding slots also check guesses of their next tokens. A slot can
+//! then gain several tokens in one step, and its answer stays the same.
 
 use crate::RuntimeError;
-use crate::executor::{Executor, Limits, PAGE_TOKENS};
+use crate::executor::{Executor, Limits, Output, PAGE_TOKENS};
 use crate::gpu_engine::{Outputs, Segment};
 use crate::paged_kv::PageId;
 use crate::radix::{Evicted, PageAllocator, RadixPrefixCache};
 use crate::sampling::{Dice, Sampling};
+use crate::speculative::{Calibration, Draft, DraftSlot, SpeculativeDrafter};
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +47,8 @@ pub struct Request {
     /// Tokens that end the answer. They are part of the output.
     pub stop: Vec<u32>,
     pub sampling: Sampling,
+    /// Return the logits that chose the last token.
+    pub logits: bool,
 }
 
 /// Something that happened to a request during a step.
@@ -63,6 +70,7 @@ pub struct SlotOutput {
     pub slot_id: usize,
     pub prompt_tokens: Vec<u32>,
     pub generated_tokens: Vec<u32>,
+    /// Empty unless the request asked for them.
     pub last_logits: Vec<f32>,
     pub prefix_tokens_reused: usize,
     pub prefix_tokens_computed: usize,
@@ -98,6 +106,9 @@ pub struct SlotMetrics {
     /// Requests that lost their pages and had to start over from the queue.
     pub preempted: usize,
     pub generated_tokens: usize,
+    /// Guesses that were checked, and those that were right.
+    pub drafted_tokens: usize,
+    pub accepted_tokens: usize,
     pub steps: usize,
     pub prefix_tokens_reused: usize,
     pub prefix_tokens_computed: usize,
@@ -159,7 +170,13 @@ struct Slot {
     waited: usize,
     reused: usize,
     computed: usize,
+    logits: bool,
     last_logits: Vec<f32>,
+    /// Guesses to check in the next step.
+    draft: Draft,
+    calibration: Calibration,
+    /// Accepted guesses of the last step. The executor has yet to apply their state.
+    replay: usize,
     submitted: Instant,
     first_token: Option<Duration>,
 }
@@ -181,24 +198,53 @@ impl Slot {
             SlotStatus::Prefilling
         }
     }
+
+    /// The next token after `output`.
+    fn draw(&mut self, output: Output) -> u32 {
+        match output {
+            Output::Best(token) => token,
+            Output::Logits(logits) => {
+                let token = self.sampling.draw(&logits, &mut self.dice);
+                if self.logits {
+                    self.last_logits = logits;
+                }
+                token
+            }
+        }
+    }
 }
 
-/// Median of the last few step times.
-#[derive(Debug, Clone, Default)]
-struct Samples(VecDeque<f64>);
+fn median(values: impl Iterator<Item = f64>) -> Option<f64> {
+    let mut sorted: Vec<_> = values.collect();
+    sorted.sort_by(f64::total_cmp);
+    sorted.get(sorted.len() / 2).copied()
+}
 
-impl Samples {
-    fn push(&mut self, seconds: f64) {
-        if self.0.len() == 9 {
+/// Times of the last few steps without prompt tokens. Their rows vary with the number of guesses.
+#[derive(Debug, Clone, Default)]
+struct PlainSteps(VecDeque<(f64, f64)>);
+
+impl PlainSteps {
+    fn push(&mut self, rows: usize, seconds: f64) {
+        if self.0.len() == 15 {
             self.0.pop_front();
         }
-        self.0.push_back(seconds);
+        self.0.push_back((rows as f64, seconds));
     }
 
-    fn median(&self) -> Option<f64> {
-        let mut sorted: Vec<_> = self.0.iter().copied().collect();
-        sorted.sort_by(f64::total_cmp);
-        sorted.get(sorted.len() / 2).copied()
+    /// Time of one more row: the median over all pairs of steps, so outliers do not matter.
+    fn per_row(&self) -> Option<f64> {
+        let pairs = self.0.iter().enumerate().flat_map(|(i, a)| {
+            let later = self.0.iter().skip(i + 1).filter(move |b| a.0 != b.0);
+            later.map(move |b| (b.1 - a.1) / (b.0 - a.0))
+        });
+        Some(median(pairs)?.max(0.0))
+    }
+
+    /// Expected time of a step with `rows` rows.
+    fn at(&self, rows: usize) -> Option<f64> {
+        let slope = self.per_row().unwrap_or(0.0);
+        median(self.0.iter().map(|s| s.1 + slope * (rows as f64 - s.0)))
     }
 }
 
@@ -206,8 +252,9 @@ impl Samples {
 struct Pace {
     limit: f64,
     /// Steps without prompt tokens, by the number of decoding slots.
-    plain: Vec<Samples>,
-    mixed: Samples,
+    plain: Vec<PlainSteps>,
+    /// Slowdown of the last few steps with prompt tokens.
+    mixed: VecDeque<f64>,
     rows: usize,
     since_plain: usize,
 }
@@ -219,8 +266,8 @@ impl Pace {
     fn new(slots: usize, limit: f64) -> Self {
         Self {
             limit,
-            plain: vec![Samples::default(); slots + 1],
-            mixed: Samples::default(),
+            plain: vec![PlainSteps::default(); slots + 1],
+            mixed: VecDeque::new(),
             rows: 1,
             since_plain: 0,
         }
@@ -236,30 +283,44 @@ impl Pace {
         }
     }
 
-    fn record(&mut self, decoding: usize, prompt: usize, seconds: f64) {
+    /// Book a step with `rows` rows of `decoding` slots, and `prompt` more.
+    fn record(&mut self, decoding: usize, rows: usize, prompt: usize, seconds: f64) {
         if decoding == 0 {
             return;
         }
         if prompt == 0 {
-            self.plain[decoding].push(seconds);
+            self.plain[decoding].push(rows, seconds);
             self.since_plain = 0;
             return;
         }
         self.since_plain += 1;
-        self.mixed.push(seconds);
-        let (Some(plain), Some(mixed)) = (self.plain[decoding].median(), self.mixed.median())
-        else {
+        let Some(plain) = self.plain[decoding].at(rows) else {
             return;
         };
-        let allowed = plain * (1.0 + self.limit);
-        let step = (self.rows / 8).max(1);
-        if self.mixed.0.len() >= 3 && mixed > allowed {
-            self.rows = self.rows.saturating_sub(step).max(1);
-            self.mixed.0.clear();
-        } else if self.mixed.0.len() >= 5 && mixed < allowed * 0.97 && prompt >= self.rows {
-            self.rows += step;
-            self.mixed.0.clear();
+        if self.mixed.len() == 9 {
+            self.mixed.pop_front();
         }
+        self.mixed.push_back(seconds / plain);
+        let slowdown = median(self.mixed.iter().copied()).expect("one sample");
+        let allowed = 1.0 + self.limit;
+        let step = (self.rows / 8).max(1);
+        if self.mixed.len() >= 3 && slowdown > allowed {
+            self.rows = self.rows.saturating_sub(step).max(1);
+            self.mixed.clear();
+        } else if self.mixed.len() >= 5 && slowdown < allowed * 0.97 && prompt >= self.rows {
+            self.rows += step;
+            self.mixed.clear();
+        }
+    }
+
+    /// Chance that a guess needs to pay for its row, when steps produce `tokens` tokens on average.
+    /// A row pays if it adds tokens at least as fast as the step does without it.
+    fn worth(&self, decoding: usize, tokens: f64) -> f32 {
+        let plain = &self.plain[decoding];
+        let cost = plain.per_row().zip(plain.at(decoding));
+        cost.map_or(0.3, |(row, step)| {
+            (row * tokens / step).clamp(0.05, 0.9) as f32
+        })
     }
 }
 
@@ -267,12 +328,17 @@ impl Pace {
 struct Work {
     slot: usize,
     rows: usize,
+    /// The last of these rows are guesses.
+    drafts: usize,
     decode: bool,
 }
 
 /// Schedules requests on an [`Executor`].
 pub struct SlotManager {
     executor: Box<dyn Executor>,
+    drafter: Option<Box<dyn SpeculativeDrafter>>,
+    /// Average tokens per slot and step while decoding.
+    gain: f64,
     limits: Limits,
     config: SlotConfig,
     slots: Vec<Option<Slot>>,
@@ -305,10 +371,23 @@ impl SlotManager {
             totals: SlotMetrics::default(),
             warm_reused: 0,
             warm_total: 0,
+            drafter: None,
+            gain: 1.0,
             executor,
             limits,
             config,
         }
+    }
+
+    /// Let `drafter` guess tokens for all requests from now on. It does nothing if the executor was
+    /// set up without room for drafts.
+    pub fn with_drafter(mut self, drafter: Box<dyn SpeculativeDrafter>) -> Self {
+        self.drafter = (self.limits.drafts > 0).then_some(drafter);
+        self
+    }
+
+    pub fn drafter(&self) -> Option<&'static str> {
+        self.drafter.as_ref().map(|d| d.name())
     }
 
     pub fn limits(&self) -> Limits {
@@ -327,6 +406,7 @@ impl SlotManager {
             max_new_tokens,
             stop,
             sampling,
+            logits,
         } = request;
         if prompt.is_empty() {
             return refuse("prompt_tokens must not be empty".into());
@@ -365,7 +445,11 @@ impl SlotManager {
             waited: 0,
             reused: 0,
             computed: 0,
+            logits,
             last_logits: Vec::new(),
+            draft: Draft::default(),
+            calibration: Calibration::default(),
+            replay: 0,
             submitted: Instant::now(),
             first_token: None,
         });
@@ -383,7 +467,7 @@ impl SlotManager {
             prompt,
             max_new_tokens,
             stop,
-            sampling: Sampling::default(),
+            ..Request::default()
         })
     }
 
@@ -518,6 +602,9 @@ impl SlotManager {
             Some(id) if self.limits.recurrent => self.executor.load_snapshot(id, index),
             _ => self.executor.clear_slot(index),
         }
+        if let Some(drafter) = &mut self.drafter {
+            drafter.reset(index);
+        }
     }
 
     /// Give slot `index` pages for its first `tokens` tokens. Returns how many tokens now fit.
@@ -547,6 +634,8 @@ impl SlotManager {
         self.release(&mut slot);
         slot.started = false;
         slot.pos = 0;
+        slot.replay = 0;
+        slot.draft = Draft::default();
         self.totals.preempted += 1;
         self.queue.push_front(slot);
     }
@@ -600,6 +689,7 @@ impl SlotManager {
                     work.push(Work {
                         slot: index,
                         rows: 1,
+                        drafts: 0,
                         decode: true,
                     });
                     break;
@@ -626,7 +716,9 @@ impl SlotManager {
             }
         }
         let decoding = work.len();
-        let free = self.limits.rows.saturating_sub(decoding);
+        self.add_drafts(&mut work);
+        let taken: usize = work.iter().map(|w| w.rows).sum();
+        let free = self.limits.rows.saturating_sub(taken);
         let budget = match decoding {
             0 => free,
             n => self.pace.allowed(n).min(free),
@@ -648,6 +740,7 @@ impl SlotManager {
                 work.push(Work {
                     slot: index,
                     rows,
+                    drafts: 0,
                     decode: false,
                 });
             } else if decoding == 0 {
@@ -670,6 +763,22 @@ impl SlotManager {
         work
     }
 
+    /// Add the guesses of decoding slots, as far as rows, logits and pages reach.
+    fn add_drafts(&mut self, work: &mut [Work]) {
+        // A prompt's last token needs logits too.
+        let most = self.limits.rows.min(self.limits.outputs.saturating_sub(1));
+        let mut free = most.saturating_sub(work.len());
+        for w in work {
+            let slot = self.slots[w.slot].as_ref().expect("planned slot");
+            let (known, wanted) = (slot.tokens.len(), slot.draft.worthy().len().min(free));
+            if wanted > 0 {
+                w.drafts = self.reserve(w.slot, known + wanted) - known;
+                w.rows += w.drafts;
+                free -= w.drafts;
+            }
+        }
+    }
+
     /// Run one step. Returns the number of processed tokens, which is zero when there is nothing to
     /// do at the moment.
     pub fn step_all(&mut self) -> Result<usize, RuntimeError> {
@@ -678,45 +787,116 @@ impl SlotManager {
         if work.is_empty() {
             return Ok(0);
         }
-        let segments: Vec<_> = work
+        let tokens: Vec<Vec<u32>> = work
             .iter()
             .map(|w| {
                 let slot = self.slots[w.slot].as_ref().expect("planned slot");
-                let end = slot.pos + w.rows;
+                let known = &slot.tokens[slot.pos..slot.pos + w.rows - w.drafts];
+                [known, &slot.draft.worthy()[..w.drafts]].concat()
+            })
+            .collect();
+        let segments: Vec<_> = work
+            .iter()
+            .zip(&tokens)
+            .map(|(w, tokens)| {
+                let slot = self.slots[w.slot].as_ref().expect("planned slot");
+                let certain = w.rows - w.drafts;
                 Segment {
                     slot: w.slot,
                     pos: slot.pos,
-                    tokens: &slot.tokens[slot.pos..end],
+                    tokens,
                     previous: &slot.tokens[..slot.pos],
-                    replay: 0,
-                    certain: w.rows,
-                    outputs: if end == slot.tokens.len() {
+                    replay: slot.replay,
+                    certain,
+                    outputs: if w.drafts > 0 {
+                        Outputs::All
+                    } else if slot.pos + certain == slot.tokens.len() {
                         Outputs::Last
                     } else {
                         Outputs::None
                     },
+                    greedy: slot.sampling.is_greedy() && !slot.logits,
                 }
             })
             .collect();
         let started = Instant::now();
-        let mut logits = self.executor.step(&segments)?.into_iter();
-        let seconds = started.elapsed().as_secs_f64();
+        let mut outputs = self.executor.step(&segments)?.into_iter();
         let decoding = work.iter().filter(|w| w.decode).count();
+        let rows: usize = work.iter().filter(|w| w.decode).map(|w| w.rows).sum();
         let total: usize = work.iter().map(|w| w.rows).sum();
-        self.pace.record(decoding, total - decoding, seconds);
         self.totals.steps += 1;
+        let mut first = 0;
+        let mut kept = Vec::new();
         for w in work {
-            self.advance(w, &mut logits);
+            let slot = self.slots[w.slot].as_ref().expect("planned slot");
+            let (id, index, pos, next) = (slot.id, w.slot, slot.pos, first + w.rows);
+            let valid = self.advance(w, &mut outputs);
+            if self.slots[index].as_ref().is_some_and(|s| s.id == id) {
+                kept.push((index, first..first + valid, pos));
+            }
+            first = next;
         }
+        self.guess(kept, decoding)?;
+        let seconds = started.elapsed().as_secs_f64();
+        self.pace.record(decoding, rows, total - rows, seconds);
         self.totals.peak_pages_shared = self.totals.peak_pages_shared.max(self.pages.shared());
         Ok(total)
     }
 
-    /// Book the processed rows of one slot and draw its next token.
-    fn advance(&mut self, w: Work, logits: &mut impl Iterator<Item = Vec<f32>>) {
+    /// Ask the drafter for the next tokens of the slots in `kept`, given as slot, valid rows of the
+    /// step, and position of the first one.
+    fn guess(
+        &mut self,
+        kept: Vec<(usize, Range<usize>, usize)>,
+        decoding: usize,
+    ) -> Result<(), RuntimeError> {
+        let Some(drafter) = &mut self.drafter else {
+            return Ok(());
+        };
+        let worth = self.pace.worth(decoding, self.gain * decoding as f64);
+        let asks: Vec<_> = kept
+            .into_iter()
+            .map(|(index, rows, pos)| {
+                let slot = self.slots[index].as_ref().expect("still active");
+                let answered = slot.tokens.len() - slot.prompt;
+                // The step that checks the guesses adds one token of its own.
+                let left = slot.max_new.saturating_sub(answered + 1);
+                let room = self.limits.context - slot.tokens.len();
+                DraftSlot {
+                    slot: index,
+                    tokens: &slot.tokens,
+                    rows,
+                    pos,
+                    limit: if slot.decoding() {
+                        self.limits.drafts.min(left).min(room)
+                    } else {
+                        0
+                    },
+                    sampling: slot.sampling,
+                    dice: slot.dice.clone(),
+                    calibration: &slot.calibration,
+                }
+            })
+            .collect();
+        if asks.is_empty() {
+            return Ok(());
+        }
+        let drafts = drafter.draft(&mut *self.executor, &asks, worth)?;
+        let slots: Vec<_> = asks.iter().map(|a| a.slot).collect();
+        for (index, draft) in slots.into_iter().zip(drafts) {
+            self.slots[index].as_mut().expect("still active").draft = draft;
+        }
+        Ok(())
+    }
+
+    /// Book the processed rows of one slot and draw its next tokens. Returns how many of the rows
+    /// belong to the sequence, which leaves out wrong guesses.
+    fn advance(&mut self, w: Work, outputs: &mut impl Iterator<Item = Output>) -> usize {
+        let certain = w.rows - w.drafts;
         let slot = self.slots[w.slot].as_mut().expect("planned slot");
         let from = slot.pos;
-        slot.pos += w.rows;
+        slot.pos += certain;
+        slot.replay = 0;
         if !w.decode {
             slot.waited = 0;
             slot.computed += w.rows;
@@ -725,23 +905,44 @@ impl SlotManager {
         }
         let slot = self.slots[w.slot].as_mut().expect("planned slot");
         if slot.left() > 0 {
-            return;
+            return certain;
         }
-        slot.last_logits = logits.next().expect("logits of the last token");
-        if slot.tokens.len() - slot.prompt >= slot.max_new {
+        let outputs: Vec<_> = outputs.take(1 + w.drafts).collect();
+        let empty = slot.tokens.len() - slot.prompt >= slot.max_new;
+        // Every token is drawn as without guesses. The first difference ends the step for this slot.
+        let mut drawn = Vec::new();
+        let draft = std::mem::take(&mut slot.draft);
+        for (i, output) in outputs.into_iter().enumerate() {
+            let token = slot.draw(output);
+            drawn.push(token);
+            if i >= w.drafts || draft.worthy()[i] != token {
+                break;
+            }
+        }
+        if empty {
             // Only prompts without an answer get here.
-            return self.finish(w.slot, FinishReason::Length);
+            self.finish(w.slot, FinishReason::Length);
+            return certain;
         }
-        let token = if slot.sampling.is_greedy() {
-            crate::math::top1_argmax(&slot.last_logits) as u32
-        } else {
-            let choices = slot.sampling.distribution(&slot.last_logits);
-            slot.dice.draw(&choices)
-        };
-        self.push_token(w.slot, token);
+        let accepted = drawn.len() - 1;
+        slot.pos += accepted;
+        slot.replay = accepted;
+        slot.calibration.record(&draft, &drawn);
+        if w.decode {
+            self.totals.drafted_tokens += w.drafts;
+            self.totals.accepted_tokens += accepted;
+            self.gain += 0.05 * (drawn.len() as f64 - self.gain);
+        }
+        for token in drawn {
+            if !self.push_token(w.slot, token) {
+                break;
+            }
+        }
+        certain + accepted
     }
 
-    fn push_token(&mut self, index: usize, token: u32) {
+    /// Add a token to the answer. Returns whether the answer goes on.
+    fn push_token(&mut self, index: usize, token: u32) -> bool {
         let slot = self.slots[index].as_mut().expect("active slot");
         slot.tokens.push(token);
         slot.first_token
@@ -763,6 +964,7 @@ impl SlotManager {
         if let Some(reason) = reason {
             self.finish(index, reason);
         }
+        reason.is_none()
     }
 
     /// Put prompt pages that were completed since `from` into the prefix cache.
@@ -909,6 +1111,8 @@ mod tests {
     struct Fake {
         limits: Limits,
         slots: Vec<State>,
+        /// States after the certain rows of the last step and after each of its guesses.
+        drafted: Vec<Vec<State>>,
         snapshots: Vec<State>,
         table: Vec<Vec<PageId>>,
         pages: Vec<[u32; PAGE_TOKENS]>,
@@ -925,12 +1129,15 @@ mod tests {
         }
         fn clear_slot(&mut self, slot: usize) {
             self.slots[slot] = State::default();
+            self.drafted[slot].clear();
         }
         fn save_snapshot(&mut self, slot: usize, id: usize) {
+            assert!(self.drafted[slot].is_empty(), "guesses are not settled");
             self.snapshots[id] = self.slots[slot];
         }
         fn load_snapshot(&mut self, id: usize, slot: usize) {
             self.slots[slot] = self.snapshots[id];
+            self.drafted[slot].clear();
         }
         fn map_page(&mut self, slot: usize, index: usize, page: PageId) {
             self.table[slot].truncate(index);
@@ -940,13 +1147,19 @@ mod tests {
         fn free_page(&mut self, page: PageId) {
             self.pages[page as usize] = [FREE; PAGE_TOKENS];
         }
-        fn step(&mut self, segments: &[Segment<'_>]) -> Result<Vec<Vec<f32>>, RuntimeError> {
+        fn step(&mut self, segments: &[Segment<'_>]) -> Result<Vec<Output>, RuntimeError> {
             let rows: Vec<_> = segments.iter().map(|s| s.tokens.len()).collect();
             assert!(rows.iter().sum::<usize>() <= self.limits.rows);
             self.steps.borrow_mut().push(rows);
-            let mut logits = Vec::new();
+            let mut outputs = Vec::new();
             for s in segments {
                 let state = &mut self.slots[s.slot];
+                let drafted = std::mem::take(&mut self.drafted[s.slot]);
+                match drafted.get(s.replay) {
+                    Some(settled) => *state = *settled,
+                    None => assert_eq!(s.replay, 0, "nothing to replay"),
+                }
+                assert!(s.tokens.len() - s.certain <= self.limits.drafts);
                 if !self.limits.recurrent {
                     // Only pages carry the sequence, so any whole prefix can be resumed.
                     let hash = s.previous.iter().fold(0, |h, &t| mix(h, t));
@@ -963,31 +1176,86 @@ mod tests {
                     let at = s.pos + i;
                     self.pages[table[at / PAGE_TOKENS] as usize][at % PAGE_TOKENS] = t;
                     state.hash = mix(state.hash, t);
-                }
-                state.pos += s.tokens.len();
-                if s.outputs != Outputs::None {
-                    let mut row = vec![0.0; VOCAB as usize];
-                    row[(state.hash % u64::from(VOCAB)) as usize] = 1.0;
-                    logits.push(row);
+                    state.pos += 1;
+                    if i + 1 >= s.certain && s.certain < s.tokens.len() {
+                        self.drafted[s.slot].push(*state);
+                    }
+                    let last = i + 1 == s.tokens.len();
+                    if s.outputs == Outputs::All || (s.outputs == Outputs::Last && last) {
+                        let best = (state.hash % u64::from(VOCAB)) as u32;
+                        outputs.push(if s.greedy {
+                            Output::Best(best)
+                        } else {
+                            // The second best token has a chance of one in five.
+                            let mut row = vec![-1e9; VOCAB as usize];
+                            row[best as usize] = 4.0f32.ln();
+                            row[((best + 1) % VOCAB) as usize] = 0.0;
+                            Output::Logits(row)
+                        });
+                    }
                 }
             }
-            Ok(logits)
+            assert!(outputs.len() <= self.limits.outputs);
+            Ok(outputs)
+        }
+    }
+
+    /// Knows the greedy answer, but is wrong every now and then, and too sure of itself.
+    struct Guesser {
+        dice: Dice,
+        right: f32,
+    }
+
+    impl SpeculativeDrafter for Guesser {
+        fn name(&self) -> &'static str {
+            "test"
+        }
+        fn draft(
+            &mut self,
+            _executor: &mut dyn Executor,
+            slots: &[DraftSlot<'_>],
+            worth: f32,
+        ) -> Result<Vec<Draft>, RuntimeError> {
+            let guess = |s: &DraftSlot<'_>| {
+                // One row for every token between the old and the new end.
+                assert!(!s.rows.is_empty() && s.pos + s.rows.len() < s.tokens.len());
+                let mut tokens = s.tokens.to_vec();
+                let mut draft = Draft::default();
+                for _ in 0..s.limit {
+                    let mut token = follow(&tokens);
+                    if self.dice.roll() >= self.right {
+                        token = (token + 1) % VOCAB;
+                    }
+                    if !draft.push(token, 0.9, s, worth) {
+                        break;
+                    }
+                    tokens.push(token);
+                }
+                draft
+            };
+            Ok(slots.iter().map(guess).collect())
         }
     }
 
     type Steps = Rc<RefCell<Vec<Vec<usize>>>>;
 
     fn manager(limits: Limits, config: SlotConfig) -> (SlotManager, Steps) {
+        let guesser = Guesser {
+            dice: Dice::new(limits.rows as u64),
+            right: 0.7,
+        };
         let steps = Steps::default();
         let fake = Fake {
             slots: vec![State::default(); limits.slots],
+            drafted: vec![Vec::new(); limits.slots],
             snapshots: vec![State::default(); limits.snapshots],
             table: vec![Vec::new(); limits.slots],
             pages: vec![[FREE; PAGE_TOKENS]; limits.pages],
             steps: steps.clone(),
             limits,
         };
-        (SlotManager::new(Box::new(fake), config), steps)
+        let manager = SlotManager::new(Box::new(fake), config);
+        (manager.with_drafter(Box::new(guesser)), steps)
     }
 
     fn limits() -> Limits {
@@ -1015,13 +1283,15 @@ mod tests {
 
     #[test]
     fn random_load_never_changes_an_answer() {
+        let mut accepted = 0;
         for seed in 0..300u64 {
             let mut dice = Dice::new(seed);
             let mut below = |n: usize| (dice.roll() * n as f32) as usize;
             let limits = Limits {
                 slots: 1 + below(5),
                 rows: 5 + below(40),
-                outputs: 5,
+                outputs: 5 + below(20),
+                drafts: below(5),
                 pages: 20 + below(30),
                 snapshots: below(4),
                 recurrent: seed % 3 != 0,
@@ -1086,11 +1356,55 @@ mod tests {
             assert!(wanted.is_empty(), "seed {seed}: lost {wanted:?}");
             assert!(done > 0 && refused < 250);
             let metrics = m.metrics();
+            accepted += metrics.accepted_tokens;
+            assert!(limits.drafts > 0 || metrics.drafted_tokens == 0);
             assert_eq!(metrics.pages_allocated, metrics.pages_cached);
             m.drain_and_clear();
             assert_eq!(m.pages.used(), 0, "seed {seed} leaked pages");
             assert_eq!(m.free_snapshots.len(), limits.snapshots);
         }
+        assert!(accepted > 10_000, "only {accepted} guesses were right");
+    }
+
+    /// Sampled answers must be the same token for token, not just as likely.
+    #[test]
+    fn guesses_change_the_speed_but_not_the_answer() {
+        let answers = |drafts, temperature| {
+            let limits = Limits {
+                drafts,
+                outputs: 24,
+                pages: 200,
+                context: 700,
+                ..limits()
+            };
+            let (mut m, _) = manager(limits, SlotConfig::default());
+            for seed in 0..4 {
+                m.submit(Request {
+                    prompt: vec![seed as u32; 30],
+                    max_new_tokens: 600,
+                    sampling: Sampling {
+                        temperature,
+                        seed,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })
+                .unwrap();
+            }
+            let outs = m.run_to_completion().unwrap();
+            let answers: Vec<_> = outs.into_iter().map(|o| o.generated_tokens).collect();
+            (answers, m.metrics())
+        };
+        for temperature in [0.0, 1.0] {
+            let (plain, slow) = answers(0, temperature);
+            let (drafted, fast) = answers(4, temperature);
+            assert_eq!(plain, drafted);
+            assert!(fast.accepted_tokens > 500, "{}", fast.accepted_tokens);
+            assert!(fast.steps < slow.steps * 3 / 4);
+            assert_eq!(fast.generated_tokens, 2400);
+        }
+        let differ = answers(0, 0.0).0 != answers(0, 1.0).0;
+        assert!(differ, "sampling had no effect");
     }
 
     #[test]
@@ -1178,7 +1492,7 @@ mod tests {
                 let rows = pace.allowed(7).min(57);
                 let jitter = 1.0 + 0.02 * (f64::from(noise.roll()) - 0.5);
                 let seconds = (plain + per_row * rows as f64) * jitter;
-                pace.record(7, rows, seconds);
+                pace.record(7, 7, rows, seconds);
                 if step > 1000 && rows > 0 {
                     mixed.push(rows as f64);
                 }

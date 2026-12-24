@@ -6,37 +6,71 @@ mod common;
 
 use cria_kernels::batch::attention::PageFormat;
 use cria_runtime::{
-    BatchConfig, Executor, FinishReason, GpuEngine, KvCacheFormat, Limits, Qwen4State, Request,
-    Sampling, SequentialExecutor, SlotConfig, SlotManager, SlotStatus, top1_argmax,
+    BatchConfig, Draft, DraftSlot, Executor, FinishReason, GpuEngine, KvCacheFormat, Limits,
+    NgramLookupDrafter, Qwen4State, Request, RuntimeError, Sampling, SequentialExecutor,
+    SlotConfig, SlotManager, SlotStatus, SpeculativeDrafter, top1_argmax,
 };
 use cubecl::client::Client;
 use std::sync::Arc;
 use tempfile::TempDir;
 
-const ANSWER: usize = 24;
+const ANSWER: usize = 32;
 
-fn batched(engine: &GpuEngine, pages: usize) -> Box<dyn Executor> {
+/// Knows the right answers, but makes a mistake every few tokens.
+struct Forgetful {
+    texts: Vec<Vec<u32>>,
+    made: usize,
+}
+
+impl SpeculativeDrafter for Forgetful {
+    fn name(&self) -> &'static str {
+        "test"
+    }
+
+    fn draft(
+        &mut self,
+        _executor: &mut dyn Executor,
+        slots: &[DraftSlot<'_>],
+        _worth: f32,
+    ) -> Result<Vec<Draft>, RuntimeError> {
+        let mut guess = |s: &DraftSlot<'_>| {
+            let mut draft = Draft::default();
+            let known = s.tokens.len();
+            let text = self.texts.iter().find(|t| t.starts_with(s.tokens));
+            for &token in text.iter().flat_map(|t| &t[known..]).take(s.limit) {
+                self.made += 1;
+                let wrong = self.made.is_multiple_of(5);
+                draft.push((token + u32::from(wrong)) % 256, 0.9, s, 0.0);
+            }
+            draft
+        };
+        Ok(slots.iter().map(&mut guess).collect())
+    }
+}
+
+fn batched(engine: &GpuEngine, pages: usize, drafts: usize) -> Box<dyn Executor> {
     let config = BatchConfig {
         slots: 3,
         rows: 20,
-        outputs: 3,
+        outputs: 16,
         context: 128,
         pages,
         format: PageFormat::F32,
-        drafts: 0,
+        drafts,
         snapshots: 3,
+        capture: true,
     };
     Box::new(engine.batch(config).unwrap())
 }
 
-fn sequential(engine: &Arc<GpuEngine>) -> Box<dyn Executor> {
+fn sequential(engine: &Arc<GpuEngine>, drafts: usize) -> Box<dyn Executor> {
     let limits = Limits {
         slots: 3,
         rows: 20,
-        outputs: 3,
+        outputs: 16,
         context: 128,
         pages: 24,
-        drafts: 0,
+        drafts,
         snapshots: 3,
         vocab: 0,
         recurrent: false,
@@ -86,13 +120,42 @@ fn run(client: Client) {
         })
         .collect();
 
-    for (name, executor) in [
-        ("batched", batched(&engine, 24)),
+    let texts = prompts.iter().zip(&alone);
+    let texts: Vec<_> = texts.map(|(p, a)| [&p[..], a].concat()).collect();
+    let forgetful = || -> Box<dyn SpeculativeDrafter> {
+        Box::new(Forgetful {
+            texts: texts.clone(),
+            made: 0,
+        })
+    };
+    let ngram = || -> Box<dyn SpeculativeDrafter> { Box::new(NgramLookupDrafter::default()) };
+    for (name, executor, drafter) in [
+        ("batched", batched(&engine, 24, 0), None),
         // Two prompts fit, but not both of their answers, so one request has to start over.
-        ("batched, few pages", batched(&engine, 9)),
-        ("sequential", sequential(&engine)),
+        ("batched, few pages", batched(&engine, 9, 0), None),
+        (
+            "batched, drafts",
+            batched(&engine, 24, 4),
+            Some(forgetful()),
+        ),
+        (
+            "batched, drafts, few pages",
+            batched(&engine, 9, 1),
+            Some(forgetful()),
+        ),
+        ("batched, n-grams", batched(&engine, 24, 4), Some(ngram())),
+        ("sequential", sequential(&engine, 0), None),
+        (
+            "sequential, drafts",
+            sequential(&engine, 2),
+            Some(forgetful()),
+        ),
     ] {
+        let drafts = drafter.is_some();
         let mut slots = SlotManager::new(executor, SlotConfig::default());
+        if let Some(drafter) = drafter {
+            slots = slots.with_drafter(drafter);
+        }
         for prompt in &prompts {
             slots.submit_prompt(prompt.clone(), ANSWER, vec![]).unwrap();
         }
@@ -112,11 +175,15 @@ fn run(client: Client) {
         assert_eq!(outs[extra].status, SlotStatus::Cancelled);
         let m = slots.metrics();
         eprintln!(
-            "{name}: {} steps, {} tokens reused, {} preempted",
-            m.steps, m.prefix_tokens_reused, m.preempted
+            "{name}: {} steps, {} tokens reused, {} preempted, {} of {} guesses right",
+            m.steps, m.prefix_tokens_reused, m.preempted, m.accepted_tokens, m.drafted_tokens
         );
+        if name.contains("drafts") {
+            assert!(m.accepted_tokens > 20 && m.accepted_tokens < m.drafted_tokens);
+        }
+        assert!(drafts || m.drafted_tokens == 0);
         assert!(m.prefix_tokens_reused >= 32);
-        assert_eq!(m.preempted > 0, m.pages_total == 9);
+        assert_eq!(m.preempted > 0, name.contains("few pages"));
         assert_eq!(m.pages_allocated, m.pages_cached);
         slots.drain_and_clear();
         assert_eq!(slots.metrics().pages_allocated, 0);
@@ -133,8 +200,9 @@ fn run(client: Client) {
             top_p: 0.95,
             seed,
         },
+        logits: false,
     };
-    let mut slots = SlotManager::new(batched(&engine, 24), SlotConfig::default());
+    let mut slots = SlotManager::new(batched(&engine, 24, 0), SlotConfig::default());
     slots.submit(request(5)).unwrap();
     let alone = slots.run_to_completion().unwrap().remove(0);
     for prompt in &prompts[..2] {
@@ -152,6 +220,19 @@ fn run(client: Client) {
     };
     assert_eq!(answer(same), &alone.generated_tokens);
     assert_ne!(answer(other), &alone.generated_tokens);
+
+    // Nor do they depend on guesses.
+    let known = [&prompts[3][..], &alone.generated_tokens].concat();
+    let drafter = Box::new(Forgetful {
+        texts: vec![known],
+        made: 0,
+    });
+    let slots = SlotManager::new(batched(&engine, 24, 4), SlotConfig::default());
+    let mut slots = slots.with_drafter(drafter);
+    slots.submit(request(5)).unwrap();
+    let drafted = slots.run_to_completion().unwrap().remove(0);
+    assert_eq!(drafted.generated_tokens, alone.generated_tokens);
+    assert!(slots.metrics().steps < ANSWER);
 }
 
 #[cfg(feature = "cuda")]

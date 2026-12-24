@@ -971,6 +971,7 @@ pub(crate) fn upload_parts(client: &Client, parts: &[&[u8]]) -> Handle {
 }
 
 pub(crate) fn read_f32_handle(client: &Client, handle: Handle) -> Result<Vec<f32>, RuntimeError> {
+    crate::recording::ignore_other_recordings();
     let bytes = client
         .read_one(handle)
         .map_err(|e| RuntimeError::Readback(format!("{e:?}")))?;

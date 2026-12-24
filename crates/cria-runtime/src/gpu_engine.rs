@@ -9,7 +9,7 @@ use cria_kernels::resident;
 use cria_kernels::sparse_attention::{QsaNorms, QsaShape};
 mod batch;
 mod hybrid;
-pub use batch::*;
+mod tune;
 use crate::expert_cache::{
     ExpertCacheSnapshot, ExpertCacheTelemetry, NvmeExpertPrefetcher, TieredExpertConfig,
     TieredLayerExperts, read_f32_handle, upload_padded_u32,
@@ -20,6 +20,7 @@ use crate::math::{
 };
 use crate::paged_kv::{PageId, PagedKvPool, paged_qsa_attention_step};
 use crate::state::{DeltaNetLayerState, LayerState, Qwen4State};
+pub use batch::*;
 use cria_kernels::{
     MmapPleTable, PinnedHostRingCollective, PleLookupOp, launch_gemv_bf16, launch_gemv_mxfp4,
     launch_gemv_mxfp8,
@@ -28,10 +29,12 @@ use cria_ocp::OcpBundle;
 use cria_recipes::{AttentionKind, LayerKind, ModelRecipe, QuantFormat, ResidualKind};
 use cubecl::prelude::*;
 use cubecl::server::Handle;
+use cubecl_environment::stream::StreamId;
 use half::bf16;
-use hybrid::{Hyper, HybridState};
+use hybrid::{HybridState, Hyper};
 use std::ops::Range;
 use std::sync::Arc;
+pub use tune::TuneReport;
 
 #[derive(Debug, Clone)]
 pub(crate) struct GpuQuantMatrix {
@@ -453,10 +456,18 @@ impl GpuEngine {
     /// for temporary buffers would only add rounding and slack.
     fn load_pipeline(
         bundle: Arc<OcpBundle>,
-        stage_specs: Vec<(Client, Range<usize>)>,
+        mut stage_specs: Vec<(Client, Range<usize>)>,
         tiered_cfg: TieredExpertConfig,
         vram_limits: Vec<Option<usize>>,
     ) -> Result<Self, RuntimeError> {
+        // An engine works on its own stream, whichever thread uses it. Buffers that cross streams
+        // cost synchronization, and CubeCL waits for them on a thread that breaks CUDA recordings.
+        let stream = StreamId::allocate();
+        for (client, _) in &mut stage_specs {
+            // SAFETY: all work of a device goes through one queue, so a stream keeps its order no
+            // matter which thread submits.
+            unsafe { client.set_stream(stream) };
+        }
         fn persistent<'a, R: Send>(
             clients: &'a [Client],
             load: Box<dyn FnOnce() -> R + Send + 'a>,
@@ -481,6 +492,7 @@ impl GpuEngine {
         tiered_cfg: TieredExpertConfig,
         vram_limits: Vec<Option<usize>>,
     ) -> Result<Self, RuntimeError> {
+        crate::recording::ignore_other_recordings();
         if stage_specs.is_empty()
             || stage_specs.iter().flat_map(|(_, r)| r.clone()).ne(0..bundle
                 .manifest

@@ -126,6 +126,7 @@ pub(super) fn project<const N: usize>(
         .iter()
         .map(|m| m.device(c, x.clone()))
         .collect::<Result<Vec<_>, _>>()?;
+    crate::recording::ignore_other_recordings();
     let batch = c
         .read(handles)
         .map_err(|e| RuntimeError::Readback(format!("{e:?}")))?;

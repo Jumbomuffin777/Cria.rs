@@ -20,8 +20,8 @@ use cria_recipes::QuantFormat;
 use cria_recipes::{ModelRecipe, QuantRecipe};
 #[cfg(any(feature = "vulkan", feature = "cuda"))]
 use cria_runtime::{
-    ChatMessage, CriaTokenizer, GpuEngine, KvCacheFormat, Limits, Qwen4State, SequentialExecutor,
-    SlotConfig, SlotManager, TieredExpertConfig, kl_divergence, top1_argmax,
+    ChatMessage, CriaTokenizer, GpuEngine, KvCacheFormat, Limits, Qwen4State, Request,
+    SequentialExecutor, SlotConfig, SlotManager, TieredExpertConfig, kl_divergence, top1_argmax,
 };
 #[cfg(any(feature = "vulkan", feature = "cuda"))]
 use half::bf16;
@@ -324,6 +324,17 @@ fn run_tiered_expert_test(backend_name: &str, client: cubecl::client::Client) {
     }
 }
 
+/// A greedy request whose last logits are compared.
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
+fn with_logits(prompt: &[u32], max_new_tokens: usize) -> Request {
+    Request {
+        prompt: prompt.to_vec(),
+        max_new_tokens,
+        logits: true,
+        ..Request::default()
+    }
+}
+
 /// Slots over the token-by-token path, which every model supports.
 #[cfg(any(feature = "vulkan", feature = "cuda"))]
 fn slot_manager(
@@ -388,7 +399,7 @@ fn run_radix_8_slots_test(backend_name: &str, client: cubecl::client::Client) {
     // 8 concurrent slots sharing the Radix-Tree Prefix Cache
     let mut mgr = slot_manager(&eng, 8, 512, KvCacheFormat::F32Exact, 16);
     for p in &prompts {
-        mgr.submit_prompt(p.clone(), 4, Vec::new()).unwrap();
+        mgr.submit(with_logits(p, 4)).unwrap();
     }
     let outs = mgr.run_to_completion().unwrap();
     let metrics = mgr.metrics();
@@ -703,7 +714,7 @@ fn stabilization(client: cubecl::client::Client) {
         assert!(expected.iter().all(|x| x.is_finite()));
         let eng = Arc::new(eng);
         let mut mgr = slot_manager(&eng, 1, 3, KvCacheFormat::F32Exact, 1);
-        mgr.submit_prompt(prompt.clone(), 0, vec![]).unwrap();
+        mgr.submit(with_logits(&prompt, 0)).unwrap();
         let out = mgr.run_to_completion().unwrap().remove(0);
         assert!(out.last_logits.iter().all(|x| x.is_finite()));
         let max = expected
@@ -715,7 +726,7 @@ fn stabilization(client: cubecl::client::Client) {
         assert!(max < 1e-4);
         let metrics = mgr.metrics();
         assert_eq!(metrics.pages_allocated, metrics.pages_cached);
-        mgr.submit_prompt(prompt.clone(), 0, vec![]).unwrap();
+        mgr.submit(with_logits(&prompt, 0)).unwrap();
         let warm = mgr.run_to_completion().unwrap().remove(0);
         assert!(warm.prefix_tokens_reused > 0);
         assert_eq!(warm.last_logits, out.last_logits);

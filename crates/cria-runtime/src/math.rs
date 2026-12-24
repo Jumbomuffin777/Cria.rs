@@ -404,14 +404,15 @@ pub fn kl_divergence(ref_logits: &[f32], test_logits: &[f32]) -> f32 {
     kl.max(0.0) as f32
 }
 
-/// Argmax token ID.
+/// Token with the highest logit. The first one wins a tie.
 pub fn top1_argmax(logits: &[f32]) -> usize {
-    logits
-        .iter()
-        .enumerate()
-        .max_by(|a, b| a.1.total_cmp(b.1))
-        .map(|(i, _)| i)
-        .unwrap_or(0)
+    let mut best = 0;
+    for (i, &x) in logits.iter().enumerate() {
+        if x > logits[best] {
+            best = i;
+        }
+    }
+    best
 }
 
 pub fn learned_decay(a: &mut [f32], log: &[f32], bias: &[f32]) {

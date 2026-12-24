@@ -21,11 +21,11 @@ use cria_planner::{
 use cria_planner::{KvFormat, SystemProbe};
 use cria_recipes::{HardwareRecipe, ModelRecipe, QuantFormat, QuantRecipe};
 use cria_runtime::{
-    ChatMessage, CriaTokenizer, Qwen4State, ReasoningEffort, ReferenceEngine, top1_argmax,
+    ChatMessage, CriaTokenizer, Qwen4State, ReasoningEffort, ReferenceEngine, Tuning, top1_argmax,
 };
 #[cfg(any(feature = "vulkan", feature = "cuda"))]
 use cria_runtime::{
-    GpuEngine, PAGE_TOKENS, ServingOptions, SlotConfig, SlotManager, SlotStatus,
+    GpuEngine, PAGE_TOKENS, Serving, ServingOptions, SlotConfig, SlotManager, SlotStatus,
     TieredExpertConfig, kl_divergence, open_planned, open_serving,
 };
 use std::path::PathBuf;
@@ -166,6 +166,10 @@ enum Commands {
         /// KV cache precision: `auto`, `f32`, `fp16`, `int8` or `fp8`.
         #[arg(long, default_value = "auto")]
         kv_format: String,
+        /// Where the fastest kernels of this device are kept: `auto`, `off` or a file. The first start
+        /// with a new device or driver measures them.
+        #[arg(long, default_value = "auto")]
+        tuning: Tuning,
         /// VRAM to use (for example `20G`) instead of what is free now.
         #[arg(long)]
         vram_budget: Option<String>,
@@ -199,6 +203,10 @@ enum Commands {
         max_slowdown: f64,
         #[arg(long, default_value = "auto")]
         kv_format: String,
+        /// Where the fastest kernels of this device are kept: `auto`, `off` or a file. The first start
+        /// with a new device or driver measures them.
+        #[arg(long, default_value = "auto")]
+        tuning: Tuning,
         #[arg(long)]
         vram_budget: Option<String>,
     },
@@ -536,6 +544,7 @@ fn main() -> Result<()> {
             max_vram_experts,
             max_ram_experts,
             kv_format,
+            tuning,
             vram_budget,
             backend,
             verify_parity,
@@ -659,18 +668,17 @@ fn main() -> Result<()> {
                         // One prompt has nothing to share.
                         snapshot_bytes: if slots == 1 { 0 } else { snapshot_bytes },
                         vram_budget: vram_budget.as_deref().map(parse_bytes).transpose()?,
+                        tuning,
                         ..ServingOptions::new(slots, longest)
                     };
                     if tiered || (plan.is_some() && !batched) {
                         bail!("several slots need a plan with batched steps and no expert caps");
                     }
                     let client = open_cubecl_client(&backend)?;
+                    let (probe, gpu) = probe_backend(&backend)?;
                     let serving = match plan {
-                        Some(plan) => open_planned(ocp, client, plan, options.config)?,
-                        None => {
-                            let (probe, gpu) = probe_backend(&backend)?;
-                            open_serving(ocp, client, &probe, gpu, &options)?
-                        }
+                        Some(plan) => open_planned(ocp, client, &probe, gpu, plan, &options)?,
+                        None => open_serving(ocp, client, &probe, gpu, &options)?,
                     };
                     println!(
                         "Loaded {} on backend={backend} in {:.2}s | prompt_tokens={}",
@@ -678,9 +686,7 @@ fn main() -> Result<()> {
                         t_load.elapsed().as_secs_f64(),
                         prompt_ids.len()
                     );
-                    if let Some(plan) = &serving.plan {
-                        print_batch_plan(plan);
-                    }
+                    print_serving(&serving);
                     run_slots(
                         serving.slots,
                         prompts,
@@ -798,6 +804,7 @@ fn main() -> Result<()> {
             {
                 let _ = (
                     plan,
+                    tuning,
                     vram_budget,
                     checkpoint_mib,
                     ocp,
@@ -824,6 +831,7 @@ fn main() -> Result<()> {
             steps,
             max_slowdown,
             kv_format,
+            tuning,
             vram_budget,
         } => {
             let ids = CriaTokenizer::from_dir(&bundle)?.encode(&std::fs::read_to_string(&text)?)?;
@@ -837,15 +845,14 @@ fn main() -> Result<()> {
                     max_slowdown,
                     ..SlotConfig::default()
                 },
+                tuning,
                 ..ServingOptions::new(decoding + 1, (prefill + 64).max(BENCH_PROMPT + answer))
             };
             let (probe, gpu) = probe_backend(&backend)?;
             let client = open_cubecl_client(&backend)?;
             let ocp = Arc::new(OcpBundle::open(&bundle)?);
             let mut serving = open_serving(ocp, client, &probe, gpu, &options)?;
-            if let Some(plan) = &serving.plan {
-                print_batch_plan(plan);
-            }
+            print_serving(&serving);
             bench_serving(&mut serving.slots, &ids, decoding, prefill, steps, answer)?;
         }
         #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
@@ -975,6 +982,20 @@ fn bench_pack(m: usize, k: usize, iters: usize) -> Result<()> {
         gb_s, elapsed
     );
     Ok(())
+}
+
+/// Print what [`open_serving`] decided.
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
+fn print_serving(serving: &Serving) {
+    if let Some(plan) = &serving.plan {
+        print_batch_plan(plan);
+    }
+    if let Some(report) = &serving.tuning {
+        println!(
+            "  Kernels: {} tuned now in {:.1} s, {} known from earlier starts",
+            report.measured, report.seconds, report.cached
+        );
+    }
 }
 
 /// Print the capacities and memory of batched steps, if the plan has them.

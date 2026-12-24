@@ -31,6 +31,15 @@ impl Sampling {
         self.temperature <= 0.0 || self.top_k == 1
     }
 
+    /// The next token after `logits`. Greedy requests do not use up random numbers.
+    pub fn draw(&self, logits: &[f32], dice: &mut Dice) -> u32 {
+        if self.is_greedy() {
+            top1_argmax(logits) as u32
+        } else {
+            dice.draw(&self.distribution(logits))
+        }
+    }
+
     /// Tokens that can be drawn after `logits`, most likely first. The probabilities add up to one.
     pub fn distribution(&self, logits: &[f32]) -> Vec<(u32, f32)> {
         if self.is_greedy() {

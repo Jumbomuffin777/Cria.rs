@@ -10,10 +10,14 @@ use cria_kernels::batch::attention::{
 };
 use cria_kernels::batch::{ROW_WORDS, SEGMENT_WORDS, Step};
 use cria_kernels::sparse_attention::QsaShape;
+use cria_ocp::OcpBundle;
 use cria_runtime::{
-    BatchConfig, BatchEngine, GpuEngine, Outputs, Qwen4State, Segment, TieredExpertConfig,
+    BatchConfig, BatchEngine, GpuEngine, Output, Outputs, Qwen4State, Segment, TieredExpertConfig,
+    TuneCache, TuneDevice, top1_argmax,
 };
 use cubecl::client::Client;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Barrier};
 use tempfile::TempDir;
 
 const SLOTS: usize = 4;
@@ -31,6 +35,7 @@ fn config(format: PageFormat) -> BatchConfig {
         format,
         drafts: 4,
         snapshots: 2,
+        capture: true,
     }
 }
 
@@ -65,7 +70,17 @@ fn segment<'a>(slot: usize, all: &'a [u32], from: usize, to: usize) -> Segment<'
         replay: 0,
         certain: to - from,
         outputs: Outputs::All,
+        greedy: false,
     }
+}
+
+fn step(batch: &mut BatchEngine, segments: &[Segment<'_>]) -> Vec<Vec<f32>> {
+    let logits = |output| match output {
+        Output::Logits(logits) => logits,
+        Output::Best(_) => panic!("asked for logits"),
+    };
+    let outputs = batch.step(segments).unwrap();
+    outputs.into_iter().map(logits).collect()
 }
 
 fn relative_error(actual: &[f32], expected: &[f32]) -> f32 {
@@ -208,8 +223,128 @@ fn plan_matches_allocations(engine: &GpuEngine) {
     }
 }
 
+/// A second engine on another thread must not disturb a recording, whatever it does meanwhile.
+fn recording_beside_another_engine(
+    bundle: &Arc<OcpBundle>,
+    client: &Client,
+    expected: &[Vec<f32>],
+) {
+    /// Ends the other thread, also when an assertion fails.
+    struct Stop<'a>(&'a AtomicBool);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let done = AtomicBool::new(false);
+    let ready = Barrier::new(2);
+    let load = || GpuEngine::load_single(bundle.clone(), client.clone()).unwrap();
+    let engine = load();
+    let prompt = tokens(11, 60);
+    std::thread::scope(|threads| {
+        threads.spawn(|| {
+            let other = load();
+            ready.wait();
+            let mut size = 1 << 20;
+            while !done.load(Ordering::Relaxed) {
+                // It launches and waits for results, waits for nothing in particular, and allocates.
+                let mut state = Qwen4State::new(&other.model);
+                other.forward_token(1, &mut state).unwrap();
+                pollster::block_on(client.sync()).unwrap();
+                // Growing sizes keep the allocator from using old memory again.
+                drop(client.empty(size));
+                size = size % (64 << 20) + (1 << 20);
+            }
+        });
+        let _stop = Stop(&done);
+        ready.wait();
+        for _ in 0..3 {
+            let mut batch = open(&engine, config(PageFormat::F32));
+            for (from, to) in [
+                (0, 1),
+                (1, 3),
+                (3, 7),
+                (7, 15),
+                (15, 31),
+                (31, 32),
+                (32, 33),
+            ] {
+                let logits = step(&mut batch, &[segment(0, &prompt, from, to)]);
+                assert_eq!(logits, expected[from..to]);
+            }
+            let (recorded, replays) = batch.graph_counts();
+            assert!(recorded >= 5 && replays >= 1, "{recorded} recordings");
+        }
+    });
+}
+
+/// Tuning measures once, is found by the next start, and does not change what a step computes.
+fn tuned_kernels_keep_the_results(client: Client) {
+    let tmp = TempDir::new().unwrap();
+    let model = common::tiny_qwen4(0);
+    let bundle = common::pack(&tmp, &model, "nvfp4");
+    let engine = GpuEngine::load_single(bundle, client).unwrap();
+    let device = |driver: &str| TuneDevice {
+        device: "test".into(),
+        backend: "test".into(),
+        driver: driver.into(),
+        kernels: "test".into(),
+    };
+    let path = tmp.path().join("tuning.sqlite3");
+    let prompt = tokens(5, 40);
+    let answers = |batch: &mut BatchEngine| {
+        let (mut chunks, mut rows) = (Vec::new(), Vec::new());
+        for t in (0..32).step_by(8) {
+            chunks.extend(step(batch, &[segment(0, &prompt, t, t + 8)]));
+        }
+        for t in 0..32 {
+            rows.extend(step(batch, &[segment(1, &prompt, t, t + 1)]));
+        }
+        assert_eq!(chunks, rows, "the batch shape changes a result");
+        chunks
+    };
+    // Fewer rows per step mean fewer variants to compile.
+    let config = |format| BatchConfig {
+        rows: 8,
+        outputs: 8,
+        ..config(format)
+    };
+    let plain = answers(&mut open(&engine, config(PageFormat::F32)));
+
+    let mut cold = open(&engine, config(PageFormat::F32));
+    let mut cache = TuneCache::open(&path, device("1")).unwrap();
+    let report = cold.tune(Some(&mut cache)).unwrap();
+    eprintln!("{} operations in {:.1} s", report.measured, report.seconds);
+    assert!(report.measured > 20 && report.cached == 0);
+    // One row count alone may lose a little, because the order of additions is shared by all.
+    let mut totals = std::collections::HashMap::new();
+    for (op, w) in &report.winners {
+        let total = totals.entry((op.name, op.shape, op.dtype)).or_insert(0.0);
+        *total += w.microseconds / w.default_microseconds - 1.0;
+    }
+    assert!(totals.values().all(|&t| t < 1e-6), "{totals:?}");
+    let tuned = answers(&mut cold);
+    for (a, b) in tuned.iter().zip(&plain) {
+        assert!(relative_error(a, b) < 2e-5);
+    }
+
+    // The next start measures nothing. A new driver measures everything again.
+    drop(cache);
+    let mut warm = open(&engine, config(PageFormat::F32));
+    let mut cache = TuneCache::open(&path, device("1")).unwrap();
+    let found = warm.tune(Some(&mut cache)).unwrap();
+    assert_eq!((found.measured, found.cached), (0, report.measured));
+    assert_eq!(found.winners.len(), report.winners.len());
+    assert!(report.winners.iter().all(|w| found.winners.contains(w)));
+    assert_eq!(answers(&mut warm), tuned);
+    let mut cache = TuneCache::open(&path, device("2")).unwrap();
+    let again = open(&engine, config(PageFormat::F32))
+        .tune(Some(&mut cache))
+        .unwrap();
+    assert_eq!((again.measured, again.cached), (report.measured, 0));
+}
+
 fn run(client: Client) {
-    pages_round_to_nearest(&client);
     for (inject, quant) in [(2, "nvfp4"), (0, "mxfp4")] {
         let tmp = TempDir::new().unwrap();
         let model = common::tiny_qwen4(inject);
@@ -233,7 +368,7 @@ fn run(client: Client) {
         let mut batch = open(&engine, config(PageFormat::F32));
         let mut single = Vec::new();
         for (t, expected) in expected[0].iter().enumerate() {
-            let logits = batch.step(&[segment(0, &prompts[0], t, t + 1)]).unwrap();
+            let logits = step(&mut batch, &[segment(0, &prompts[0], t, t + 1)]);
             let error = relative_error(&logits[0], expected);
             assert!(error < 2e-5, "{quant} token {t}: relative error {error}");
             single.push(logits.into_iter().next().unwrap());
@@ -261,7 +396,7 @@ fn run(client: Client) {
                     segments.push(segment(slot, &prompts[slot], from[slot], at[slot]));
                 }
             }
-            let mut logits = batch.step(&segments).unwrap().into_iter();
+            let mut logits = step(&mut batch, &segments).into_iter();
             for slot in 0..SLOTS {
                 for t in from[slot]..at[slot] {
                     let actual = logits.next().unwrap();
@@ -279,21 +414,21 @@ fn run(client: Client) {
 
         // A snapshot continues exactly, in another slot that shares the prompt pages.
         batch.clear_slot(0);
-        batch.step(&[segment(0, &prompts[0], 0, 32)]).unwrap();
+        step(&mut batch, &[segment(0, &prompts[0], 0, 32)]);
         batch.save_snapshot(0, 1);
-        batch.step(&[segment(0, &prompts[0], 32, 40)]).unwrap();
+        step(&mut batch, &[segment(0, &prompts[0], 32, 40)]);
         batch.load_snapshot(1, 2);
         let per_slot = CONTEXT / PAGE;
         for i in 0..32 / PAGE {
             batch.map_page(2, i, (config(PageFormat::F32).pages - 1 - i) as u32);
         }
         assert!(per_slot > 2);
-        let resumed = batch.step(&[segment(2, &prompts[0], 32, n)]).unwrap();
+        let resumed = step(&mut batch, &[segment(2, &prompts[0], 32, n)]);
         assert_eq!(resumed, single[32..], "snapshot");
 
         // Wrong drafts leave no trace, and accepted ones do not run twice.
         batch.clear_slot(0);
-        batch.step(&[segment(0, &prompts[0], 0, 9)]).unwrap();
+        step(&mut batch, &[segment(0, &prompts[0], 0, 9)]);
         let (mut pos, mut replay) = (9, 0);
         for (round, accept) in [4, 0, 2, 1, 4, 4, 3, 0, 0, 1, 2, 4].into_iter().enumerate() {
             // The first token is certain, `accept` drafts are right, and the rest are not.
@@ -301,17 +436,17 @@ fn run(client: Client) {
             for g in &mut guess[accept + 1..] {
                 *g = (*g + 1 + round as u32) % 250;
             }
-            let logits = batch
-                .step(&[Segment {
-                    slot: 0,
-                    pos,
-                    tokens: &guess,
-                    previous: &prompts[0][..pos],
-                    replay,
-                    certain: 1,
-                    outputs: Outputs::All,
-                }])
-                .unwrap();
+            let segment = Segment {
+                slot: 0,
+                pos,
+                tokens: &guess,
+                previous: &prompts[0][..pos],
+                replay,
+                certain: 1,
+                outputs: Outputs::All,
+                greedy: false,
+            };
+            let logits = step(&mut batch, &[segment]);
             assert_eq!(
                 logits[..=accept],
                 single[pos..=pos + accept],
@@ -319,6 +454,40 @@ fn run(client: Client) {
             );
             pos += accept + 1;
             replay = accept;
+        }
+
+        // Recorded steps do the same as launched ones.
+        let (recorded, replays) = batch.graph_counts();
+        eprintln!("{quant}: {recorded} recordings, {replays} replays");
+        assert!(recorded > 0 && replays > recorded);
+        let mut plain = open(
+            &engine,
+            BatchConfig {
+                capture: false,
+                ..config(PageFormat::F32)
+            },
+        );
+        for (t, expected) in single.iter().enumerate() {
+            let logits = step(&mut plain, &[segment(0, &prompts[0], t, t + 1)]);
+            assert_eq!(&logits[0], expected, "token {t} depends on capture");
+        }
+        assert_eq!(plain.graph_counts(), (0, 0));
+        recording_beside_another_engine(&bundle, &client, &single);
+
+        // The device picks the same tokens as the host, also next to a slot that wants logits.
+        plain.clear_slot(0);
+        let greedy = Segment {
+            greedy: true,
+            ..segment(0, &prompts[0], 0, 20)
+        };
+        let picks = plain
+            .step(&[greedy, segment(1, &prompts[0], 0, 5)])
+            .unwrap();
+        for (t, output) in picks[..20].iter().enumerate() {
+            assert_eq!(output, &Output::Best(top1_argmax(&single[t]) as u32));
+        }
+        for (t, output) in picks[20..].iter().enumerate() {
+            assert_eq!(output, &Output::Logits(single[t].clone()));
         }
 
         // Layers with few experts on the device run the others on the CPU. Rounding differs there,
@@ -331,12 +500,10 @@ fn run(client: Client) {
             GpuEngine::load_single_with_config(bundle.clone(), client.clone(), tiers).unwrap();
         let mut spilled = open(&small, config(PageFormat::F32));
         assert_eq!(spilled.resident_experts(), (14, 32));
-        for (slot, step) in [(0, 1), (1, 3), (2, 20)] {
-            for from in (0..n).step_by(step) {
-                let to = (from + step).min(n);
-                let logits = spilled
-                    .step(&[segment(slot, &prompts[0], from, to)])
-                    .unwrap();
+        for (slot, size) in [(0, 1), (1, 3), (2, 20)] {
+            for from in (0..n).step_by(size) {
+                let to = (from + size).min(n);
+                let logits = step(&mut spilled, &[segment(slot, &prompts[0], from, to)]);
                 for (t, actual) in (from..to).zip(&logits) {
                     let error = relative_error(actual, &single[t]);
                     assert!(error < 2e-5, "spilled token {t}: relative error {error}");
@@ -356,8 +523,8 @@ fn run(client: Client) {
             (PageFormat::Fp8, 8e-2),
         ] {
             let mut batch = open(&engine, config(format));
-            let mut logits = batch.step(&[segment(1, &prompts[0], 0, 30)]).unwrap();
-            logits.extend(batch.step(&[segment(1, &prompts[0], 30, n)]).unwrap());
+            let mut logits = step(&mut batch, &[segment(1, &prompts[0], 0, 30)]);
+            logits.extend(step(&mut batch, &[segment(1, &prompts[0], 30, n)]));
             let pairs = logits.iter().zip(&single);
             let mut errors: Vec<_> = pairs.map(|(a, e)| relative_error(a, e)).collect();
             errors.sort_by(f32::total_cmp);
@@ -366,20 +533,41 @@ fn run(client: Client) {
             assert!(typical < limit && typical > 0.0);
         }
     }
+    pages_round_to_nearest(&client);
+}
+
+#[cfg(feature = "cuda")]
+fn cuda() -> Client {
+    cubecl::Device::Cuda(cubecl::device::CudaDevice::new(0)).client()
+}
+
+#[cfg(feature = "vulkan")]
+fn vulkan() -> Client {
+    let gpu = cubecl::device::WgpuDeviceKind::DiscreteGpu(0);
+    let device = cubecl::device::WgpuDevice::new(gpu).on(cubecl::device::WgpuBackend::Vulkan);
+    cubecl::Device::Wgpu(device).client()
 }
 
 #[cfg(feature = "cuda")]
 #[test]
 fn batch_matches_single_tokens_cuda() {
-    run(cubecl::Device::Cuda(cubecl::device::CudaDevice::new(0)).client());
+    run(cuda());
 }
 
 #[cfg(feature = "vulkan")]
 #[test]
 fn batch_matches_single_tokens_vulkan() {
-    run(cubecl::Device::Wgpu(
-        cubecl::device::WgpuDevice::new(cubecl::device::WgpuDeviceKind::DiscreteGpu(0))
-            .on(cubecl::device::WgpuBackend::Vulkan),
-    )
-    .client());
+    run(vulkan());
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn tuned_kernels_keep_the_results_cuda() {
+    tuned_kernels_keep_the_results(cuda());
+}
+
+#[cfg(feature = "vulkan")]
+#[test]
+fn tuned_kernels_keep_the_results_vulkan() {
+    tuned_kernels_keep_the_results(vulkan());
 }

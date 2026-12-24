@@ -1,17 +1,17 @@
 //! Batched Qwen4 steps: decoded tokens, prompt chunks and drafts of several slots in one pass.
 
 use super::hybrid::Hyper;
+use super::tune::Tuned;
 use super::*;
-use crate::executor::StepTimes;
+use crate::executor::{Output, StepTimes};
 use crate::expert_cache::host_expert;
 use cria_kernels::batch::attention::{
     AttentionBuffers, AttentionStep, PAGE, PageFormat, PageLayout, TAIL, attention_columns,
     attention_step, query_columns,
 };
-use cria_kernels::batch::gemm::{Fuse, Geometry, Matrix, gemm};
-use cria_kernels::batch::moe::{
-    ABSENT, ExpertBuffers, ExpertGeometry, ExpertPlanes, experts, route, tile_words,
-};
+use cria_kernels::batch::gemm::{Fuse, Matrix, gemm};
+use cria_kernels::batch::moe::{ABSENT, ExpertBuffers, ExpertPlanes, experts, route, tile_words};
+use cria_kernels::batch::pick::{PICK_WORDS, merge, pick};
 use cria_kernels::batch::recurrent::{
     LexicalBuffers, Place, StateBuffer, delta_columns, delta_matrices, delta_step, delta_windows,
     lexical_step, lexical_window,
@@ -23,7 +23,9 @@ use cria_kernels::batch::{
 use cria_kernels::cpu_experts;
 use cria_kernels::recurrent::LexicalWeights;
 use cubecl::bytes::Bytes;
+use cubecl::client::Graph;
 use cubecl::server::ServerError;
+use std::collections::HashMap;
 use std::future::Future;
 use std::time::Instant;
 
@@ -44,6 +46,8 @@ pub struct BatchConfig {
     pub drafts: usize,
     /// Sequence states kept for prompt prefixes.
     pub snapshots: usize,
+    /// Record steps and replay them where the backend can. It changes speed, never results.
+    pub capture: bool,
 }
 
 impl From<cria_planner::BatchShape> for BatchConfig {
@@ -63,6 +67,7 @@ impl From<cria_planner::BatchShape> for BatchConfig {
             },
             drafts: s.drafts,
             snapshots: s.snapshots,
+            capture: true,
         }
     }
 }
@@ -89,26 +94,52 @@ pub struct Segment<'a> {
     /// Leading tokens that are certain. The rest are drafts.
     pub certain: usize,
     pub outputs: Outputs,
+    /// Return the most likely tokens instead of logits.
+    pub greedy: bool,
 }
 
-/// Dispatched capacities. Each one is a power of two, so few different step shapes occur.
+/// Dispatched capacities. Each one is a power of two, so few different step shapes occur. Entries
+/// that a step does not use end at once on the device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct Shape {
+pub(super) struct Shape {
     rows: usize,
-    segments: usize,
+    /// Zero, or room for all logits a step can return.
     outputs: usize,
     /// Complete groups that the sparse selection covers, or zero while every row sees all tokens.
     groups: usize,
 }
 
-struct Mixer {
-    down: Matrix,
-    up: Matrix,
+/// Launches between two points where the host takes part.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Span {
+    /// From the end of partial layer `after`, or the start of the step, until the next partial layer
+    /// has picked its experts, or the end.
+    Main {
+        after: Option<usize>,
+        /// Whether the host ran experts of layer `after`.
+        overflow: bool,
+    },
+    /// The device's own experts of a partial layer.
+    Experts(usize),
+}
+
+/// Recorded spans. Replaying one skips nearly all host work of its launches.
+#[derive(Default)]
+pub(super) struct Graphs {
+    pub(super) recorded: HashMap<(Shape, Span), Graph>,
+    /// Cleared when the backend cannot record or replay. Launches then run one by one.
+    enabled: bool,
+    replays: usize,
+}
+
+pub(super) struct Mixer {
+    pub(super) down: Matrix,
+    pub(super) up: Matrix,
     norm: Handle,
 }
 
 #[allow(clippy::large_enum_variant)]
-enum Block {
+pub(super) enum Block {
     DeltaNet {
         proj: Matrix,
         weights: DeltaNetWeights,
@@ -124,14 +155,14 @@ enum Block {
     },
 }
 
-struct Layer {
-    attention_mixer: Mixer,
-    block: Block,
-    expert_mixer: Mixer,
-    router: Matrix,
-    shared: Matrix,
-    shared_down: Matrix,
-    experts: ExpertPlanes,
+pub(super) struct Layer {
+    pub(super) attention_mixer: Mixer,
+    pub(super) block: Block,
+    pub(super) expert_mixer: Mixer,
+    pub(super) router: Matrix,
+    pub(super) shared: Matrix,
+    pub(super) shared_down: Matrix,
+    pub(super) experts: ExpertPlanes,
     partial: Option<Partial>,
 }
 
@@ -164,14 +195,14 @@ impl Partial {
 }
 
 /// Row buffers. Layers run one after another, so they share them.
-struct Buffers {
+pub(super) struct Buffers {
     embedding: Handle,
     lexical_rows: Handle,
-    lexical_proj: Handle,
+    pub(super) lexical_proj: Handle,
     lexical: LexicalBuffers,
     latent: Handle,
-    input: Handle,
-    proj: Handle,
+    pub(super) input: Handle,
+    pub(super) proj: Handle,
     mixed: Handle,
     delta: Handle,
     router: Handle,
@@ -179,33 +210,37 @@ struct Buffers {
     shared: Handle,
     /// Output of experts that ran on the host.
     overflow: Handle,
-    logits: Handle,
+    pub(super) logits: Handle,
+    picks: Handle,
 }
 
-struct LexicalLayer {
+pub(super) struct LexicalLayer {
     tables: Arc<Lexical>,
-    proj: Matrix,
+    pub(super) proj: Matrix,
     weights: LexicalWeights,
     place: Place,
 }
 
 /// Runs batched steps over a fixed number of slots. Weights are shared with the [`GpuEngine`].
 pub struct BatchEngine {
-    client: Client,
+    /// Dropped before the buffers that the recordings refer to.
+    pub(super) graphs: Graphs,
+    pub(super) tuned: Tuned,
+    pub(super) client: Client,
     model: ModelRecipe,
     config: BatchConfig,
     bundle: Arc<OcpBundle>,
     embed_name: String,
-    layers: Vec<Layer>,
-    lexical: Option<LexicalLayer>,
-    final_mixer: Mixer,
-    lm_head: Matrix,
+    pub(super) layers: Vec<Layer>,
+    pub(super) lexical: Option<LexicalLayer>,
+    pub(super) final_mixer: Mixer,
+    pub(super) lm_head: Matrix,
     shape: QsaShape,
     layout: PageLayout,
-    step: Step,
-    streams: Streams,
-    buffers: Buffers,
-    experts: ExpertBuffers,
+    pub(super) step: Step,
+    pub(super) streams: Streams,
+    pub(super) buffers: Buffers,
+    pub(super) experts: ExpertBuffers,
     attention: AttentionBuffers,
     state: StateBuffer,
     /// Values per slot in the state buffer.
@@ -243,15 +278,15 @@ fn joined(m: &Option<GpuQuantMatrix>) -> Result<Matrix, RuntimeError> {
     matrix(m)
 }
 
-/// Launch shape of a product. Few, wide rows are split so that enough planes take part.
-fn geometry(w: &Matrix, rows: usize) -> Geometry {
-    // Reading a huge matrix takes longer than using it, so more rows share each read.
-    let huge = w.m > 1 << 16;
-    Geometry {
-        tile: rows.min(if huge { 16 } else { 8 }),
-        run: if w.m <= 512 || huge { 4 } else { 2 },
-        split: w.m <= 512,
-    }
+/// Whether CubeCL's profiler times every launch. It cannot do that while recording.
+fn launches_are_timed() -> bool {
+    use cubecl::config::profiling::ProfilingLogLevel;
+    use cubecl::config::{CubeClRuntimeConfig, RuntimeConfig};
+    let config = CubeClRuntimeConfig::get();
+    !matches!(
+        config.profiling.logger.level,
+        ProfilingLogLevel::Disabled | ProfilingLogLevel::Minimal
+    )
 }
 
 impl GpuEngine {
@@ -496,8 +531,14 @@ impl BatchEngine {
             shared: floats(rows * h),
             overflow: floats(rows * h),
             logits: floats(outputs * lm_head.m),
+            picks: floats(outputs * PICK_WORDS),
         };
         let engine = Self {
+            tuned: Tuned::default(),
+            graphs: Graphs {
+                enabled: config.capture && !launches_are_timed(),
+                ..Graphs::default()
+            },
             step: Step {
                 header: floats(HEADER_WORDS),
                 rows: floats(rows * ROW_WORDS),
@@ -630,7 +671,7 @@ impl BatchEngine {
     }
 
     /// Overwrite the start of a fixed buffer.
-    fn refresh<T: bytemuck::NoUninit>(&self, buffer: &Handle, values: &[T]) {
+    pub(super) fn refresh<T: bytemuck::NoUninit>(&self, buffer: &Handle, values: &[T]) {
         let bytes: &[u8] = bytemuck::cast_slice(values);
         let rest = buffer.size_in_used() - bytes.len() as u64;
         let target = buffer.clone().offset_end(rest);
@@ -669,11 +710,13 @@ impl BatchEngine {
         Ok(())
     }
 
-    /// Write the step description and all host inputs. Returns the capacities to dispatch.
-    fn prepare(&mut self, segments: &[Segment<'_>]) -> Result<(Shape, usize), RuntimeError> {
+    /// Write the step description and all host inputs. Returns the capacities to dispatch, and for
+    /// every output whether its best token is enough.
+    fn prepare(&mut self, segments: &[Segment<'_>]) -> Result<(Shape, Vec<bool>), RuntimeError> {
         let mut rows = Vec::new();
         let mut described = Vec::new();
         let mut outputs = Vec::new();
+        let mut greedy = Vec::new();
         let mut rope = Vec::new();
         let mut longest = 0;
         for (index, s) in segments.iter().enumerate() {
@@ -698,6 +741,7 @@ impl BatchEngine {
                 Outputs::Last => outputs.push(first + n as u32 - 1),
                 Outputs::All => outputs.extend(first..first + n as u32),
             }
+            greedy.resize(outputs.len(), s.greedy);
             longest = longest.max(s.pos + n);
         }
         let n = rows.len() / ROW_WORDS;
@@ -748,26 +792,22 @@ impl BatchEngine {
         let groups = longest / cria_recipes::QSA_GROUP;
         let shape = Shape {
             rows: n.next_power_of_two(),
-            segments: segments.len().next_power_of_two().min(self.config.slots),
-            outputs: if count > 0 {
-                count.next_power_of_two()
-            } else {
-                0
-            },
+            outputs: if count > 0 { self.step.max_outputs } else { 0 },
             groups: if groups > self.shape.group_budget {
                 groups.next_power_of_two()
             } else {
                 0
             },
         };
-        Ok((shape, count))
+        Ok((shape, greedy))
     }
 
-    /// Run one step. Returns the logits of every requested row in segment order.
-    pub fn step(&mut self, segments: &[Segment<'_>]) -> Result<Vec<Vec<f32>>, RuntimeError> {
+    /// Run one step. Returns the outputs of every requested row in segment order.
+    pub fn step(&mut self, segments: &[Segment<'_>]) -> Result<Vec<Output>, RuntimeError> {
         self.check(segments)?;
+        crate::recording::ignore_other_recordings();
         let start = Instant::now();
-        let (shape, outputs) = self.prepare(segments)?;
+        let (shape, greedy) = self.prepare(segments)?;
         self.times.inputs += start.elapsed().as_secs_f64();
         let start = Instant::now();
         let other = self.times.picks + self.times.experts + self.times.swaps;
@@ -775,16 +815,41 @@ impl BatchEngine {
         self.launch(shape, rows)?;
         let other = self.times.picks + self.times.experts + self.times.swaps - other;
         self.times.launch += start.elapsed().as_secs_f64() - other;
-        let start = Instant::now();
-        if outputs == 0 {
+        if greedy.is_empty() {
             return Ok(Vec::new());
         }
-        let vocab = self.lm_head.m;
-        let logits = &self.buffers.logits;
-        let rest = logits.size_in_used() - (outputs * vocab * 4) as u64;
-        let all = read_f32_handle(&self.client, logits.clone().offset_end(rest))?;
+        let start = Instant::now();
+        let outputs = self.read_outputs(&greedy)?;
         self.times.logits += start.elapsed().as_secs_f64();
-        Ok(all.chunks_exact(vocab).map(<[f32]>::to_vec).collect())
+        Ok(outputs)
+    }
+
+    /// Read the picked tokens of all outputs, and logits where they are needed.
+    fn read_outputs(&self, greedy: &[bool]) -> Result<Vec<Output>, RuntimeError> {
+        let vocab = self.lm_head.m;
+        let part = |buffer: &Handle, from: usize, words: usize| {
+            let rest = buffer.size_in_used() as usize - (from + words) * 4;
+            let start = buffer.clone().offset_start((from * 4) as u64);
+            start.offset_end(rest as u64)
+        };
+        let mut wanted = vec![part(&self.buffers.picks, 0, greedy.len() * PICK_WORDS)];
+        let full = greedy.iter().enumerate().filter(|(_, best)| !**best);
+        wanted.extend(full.map(|(row, _)| part(&self.buffers.logits, row * vocab, vocab)));
+        let read = pollster::block_on(self.client.read_async(wanted))
+            .map_err(|e| RuntimeError::Readback(format!("{e:?}")))?;
+        let mut read = read.iter().map(|bytes| &bytes[..]);
+        let picks: &[u32] = bytemuck::cast_slice(read.next().expect("requested first"));
+        let outputs = greedy.iter().zip(picks.as_chunks::<PICK_WORDS>().0);
+        Ok(outputs
+            .map(|(&best, words)| {
+                if best {
+                    Output::Best(merge(words).0)
+                } else {
+                    let logits = read.next().expect("one buffer per row");
+                    Output::Logits(bytemuck::cast_slice(logits).to_vec())
+                }
+            })
+            .collect())
     }
 
     fn mix(&self, m: &Mixer, at: usize, capacity: usize) {
@@ -799,7 +864,7 @@ impl BatchEngine {
             self.streams.normed.clone(),
             b.latent.clone(),
             &s.count(at, capacity),
-            geometry(&m.down, capacity),
+            self.tuned.product(&m.down, fuse, capacity),
             fuse,
         );
         let tile = capacity.min(8);
@@ -811,45 +876,121 @@ impl BatchEngine {
     /// Launch every kernel of a step with `active` rows. Without partial layers, nothing here waits
     /// for the device or depends on more than `shape`.
     fn launch(&mut self, shape: Shape, active: usize) -> Result<(), RuntimeError> {
-        self.start(shape);
         let k = self.picks();
         let client = self.client.clone();
+        let (mut after, mut overflow) = (None, false);
         for l in 0..self.layers.len() {
-            self.mix_tokens(l, shape);
-            if l + 1 == self.layers.len() && shape.outputs == 0 {
-                // Without logits nothing reads the last expert block.
-                break;
+            // Without logits nothing reads the last expert block.
+            let unused = l + 1 == self.layers.len() && shape.outputs == 0;
+            if self.layers[l].partial.is_none() || unused {
+                continue;
             }
-            self.choose_experts(l, shape);
-            let mut overflow = false;
-            if self.layers[l].partial.is_some() {
-                // Request the picks first, so the CPU works while the device runs its own experts.
-                let reading = client.read_async(self.pick_buffers(active * k));
-                self.run_experts(l, shape);
-                overflow = self.run_absent(l, active, reading)?;
-            } else {
-                self.run_experts(l, shape);
-            }
-            self.add_experts(l, shape, overflow);
+            self.run_span(Span::Main { after, overflow }, shape);
+            // Request the picks first, so the CPU works while the device runs its own experts.
+            let reading = client.read_async(self.pick_buffers(active * k));
+            self.run_span(Span::Experts(l), shape);
+            overflow = self.run_absent(l, active, reading)?;
+            after = Some(l);
         }
-        if shape.outputs > 0 {
-            self.finish(shape);
-        }
+        self.run_span(Span::Main { after, overflow }, shape);
         let start = Instant::now();
         self.swap_experts(active);
         self.times.swaps += start.elapsed().as_secs_f64();
         Ok(())
     }
 
+    /// Replay a span, or launch it and record it for the next time.
+    fn run_span(&mut self, span: Span, shape: Shape) {
+        if !self.graphs.enabled {
+            return self.launch_span(span, shape);
+        }
+        if let Some(graph) = self.graphs.recorded.get(&(shape, span)) {
+            // SAFETY: the recording refers to buffers that live as long as this engine, only this
+            // engine uses them, and all their reads and writes go through the same stream.
+            match unsafe { graph.replay() } {
+                Ok(()) => self.graphs.replays += 1,
+                Err(e) => {
+                    self.stop_recording(&format!("{e:?}"));
+                    self.launch_span(span, shape);
+                }
+            }
+            return;
+        }
+        // The first run does the real work. It also compiles every kernel, which a recording cannot.
+        let prepared = self.client.graph_prepare();
+        self.launch_span(span, shape);
+        let engine = &*self;
+        let record = || {
+            let started = engine.client.start_capture();
+            if started.is_ok() {
+                engine.launch_span(span, shape);
+            }
+            // This also ends a capture that could not start.
+            let graph = engine.client.stop_capture();
+            started.and(graph)
+        };
+        // An allocation by another thread would break the recording, and with it every buffer that
+        // the recorded kernels write. So nothing else may use the device until it is complete.
+        let recorded = prepared.and_then(|()| engine.client.exclusive(record)?);
+        match recorded {
+            Ok(graph) => {
+                self.graphs.recorded.insert((shape, span), graph);
+            }
+            Err(e) => self.stop_recording(&format!("{e:?}")),
+        }
+    }
+
+    fn stop_recording(&mut self, why: &str) {
+        let why = why.lines().next().unwrap_or_default();
+        tracing::warn!("steps run without graph capture: {why}");
+        self.graphs.enabled = false;
+        self.graphs.recorded.clear();
+    }
+
+    /// Recorded spans, and how often one was replayed.
+    pub fn graph_counts(&self) -> (usize, usize) {
+        (self.graphs.recorded.len(), self.graphs.replays)
+    }
+
+    fn launch_span(&self, span: Span, shape: Shape) {
+        let first = match span {
+            Span::Experts(l) => return self.run_experts(l, shape),
+            Span::Main { after: None, .. } => {
+                self.start(shape);
+                0
+            }
+            Span::Main {
+                after: Some(l),
+                overflow,
+            } => {
+                self.add_experts(l, shape, overflow);
+                l + 1
+            }
+        };
+        for l in first..self.layers.len() {
+            self.mix_tokens(l, shape);
+            if l + 1 == self.layers.len() && shape.outputs == 0 {
+                return;
+            }
+            self.choose_experts(l, shape);
+            if self.layers[l].partial.is_some() {
+                return;
+            }
+            self.run_experts(l, shape);
+            self.add_experts(l, shape, false);
+        }
+        self.finish(shape);
+    }
+
     /// Experts per token.
-    fn picks(&self) -> usize {
+    pub(super) fn picks(&self) -> usize {
         let moe = self.model.moe.as_ref().expect("validated");
         moe.num_experts_per_tok
     }
 
     fn product(&self, w: &Matrix, x: &Handle, out: &Handle, fuse: Fuse, rows: usize) {
         let counted = self.step.count(ROWS, rows);
-        let g = geometry(w, rows);
+        let g = self.tuned.product(w, fuse, rows);
         gemm(&self.client, w, x.clone(), out.clone(), &counted, g, fuse);
     }
 
@@ -886,7 +1027,7 @@ impl BatchEngine {
                 c,
                 s,
                 rows,
-                shape.segments,
+                self.config.slots,
                 &lexical.weights,
                 &b.lexical_proj,
                 &self.streams.x,
@@ -911,7 +1052,7 @@ impl BatchEngine {
                     c,
                     s,
                     rows,
-                    shape.segments,
+                    self.config.slots,
                     weights,
                     &b.proj,
                     &self.state,
@@ -995,11 +1136,7 @@ impl BatchEngine {
             Fuse::Glu,
             rows,
         );
-        // A few rows share too little to pay for the grouping.
-        let g = ExpertGeometry {
-            grouped: rows >= 8,
-            run: 2,
-        };
+        let g = self.tuned.experts(&layer.experts, rows);
         let k = self.picks();
         experts(c, s, rows, &layer.experts, k, &b.input, &self.experts, g);
     }
@@ -1035,9 +1172,11 @@ impl BatchEngine {
             b.input.clone(),
             b.logits.clone(),
             &s.count(OUTPUTS, shape.outputs),
-            geometry(&self.lm_head, shape.outputs),
+            self.tuned.product(&self.lm_head, Fuse::None, shape.outputs),
             Fuse::None,
         );
+        let vocab = self.lm_head.m;
+        pick(&self.client, s, shape.outputs, &b.logits, vocab, &b.picks);
     }
 
     /// The experts, weights and inputs of the first `picks` picks.

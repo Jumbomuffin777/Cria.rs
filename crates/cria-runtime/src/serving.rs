@@ -3,13 +3,15 @@
 use crate::RuntimeError;
 use crate::executor::{Executor, Limits, PAGE_TOKENS, SequentialExecutor};
 use crate::expert_cache::TieredExpertConfig;
-use crate::gpu_engine::GpuEngine;
+use crate::gpu_engine::{BatchEngine, GpuEngine, TuneReport};
 use crate::paged_kv::KvCacheFormat;
 use crate::qwen4::Lexical;
 use crate::slots::{SlotConfig, SlotManager};
+use crate::tuning::{TuneCache, TuneDevice, Tuning};
 use cria_ocp::OcpBundle;
 use cria_planner::{
-    ExecutionPlan, KvFormat, MemoryTopology, PlanRequest, SystemProbe, build_auto_plan, build_plan,
+    ExecutionPlan, GpuDeviceInfo, KvFormat, MemoryTopology, PlanRequest, SystemProbe,
+    build_auto_plan, build_plan,
 };
 use cria_recipes::{HardwareRecipe, QuantFormat};
 use cubecl::prelude::Client;
@@ -33,6 +35,7 @@ pub struct ServingOptions {
     /// VRAM to use, instead of what is free now.
     pub vram_budget: Option<u64>,
     pub config: SlotConfig,
+    pub tuning: Tuning,
 }
 
 impl ServingOptions {
@@ -47,6 +50,7 @@ impl ServingOptions {
             snapshot_bytes: cria_recipes::DEFAULT_CHECKPOINT_BYTES,
             vram_budget: None,
             config: SlotConfig::default(),
+            tuning: Tuning::default(),
         }
     }
 }
@@ -57,6 +61,8 @@ pub struct Serving {
     pub slots: SlotManager,
     /// Memory plan of batched models.
     pub plan: Option<ExecutionPlan>,
+    /// Kernel choices of batched models, unless tuning is off or failed.
+    pub tuning: Option<TuneReport>,
 }
 
 /// Plan `bundle` for device `gpu` of `topology`.
@@ -116,7 +122,7 @@ pub fn open_serving(
 ) -> Result<Serving, RuntimeError> {
     if bundle.manifest.model_recipe.qwen4.is_some() {
         let plan = plan_serving(&bundle, probe, gpu, o)?;
-        return open_planned(bundle, client, plan, o.config);
+        return open_planned(bundle, client, probe, gpu, plan, o);
     }
     let engine = Arc::new(GpuEngine::load_single(bundle, client)?);
     let format = match o.kv_format {
@@ -150,15 +156,18 @@ pub fn open_serving(
         slots: SlotManager::new(Box::new(executor), o.config),
         engine,
         plan: None,
+        tuning: None,
     })
 }
 
-/// Load a model with a finished plan for batched steps.
+/// Load a model with a finished plan for batched steps. The plan replaces the capacities in `o`.
 pub fn open_planned(
     bundle: Arc<OcpBundle>,
     client: Client,
+    probe: &SystemProbe,
+    gpu: usize,
     plan: ExecutionPlan,
-    config: SlotConfig,
+    o: &ServingOptions,
 ) -> Result<Serving, RuntimeError> {
     let batch = plan
         .batch
@@ -166,12 +175,30 @@ pub fn open_planned(
     warm_tables(&bundle);
     let tiers = TieredExpertConfig::default();
     let engine = GpuEngine::from_plan(bundle, &plan, |_| Ok(client.clone()), tiers)?;
-    let executor = engine.batch(batch.shape.into())?;
+    let mut executor = engine.batch(batch.shape.into())?;
+    let device = probe.gpus.iter().find(|g| g.index == gpu);
+    let tuning = device.and_then(|d| tune(&mut executor, d, client.name(), &o.tuning));
     Ok(Serving {
         engine: Arc::new(engine),
-        slots: SlotManager::new(Box::new(executor), config),
+        slots: SlotManager::new(Box::new(executor), o.config),
         plan: Some(plan),
+        tuning,
     })
+}
+
+/// Use the fastest kernels for this device. The first start measures them, which takes a while. If
+/// anything goes wrong, the built-in choices give the same results at a lower speed.
+fn tune(
+    engine: &mut BatchEngine,
+    gpu: &GpuDeviceInfo,
+    backend: &str,
+    tuning: &Tuning,
+) -> Option<TuneReport> {
+    let path = tuning.path()?;
+    TuneCache::open(&path, TuneDevice::new(gpu, backend))
+        .and_then(|mut cache| engine.tune(Some(&mut cache)))
+        .inspect_err(|e| tracing::warn!("kernels are not tuned: {e}"))
+        .ok()
 }
 
 /// Read the n-gram tables into the system's file cache, in the background and only if most of the

@@ -10,12 +10,15 @@ pub mod math;
 pub mod paged_kv;
 mod qwen4;
 pub mod radix;
+mod recording;
 pub mod reference;
 pub mod sampling;
 pub mod serving;
 pub mod slots;
+pub mod speculative;
 pub mod state;
 pub mod tokenizer;
+pub mod tuning;
 
 pub use chat::*;
 pub use executor::*;
@@ -28,8 +31,10 @@ pub use reference::*;
 pub use sampling::*;
 pub use serving::*;
 pub use slots::*;
+pub use speculative::*;
 pub use state::*;
 pub use tokenizer::*;
+pub use tuning::*;
 
 use thiserror::Error;
 
