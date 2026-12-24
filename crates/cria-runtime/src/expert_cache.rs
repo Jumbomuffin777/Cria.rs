@@ -448,7 +448,7 @@ impl GpuExpertStack {
     pub fn upload_layer(
         client: &Client,
         bundle: &OcpBundle,
-        layer: usize,
+        layer: &str,
         experts: std::ops::Range<usize>,
         hidden: usize,
         moe_inter: usize,
@@ -460,7 +460,7 @@ impl GpuExpertStack {
             let views = experts
                 .clone()
                 .map(|e| {
-                    let name = format!("model.layers.{layer}.mlp.experts.{e}.{key}_proj.weight");
+                    let name = format!("{layer}.mlp.experts.{e}.{key}_proj.weight");
                     bundle.tensor_view(&name)
                 })
                 .collect::<Result<Vec<_>, _>>()?;
@@ -645,6 +645,7 @@ impl TieredLayerExperts {
     ) -> Result<Self, RuntimeError> {
         // A partial stack needs room for at least one expert.
         let layer_cap = cfg.layer_caps.as_ref().map(|caps| caps[layer].max(1));
+        let name = format!("model.layers.{layer}");
         let use_all_vram = layer_cap
             .or(cfg.max_vram_experts_per_layer)
             .is_none_or(|cap| cap >= num_experts);
@@ -652,7 +653,7 @@ impl TieredLayerExperts {
             let stack = GpuExpertStack::upload_layer(
                 client,
                 bundle,
-                layer,
+                &name,
                 0..num_experts,
                 hidden,
                 moe_inter,
@@ -664,7 +665,7 @@ impl TieredLayerExperts {
         }
         if let Some(cap) = layer_cap {
             let stack =
-                GpuExpertStack::upload_layer(client, bundle, layer, 0..cap, hidden, moe_inter)?;
+                GpuExpertStack::upload_layer(client, bundle, &name, 0..cap, hidden, moe_inter)?;
             telemetry
                 .vram_resident_experts
                 .fetch_add(cap as u64, Ordering::Relaxed);

@@ -14,7 +14,7 @@ use crate::gpu_engine::{Outputs, Segment};
 use crate::paged_kv::PageId;
 use crate::radix::{Evicted, PageAllocator, RadixPrefixCache};
 use crate::sampling::{Dice, Sampling};
-use crate::speculative::{Calibration, Draft, DraftSlot, SpeculativeDrafter};
+use crate::speculative::{Calibration, Draft, DraftSlot, Price, SpeculativeDrafter};
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::time::{Duration, Instant};
@@ -238,7 +238,9 @@ impl PlainSteps {
             let later = self.0.iter().skip(i + 1).filter(move |b| a.0 != b.0);
             later.map(move |b| (b.1 - a.1) / (b.0 - a.0))
         });
-        Some(median(pairs)?.max(0.0))
+        // No row costs more than its share of a whole step.
+        let shares = self.0.iter().map(|s| s.1 / s.0);
+        Some(median(pairs)?.clamp(0.0, shares.fold(f64::INFINITY, f64::min)))
     }
 
     /// Expected time of a step with `rows` rows.
@@ -313,14 +315,20 @@ impl Pace {
         }
     }
 
-    /// Chance that a guess needs to pay for its row, when steps produce `tokens` tokens on average.
-    /// A row pays if it adds tokens at least as fast as the step does without it.
-    fn worth(&self, decoding: usize, tokens: f64) -> f32 {
+    /// Price of guesses while steps produce `tokens` tokens on average.
+    fn price(&self, decoding: usize, tokens: f64) -> Price {
         let plain = &self.plain[decoding];
-        let cost = plain.per_row().zip(plain.at(decoding));
-        cost.map_or(0.3, |(row, step)| {
-            (row * tokens / step).clamp(0.05, 0.9) as f32
-        })
+        match plain.per_row().zip(plain.at(decoding)) {
+            // A row pays if it adds tokens at least as fast as the step does without it.
+            Some((row, step)) => Price {
+                row: (row * tokens / step).clamp(0.05, 0.9) as f32,
+                second: (tokens / step) as f32,
+            },
+            None => Price {
+                row: 0.3,
+                second: 0.0,
+            },
+        }
     }
 }
 
@@ -337,6 +345,7 @@ struct Work {
 pub struct SlotManager {
     executor: Box<dyn Executor>,
     drafter: Option<Box<dyn SpeculativeDrafter>>,
+    drafting: bool,
     /// Average tokens per slot and step while decoding.
     gain: f64,
     limits: Limits,
@@ -372,6 +381,7 @@ impl SlotManager {
             warm_reused: 0,
             warm_total: 0,
             drafter: None,
+            drafting: true,
             gain: 1.0,
             executor,
             limits,
@@ -386,6 +396,12 @@ impl SlotManager {
         self
     }
 
+    /// Turn guessing off and on again, for example to compare speeds. Do this between requests,
+    /// because drafters may rely on having seen a whole sequence.
+    pub fn set_drafting(&mut self, on: bool) {
+        self.drafting = on;
+    }
+
     pub fn drafter(&self) -> Option<&'static str> {
         self.drafter.as_ref().map(|d| d.name())
     }
@@ -396,6 +412,11 @@ impl SlotManager {
 
     pub fn executor(&self) -> &dyn Executor {
         &*self.executor
+    }
+
+    /// See [`Executor::keep_experts_in_place`].
+    pub fn keep_experts_in_place(&mut self, fixed: bool) {
+        self.executor.keep_experts_in_place(fixed);
     }
 
     /// Queue a request and return its id.
@@ -850,28 +871,36 @@ impl SlotManager {
         kept: Vec<(usize, Range<usize>, usize)>,
         decoding: usize,
     ) -> Result<(), RuntimeError> {
-        let Some(drafter) = &mut self.drafter else {
+        if self.drafter.is_none() || !self.drafting {
             return Ok(());
-        };
-        let worth = self.pace.worth(decoding, self.gain * decoding as f64);
+        }
+        let mut limits = Vec::new();
+        for (index, _, _) in &kept {
+            let slot = self.slots[*index].as_ref().expect("still active");
+            let (known, answered) = (slot.tokens.len(), slot.tokens.len() - slot.prompt);
+            // The step that checks the guesses adds one token of its own.
+            let left = slot.max_new.saturating_sub(answered + 1);
+            let room = self.limits.context.saturating_sub(known);
+            let most = self.limits.drafts.min(left).min(room);
+            // Drafters may keep a cache of their own on the same pages.
+            limits.push(match slot.decoding() && most > 0 {
+                true => self.reserve(*index, known + most).saturating_sub(known),
+                false => 0,
+            });
+        }
+        let drafter = self.drafter.as_mut().expect("checked above");
+        let price = self.pace.price(decoding, self.gain * decoding as f64);
         let asks: Vec<_> = kept
             .into_iter()
-            .map(|(index, rows, pos)| {
+            .zip(limits)
+            .map(|((index, rows, pos), limit)| {
                 let slot = self.slots[index].as_ref().expect("still active");
-                let answered = slot.tokens.len() - slot.prompt;
-                // The step that checks the guesses adds one token of its own.
-                let left = slot.max_new.saturating_sub(answered + 1);
-                let room = self.limits.context - slot.tokens.len();
                 DraftSlot {
                     slot: index,
                     tokens: &slot.tokens,
                     rows,
                     pos,
-                    limit: if slot.decoding() {
-                        self.limits.drafts.min(left).min(room)
-                    } else {
-                        0
-                    },
+                    limit,
                     sampling: slot.sampling,
                     dice: slot.dice.clone(),
                     calibration: &slot.calibration,
@@ -881,7 +910,7 @@ impl SlotManager {
         if asks.is_empty() {
             return Ok(());
         }
-        let drafts = drafter.draft(&mut *self.executor, &asks, worth)?;
+        let drafts = drafter.draft(&mut *self.executor, &asks, price)?;
         let slots: Vec<_> = asks.iter().map(|a| a.slot).collect();
         for (index, draft) in slots.into_iter().zip(drafts) {
             self.slots[index].as_mut().expect("still active").draft = draft;
@@ -1214,7 +1243,7 @@ mod tests {
             &mut self,
             _executor: &mut dyn Executor,
             slots: &[DraftSlot<'_>],
-            worth: f32,
+            price: Price,
         ) -> Result<Vec<Draft>, RuntimeError> {
             let guess = |s: &DraftSlot<'_>| {
                 // One row for every token between the old and the new end.
@@ -1226,7 +1255,7 @@ mod tests {
                     if self.dice.roll() >= self.right {
                         token = (token + 1) % VOCAB;
                     }
-                    if !draft.push(token, 0.9, s, worth) {
+                    if !draft.push(token, 0.9, s, price) {
                         break;
                     }
                     tokens.push(token);
@@ -1480,6 +1509,26 @@ mod tests {
         assert_eq!(out.reason, FinishReason::Context);
         assert_eq!(out.prompt_tokens.len() + out.generated_tokens.len(), 193);
         check(&out);
+    }
+
+    /// Slow outliers at high row counts must not make a small step look free.
+    #[test]
+    fn step_times_stay_positive_in_noise() {
+        for seed in 0..2000 {
+            let mut noise = Dice::new(seed);
+            let mut steps = PlainSteps::default();
+            for _ in 0..15 {
+                let rows = 8 + (noise.roll() * 24.0) as usize;
+                let slow = if noise.roll() < 0.4 { 6.0 } else { 1.0 };
+                steps.push(rows, (0.010 + 0.0005 * rows as f64) * slow);
+            }
+            for rows in [1, 8, 20, 64] {
+                let seconds = steps.at(rows).unwrap();
+                // Beyond the samples, a step takes at least as long as within them.
+                let least = 0.0005 * rows.min(32) as f64;
+                assert!(seconds >= least, "{rows} rows in {seconds} s");
+            }
+        }
     }
 
     #[test]

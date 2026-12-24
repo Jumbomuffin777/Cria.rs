@@ -286,9 +286,15 @@ impl QsaShape {
     /// Rotation tables of one token, shared by all layers: cosines and sines at `pos`, then at the
     /// first position of its group.
     pub fn rope_table(&self, pos: usize) -> Vec<f32> {
+        self.shifted_rope_table(pos, 0)
+    }
+
+    /// Like [`QsaShape::rope_table`] for entry `pos` of a cache whose first entry is the token at
+    /// position `shift`.
+    pub fn shifted_rope_table(&self, pos: usize, shift: usize) -> Vec<f32> {
         let half = self.rotary_dim / 2;
         let mut table = Vec::with_capacity(4 * half);
-        for at in [pos, pos / GROUP * GROUP] {
+        for at in [pos + shift, pos / GROUP * GROUP + shift] {
             let angles: Vec<_> = (0..half)
                 .map(|i| {
                     let exponent = (2 * i) as f64 / self.rotary_dim as f64;

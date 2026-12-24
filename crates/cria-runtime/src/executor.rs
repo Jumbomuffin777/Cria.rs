@@ -4,7 +4,9 @@
 //! token by token, so scheduling, prefix reuse and speculation work the same for all of them.
 
 use crate::RuntimeError;
-use crate::gpu_engine::{BatchEngine, GpuEngine, Outputs, Segment};
+use crate::gpu_engine::{
+    BatchEngine, DraftSegment, GpuEngine, Outputs, Prediction, Segment,
+};
 use crate::math::top1_argmax;
 use crate::paged_kv::{KvCacheFormat, PageId, PagedKvPool};
 use crate::state::DeltaNetLayerState;
@@ -57,6 +59,8 @@ pub struct StepTimes {
     pub swaps: f64,
     /// Waiting for logits.
     pub logits: f64,
+    /// Passes of the draft layer.
+    pub drafts: f64,
 }
 
 /// Runs the tokens that a scheduler puts together.
@@ -85,6 +89,19 @@ pub trait Executor {
 
     /// Advance one segment per slot and return the requested outputs in segment order.
     fn step(&mut self, segments: &[Segment<'_>]) -> Result<Vec<Output>, RuntimeError>;
+
+    /// Run the model's own draft layer on rows of the last step or draft pass. See
+    /// [`BatchEngine::draft_pass`].
+    fn draft_pass(
+        &mut self,
+        _segments: &[DraftSegment<'_>],
+    ) -> Result<Vec<Prediction>, RuntimeError> {
+        Err(RuntimeError::Model("the model has no draft layer".into()))
+    }
+
+    /// Stop or resume moving often used experts to the device. The CPU rounds sums differently, so
+    /// answers only repeat bit for bit while every expert stays where it is.
+    fn keep_experts_in_place(&mut self, _fixed: bool) {}
 
     /// Time spent so far, if the executor measures it.
     fn times(&self) -> StepTimes {
@@ -133,6 +150,17 @@ impl Executor for BatchEngine {
 
     fn step(&mut self, segments: &[Segment<'_>]) -> Result<Vec<Output>, RuntimeError> {
         BatchEngine::step(self, segments)
+    }
+
+    fn draft_pass(
+        &mut self,
+        segments: &[DraftSegment<'_>],
+    ) -> Result<Vec<Prediction>, RuntimeError> {
+        BatchEngine::draft_pass(self, segments)
+    }
+
+    fn keep_experts_in_place(&mut self, fixed: bool) {
+        BatchEngine::keep_experts_in_place(self, fixed);
     }
 
     fn times(&self) -> StepTimes {

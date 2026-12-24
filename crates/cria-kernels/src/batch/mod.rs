@@ -19,6 +19,8 @@ use cubecl::server::Handle;
 pub const ROWS: usize = 0;
 pub const SEGMENTS: usize = 1;
 pub const OUTPUTS: usize = 2;
+/// Rows times residual streams, for products that treat every stream as a row of its own.
+pub const STREAM_ROWS: usize = 3;
 pub const HEADER_WORDS: usize = 4;
 
 /// Words per row: slot, sequence position, segment, unused.

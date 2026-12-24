@@ -1,6 +1,8 @@
 //! Asymmetric multi-GPU & 3-tier memory execution planner.
 
-use crate::batch::{BatchMemory, BatchShape, KvFormat, batch_memory, layer_caps, slot_state_bytes};
+use crate::batch::{
+    BatchMemory, BatchShape, KvFormat, batch_memory, draft_outputs, layer_caps, slot_state_bytes,
+};
 use crate::{PlannerError, SystemProbe};
 use cria_ocp::Manifest;
 use cria_recipes::{HardwareRecipe, LayerKind, ModelRecipe, QuantFormat, QuantRecipe, TierHint};
@@ -18,10 +20,16 @@ pub struct TopologyGpu {
     pub supports_vulkan: bool,
 }
 
+/// Commit that stays free for the engine's own host memory and for other programs. A single compiler
+/// can ask for this much, and gets an error if nothing is left.
+const COMMIT_RESERVE: u64 = 8 << 30;
+
 #[derive(Debug, Clone)]
 pub struct MemoryTopology {
     pub gpus: Vec<TopologyGpu>,
     pub total_ram_bytes: u64,
+    /// Memory that the system can still promise. On Windows VRAM takes from it, too.
+    pub available_commit_bytes: Option<u64>,
     pub interconnect_gbps: f64,
     pub has_p2p: bool,
 }
@@ -46,6 +54,7 @@ impl MemoryTopology {
         Self {
             gpus,
             total_ram_bytes: probe.total_ram_bytes,
+            available_commit_bytes: probe.available_commit_bytes,
             interconnect_gbps,
             has_p2p,
         }
@@ -71,6 +80,7 @@ impl MemoryTopology {
         Self {
             gpus,
             total_ram_bytes: ram_bytes,
+            available_commit_bytes: None,
             interconnect_gbps,
             has_p2p: interconnect_gbps >= 50.0,
         }
@@ -89,6 +99,8 @@ pub struct PlanRequest {
     pub batch_rows: usize,
     /// Drafted tokens per slot and step.
     pub drafts: usize,
+    /// Keep the checkpoint's draft layer on the device in batched mode.
+    pub draft_layer: bool,
     /// Tokens that all slots share in batched mode. Every slot can fill its context by default.
     pub kv_tokens: Option<usize>,
     pub vram_budget_override: Option<u64>,
@@ -105,6 +117,7 @@ impl Default for PlanRequest {
             checkpoint_budget_bytes: cria_recipes::DEFAULT_CHECKPOINT_BYTES,
             batch_rows: 64,
             drafts: 0,
+            draft_layer: false,
             kv_tokens: None,
             vram_budget_override: None,
             ram_budget_override: None,
@@ -224,9 +237,11 @@ pub fn build_plan(
     let mut ple_bytes = 0u64;
     let mut auxiliary_bytes = 0;
     let embed = model.tensor_name("embed", "model.embed_tokens.weight", None, None);
+    let batched = model.qwen4.is_some() && topo.gpus.len() == 1 && req.batch_rows > 0;
+    let draft_layer = batched && req.draft_layer;
     let mapped_only = |name: &str| {
         name.starts_with("model.visual.")
-            || name.starts_with("mtp.")
+            || (name.starts_with("mtp.") && !draft_layer)
             || (!model.dimensions.tie_word_embeddings && name == embed)
     };
     let mut ple_tier_hint = TierHint::RamOrNvme;
@@ -236,6 +251,10 @@ pub fn build_plan(
             let bytes = t.data_len + t.scale_len;
             if mapped_only(&t.name) {
                 auxiliary_bytes += bytes;
+                continue;
+            }
+            if t.name.starts_with("mtp.") {
+                shared_non_layer_bytes += bytes;
                 continue;
             }
             match t.tier_hint {
@@ -305,13 +324,13 @@ pub fn build_plan(
             ));
         }
     };
-    let batch = (model.qwen4.is_some() && topo.gpus.len() == 1 && req.batch_rows > 0).then(|| {
-        let slot = slot_state_bytes(model, req.drafts);
+    let batch = batched.then(|| {
+        let slot = slot_state_bytes(model, req.drafts, draft_layer);
         let shape = BatchShape {
             slots: req.slots,
             // Every slot can decode in the same step.
             rows: req.batch_rows.max(req.slots * (1 + req.drafts)),
-            outputs: req.slots * (1 + req.drafts),
+            outputs: draft_outputs(req.slots, req.drafts),
             context: req.context_len,
             kv_tokens: req.kv_tokens.unwrap_or(req.slots * req.context_len),
             kv_format: match req.kv_cache_dtype {
@@ -321,6 +340,7 @@ pub fn build_plan(
                 None => KvFormat::F32,
             },
             drafts: req.drafts,
+            draft_layer,
             snapshots: (req.checkpoint_budget_bytes as u64 / slot) as usize,
         };
         BatchPlan {
@@ -421,6 +441,9 @@ pub fn build_plan(
 
     // Compute usable VRAM per GPU (respecting reserve & optional override)
     let reserve = hw.memory.vram_reserve_mb * 1024 * 1024;
+    let mut warnings = Vec::new();
+    let commit = topo.available_commit_bytes.unwrap_or(u64::MAX);
+    let mut backed = commit.saturating_sub(COMMIT_RESERVE);
     let usable_per_gpu: Vec<u64> = topo
         .gpus
         .iter()
@@ -428,7 +451,16 @@ pub fn build_plan(
             // Other programs keep what they use now.
             let free = g.free_vram_bytes.unwrap_or(g.total_vram_bytes);
             let available = free.min(g.total_vram_bytes);
-            let budget = req.vram_budget_override.unwrap_or(available);
+            let wanted = req.vram_budget_override.unwrap_or(available);
+            if wanted > backed {
+                warnings.push(format!(
+                    "Windows can only back {:.1} GiB more memory, which limits the use of VRAM. Close programs or enlarge the page file",
+                    commit as f64 / (1u64 << 30) as f64
+                ));
+            }
+            // An explicit budget is the user's decision.
+            let budget = req.vram_budget_override.unwrap_or(available.min(backed));
+            backed = backed.saturating_sub(budget);
             budget.saturating_sub(reserve)
         })
         .collect();
@@ -490,7 +522,6 @@ pub fn build_plan(
     let mut gpu_allocs = Vec::with_capacity(n_gpus);
     let mut total_hot_expert_vram = 0u64;
     let mut device_kv_bytes = 0u64;
-    let mut warnings = Vec::new();
 
     for (i, g) in topo.gpus.iter().enumerate() {
         let layers = &assigned_layers[i];
@@ -781,6 +812,15 @@ mod tests {
         assert_eq!(roomy.tiers.tier2_ram_bytes, roomy.tiers.ple_bytes);
         // INT8 pages take 260 words per token and layer for keys and values, and 32 for index keys.
         assert_eq!(batch.memory.page_bytes, (64 << 10) * 10 * (260 + 32) * 4);
+
+        // Windows runs out of memory long before the card is full.
+        topo.available_commit_bytes = Some(24 << 30);
+        let backed = plan(&topo);
+        let gpu = &backed.gpus[0];
+        let used = gpu.core_weights_bytes + gpu.kv_and_state_bytes + gpu.hot_expert_cache_bytes;
+        assert!(used + COMMIT_RESERVE <= 24 << 30 && used > 12 << 30);
+        assert!(backed.warnings.iter().any(|w| w.contains("24.0 GiB")));
+        topo.available_commit_bytes = None;
 
         // Programs on the desktop use a part of the card.
         topo.gpus[0].free_vram_bytes = Some(20 << 30);

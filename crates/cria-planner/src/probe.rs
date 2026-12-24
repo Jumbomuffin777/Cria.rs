@@ -66,6 +66,9 @@ pub struct SystemProbe {
     pub cpu: CpuInfo,
     pub total_ram_bytes: u64,
     pub available_ram_bytes: u64,
+    /// Memory that the system can still promise to programs, where it has a hard limit.
+    #[serde(default)]
+    pub available_commit_bytes: Option<u64>,
     pub storage: Vec<StorageInfo>,
 }
 
@@ -164,6 +167,7 @@ pub fn probe_system(bench_io: bool) -> SystemProbe {
         },
         total_ram_bytes: sys.total_memory(),
         available_ram_bytes: sys.available_memory(),
+        available_commit_bytes: crate::commit::available_bytes(),
         storage,
     }
 }

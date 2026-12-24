@@ -25,12 +25,15 @@ use cria_runtime::{
 };
 #[cfg(any(feature = "vulkan", feature = "cuda"))]
 use cria_runtime::{
-    GpuEngine, PAGE_TOKENS, Serving, ServingOptions, SlotConfig, SlotManager, SlotStatus,
+    DrafterChoice, GpuEngine, PAGE_TOKENS, Request, Sampling, Serving, ServingOptions, SlotConfig, SlotManager, SlotMetrics, SlotStatus, StepTimes,
     TieredExpertConfig, kl_divergence, open_planned, open_serving,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
+
+/// Guesses per slot and step that suit most texts.
+const DRAFTS: usize = 5;
 
 #[derive(Parser)]
 #[command(
@@ -170,6 +173,15 @@ enum Commands {
         /// with a new device or driver measures them.
         #[arg(long, default_value = "auto")]
         tuning: Tuning,
+        /// Who guesses the next tokens: `auto`, `mtp`, `ngram` or `off`. Guesses never change an answer.
+        #[arg(long, default_value = "auto")]
+        drafter: String,
+        /// Bundle of a small model with the same vocabulary that guesses instead.
+        #[arg(long)]
+        draft: Option<PathBuf>,
+        /// Most guesses per slot and step.
+        #[arg(long, default_value_t = DRAFTS)]
+        drafts: usize,
         /// VRAM to use (for example `20G`) instead of what is free now.
         #[arg(long)]
         vram_budget: Option<String>,
@@ -207,6 +219,34 @@ enum Commands {
         /// with a new device or driver measures them.
         #[arg(long, default_value = "auto")]
         tuning: Tuning,
+        #[arg(long)]
+        vram_budget: Option<String>,
+    },
+    /// Answer typical prompts with and without guesses, and compare speed and tokens.
+    BenchDrafts {
+        #[arg(long)]
+        bundle: PathBuf,
+        #[arg(long, default_value = "cuda")]
+        backend: String,
+        /// Requests that decode side by side. More than one measures the total speed.
+        #[arg(long, default_value_t = 1)]
+        slots: usize,
+        #[arg(long, default_value_t = 256)]
+        max_tokens: usize,
+        /// Who guesses the next tokens: `auto`, `mtp`, `ngram` or `off`. Guesses never change an answer.
+        #[arg(long, default_value = "auto")]
+        drafter: String,
+        /// Bundle of a small model with the same vocabulary that guesses instead.
+        #[arg(long)]
+        draft: Option<PathBuf>,
+        /// Most guesses per slot and step.
+        #[arg(long, default_value_t = DRAFTS)]
+        drafts: usize,
+        /// Zero is greedy.
+        #[arg(long, default_value_t = 0.0)]
+        temperature: f32,
+        #[arg(long, default_value_t = 3)]
+        rounds: usize,
         #[arg(long)]
         vram_budget: Option<String>,
     },
@@ -255,6 +295,9 @@ fn main() -> Result<()> {
                     gb(probe.total_ram_bytes),
                     gb(probe.available_ram_bytes)
                 );
+                if let Some(commit) = probe.available_commit_bytes {
+                    println!("Memory that Windows can still back: {:.1} GiB", gb(commit));
+                }
                 println!("GPUs ({}):", probe.gpus.len());
                 for g in &probe.gpus {
                     let cc = g
@@ -545,6 +588,9 @@ fn main() -> Result<()> {
             max_ram_experts,
             kv_format,
             tuning,
+            drafter,
+            draft,
+            drafts,
             vram_budget,
             backend,
             verify_parity,
@@ -583,10 +629,8 @@ fn main() -> Result<()> {
                     .collect();
                 if raw_prompt {
                     tok.encode(text)?
-                } else if model.qwen4.is_some() {
-                    tok.encode_qwen4_chat(&msgs, reasoning_effort, true)?
                 } else {
-                    tok.encode(&tok.apply_chat_template(&msgs, true, false))?
+                    encode_chat(tok, &model, &msgs, reasoning_effort)?
                 }
             } else {
                 prompt_tokens
@@ -669,6 +713,8 @@ fn main() -> Result<()> {
                         snapshot_bytes: if slots == 1 { 0 } else { snapshot_bytes },
                         vram_budget: vram_budget.as_deref().map(parse_bytes).transpose()?,
                         tuning,
+                        drafts,
+                        drafter: parse_drafter(&drafter, draft)?,
                         ..ServingOptions::new(slots, longest)
                     };
                     if tiered || (plan.is_some() && !batched) {
@@ -805,6 +851,7 @@ fn main() -> Result<()> {
                 let _ = (
                     plan,
                     tuning,
+                    (drafter, draft, drafts),
                     vram_budget,
                     checkpoint_mib,
                     ocp,
@@ -855,6 +902,32 @@ fn main() -> Result<()> {
             print_serving(&serving);
             bench_serving(&mut serving.slots, &ids, decoding, prefill, steps, answer)?;
         }
+        #[cfg(any(feature = "vulkan", feature = "cuda"))]
+        Commands::BenchDrafts {
+            bundle,
+            backend,
+            slots,
+            max_tokens,
+            drafter,
+            draft,
+            drafts,
+            temperature,
+            rounds,
+            vram_budget,
+        } => {
+            let options = ServingOptions {
+                drafts,
+                drafter: parse_drafter(&drafter, draft)?,
+                vram_budget: vram_budget.as_deref().map(parse_bytes).transpose()?,
+                snapshot_bytes: 0,
+                ..ServingOptions::new(slots, 512 + max_tokens)
+            };
+            bench_drafts(&bundle, &backend, &options, max_tokens, rounds, temperature)?;
+        }
+        #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
+        Commands::BenchDrafts { .. } => {
+            bail!("rebuild cria-cli with `--features vulkan` or `--features cuda`");
+        }
         #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
         Commands::BenchServing { .. } => {
             bail!("rebuild cria-cli with `--features vulkan` or `--features cuda`");
@@ -893,6 +966,20 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Tokens of a conversation in the model's own format, up to where its answer starts.
+fn encode_chat(
+    tokenizer: &CriaTokenizer,
+    model: &ModelRecipe,
+    messages: &[ChatMessage],
+    effort: ReasoningEffort,
+) -> Result<Vec<u32>> {
+    Ok(if model.qwen4.is_some() {
+        tokenizer.encode_qwen4_chat(messages, effort, true)?
+    } else {
+        tokenizer.encode(&tokenizer.apply_chat_template(messages, true, false))?
+    })
 }
 
 fn bench_cpu_simd(op: &str, m: usize, k: usize, iters: usize, warmup: usize) -> Result<()> {
@@ -989,6 +1076,9 @@ fn bench_pack(m: usize, k: usize, iters: usize) -> Result<()> {
 fn print_serving(serving: &Serving) {
     if let Some(plan) = &serving.plan {
         print_batch_plan(plan);
+        for warning in &plan.warnings {
+            println!("  WARNING: {warning}");
+        }
     }
     if let Some(report) = &serving.tuning {
         println!(
@@ -1051,6 +1141,14 @@ fn parse_kv_format(name: &str) -> Result<Option<KvFormat>> {
         "fp8" => Some(KvFormat::Fp8),
         other => bail!("unknown KV format '{other}'"),
     })
+}
+
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
+fn parse_drafter(name: &str, model: Option<PathBuf>) -> Result<DrafterChoice> {
+    match model {
+        Some(path) => Ok(DrafterChoice::Model(path)),
+        None => name.parse().map_err(|e: String| anyhow::anyhow!(e)),
+    }
 }
 
 /// Probe the system and find the first device of `backend` in it.
@@ -1120,9 +1218,189 @@ fn run_slots(
     Ok(())
 }
 
+/// Prompts of the drafting benchmark: free text, new code, an edit that repeats its input, structured
+/// output, and step-by-step reasoning.
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
+const DRAFT_PROMPTS: [(&str, &str); 5] = [
+    (
+        "essay",
+        "Explain in a few paragraphs how the invention of the printing press changed Europe.",
+    ),
+    (
+        "code",
+        "Write a Python class for an LRU cache with get and put in O(1), with type hints and docstrings.",
+    ),
+    (
+        "edit",
+        "Rename the variable `d` to `distances` in this function and return only the full code:\n\n\
+         def shortest_paths(graph, start):\n    d = {node: float('inf') for node in graph}\n    \
+         d[start] = 0\n    queue = [(0, start)]\n    while queue:\n        cost, node = \
+         heapq.heappop(queue)\n        if cost > d[node]:\n            continue\n        for \
+         neighbor, weight in graph[node].items():\n            new_cost = cost + weight\n            \
+         if new_cost < d[neighbor]:\n                d[neighbor] = new_cost\n                \
+         heapq.heappush(queue, (new_cost, neighbor))\n    return d\n",
+    ),
+    (
+        "json",
+        "List the eight planets as a JSON array of objects with name, radius_km, moons and type.",
+    ),
+    (
+        "math",
+        "A train leaves at 9:40 and travels 210 km at 84 km/h, waits 25 minutes, and then travels \
+         96 km at 72 km/h. When does it arrive? Show every step.",
+    ),
+];
+
+/// Answer [`DRAFT_PROMPTS`] by turns without and with guesses, on the same engine. Other programs
+/// then disturb both sides alike.
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
+fn bench_drafts(
+    bundle: &PathBuf,
+    backend: &str,
+    options: &ServingOptions,
+    max_tokens: usize,
+    rounds: usize,
+    temperature: f32,
+) -> Result<()> {
+    let tokenizer = CriaTokenizer::from_dir(bundle)?;
+    let ocp = Arc::new(OcpBundle::open(bundle)?);
+    let model = ocp.manifest.model_recipe.clone();
+    let (probe, gpu) = probe_backend(backend)?;
+    let client = open_cubecl_client(backend)?;
+    let mut serving = open_serving(ocp, client, &probe, gpu, options)?;
+    print_serving(&serving);
+    let slots = &mut serving.slots;
+    println!("Drafter: {}", slots.drafter().context("nothing to compare")?);
+    let side_by_side = options.slots;
+    let prompts = DRAFT_PROMPTS.map(|(name, prompt)| {
+        let message = ChatMessage {
+            role: "user".into(),
+            content: prompt.into(),
+            ..Default::default()
+        };
+        let tokens = encode_chat(&tokenizer, &model, &[message], ReasoningEffort::Off);
+        (name, tokens)
+    });
+    let mut groups = Vec::new();
+    if side_by_side == 1 {
+        for (name, tokens) in prompts {
+            groups.push((name, vec![tokens?]));
+        }
+    } else {
+        let all = prompts.into_iter().map(|p| p.1).collect::<Result<Vec<_>>>()?;
+        let mixed = all.iter().cycle().take(side_by_side).cloned().collect();
+        groups.push(("mixed", mixed));
+    }
+    let median = |mut times: Vec<f64>| {
+        times.sort_by(f64::total_cmp);
+        times[times.len() / 2]
+    };
+    println!("Decoding {side_by_side} side by side, median of {rounds} rounds:");
+    let (mut plain_s, mut drafted_s, mut tokens, mut wrong) = (0.0, 0.0, 0, 0);
+    for (name, prompts) in groups {
+        let mut times = [Vec::new(), Vec::new()];
+        let mut answers = [Vec::new(), Vec::new()];
+        let (mut counts, mut early) = (SlotMetrics::default(), 0);
+        for round in 0..=rounds {
+            // The first round moves the prompts' experts to the device. Then they stay, because
+            // moving them changes how sums are rounded.
+            slots.keep_experts_in_place(round > 0);
+            for drafted in [false, true] {
+                slots.set_drafting(drafted);
+                for (seed, prompt) in prompts.iter().enumerate() {
+                    slots.submit(Request {
+                        prompt: prompt.clone(),
+                        max_new_tokens: max_tokens,
+                        stop: tokenizer.eos_token_ids(),
+                        sampling: Sampling {
+                            temperature,
+                            top_k: 20,
+                            top_p: 0.95,
+                            seed: seed as u64,
+                        },
+                        logits: false,
+                    })?;
+                }
+                // Finished prompts wait for the others, so all answers start together.
+                let first = slots.metrics().generated_tokens;
+                while slots.is_prefilling() {
+                    slots.step_all()?;
+                    for slot in slots.slots() {
+                        let waits = slot.status == SlotStatus::Decoding && slots.is_prefilling();
+                        slots.set_paused(slot.id, waits);
+                    }
+                }
+                let (before, start) = (slots.metrics(), Instant::now());
+                let outputs = slots.run_to_completion()?;
+                if round > 0 {
+                    times[usize::from(drafted)].push(start.elapsed().as_secs_f64());
+                }
+                early = before.generated_tokens - first;
+                let now = slots.metrics();
+                counts = SlotMetrics {
+                    steps: now.steps - before.steps,
+                    drafted_tokens: now.drafted_tokens - before.drafted_tokens,
+                    accepted_tokens: now.accepted_tokens - before.accepted_tokens,
+                    ..now
+                };
+                let answer = outputs.into_iter().map(|o| o.generated_tokens);
+                answers[usize::from(drafted)] = answer.collect::<Vec<_>>();
+            }
+        }
+        let [plain, drafted] = times.map(median);
+        let n = answers[0].iter().map(Vec::len).sum::<usize>() - early;
+        let pairs = answers[0].iter().zip(&answers[1]);
+        let different = pairs.filter(|(a, b)| a != b).count();
+        println!(
+            "  {name:<6} {n:4} tokens | {:6.1} -> {:6.1} tok/s | {:.2}x | {:.2} tokens per step | {} of {} guesses right{}",
+            n as f64 / plain,
+            n as f64 / drafted,
+            plain / drafted,
+            n as f64 / counts.steps as f64,
+            counts.accepted_tokens,
+            counts.drafted_tokens,
+            match different {
+                0 => String::new(),
+                n => format!(" | {n} DIFFERENT ANSWERS"),
+            }
+        );
+        wrong += different;
+        plain_s += plain;
+        drafted_s += drafted;
+        tokens += n;
+    }
+    if side_by_side == 1 {
+        println!(
+            "  all    {tokens:4} tokens | {:6.1} -> {:6.1} tok/s | {:.2}x",
+            tokens as f64 / plain_s,
+            tokens as f64 / drafted_s,
+            plain_s / drafted_s
+        );
+    }
+    if wrong > 0 {
+        bail!("guesses changed {wrong} answers");
+    }
+    Ok(())
+}
+
 /// Prompt tokens of every decoding slot in the serving benchmark.
 #[cfg(any(feature = "vulkan", feature = "cuda"))]
 const BENCH_PROMPT: usize = 256;
+
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
+fn print_host_times(from: StepTimes, to: StepTimes, steps: usize) {
+    let ms = |a: f64, b: f64| (b - a) * 1e3 / steps.max(1) as f64;
+    println!(
+        "Host time per step in ms: inputs {:.2} | launch {:.2} | picks {:.2} | experts {:.2} | swaps {:.2} | logits {:.2} | drafts {:.2}",
+        ms(from.inputs, to.inputs),
+        ms(from.launch, to.launch),
+        ms(from.picks, to.picks),
+        ms(from.experts, to.experts),
+        ms(from.swaps, to.swaps),
+        ms(from.logits, to.logits),
+        ms(from.drafts, to.drafts),
+    );
+}
 
 /// Time between tokens of `decoding` slots, first alone and then beside a prompt of `prefill` tokens.
 #[cfg(any(feature = "vulkan", feature = "cuda"))]
@@ -1160,17 +1438,7 @@ fn bench_serving(
             slots.step_all()?;
             times.push(start.elapsed().as_secs_f64() * 1e3);
         }
-        let now = slots.executor().times();
-        let ms = |a: f64, b: f64| (b - a) * 1e3 / times.len().max(1) as f64;
-        println!(
-            "Host time per step in ms: inputs {:.2} | launch {:.2} | picks {:.2} | experts {:.2} | swaps {:.2} | logits {:.2}",
-            ms(host.inputs, now.inputs),
-            ms(host.launch, now.launch),
-            ms(host.picks, now.picks),
-            ms(host.experts, now.experts),
-            ms(host.swaps, now.swaps),
-            ms(host.logits, now.logits),
-        );
+        print_host_times(host, slots.executor().times(), times.len());
         anyhow::Ok(times)
     };
     let count = |n: usize| {

@@ -8,6 +8,7 @@ use cria_kernels::recurrent::DeltaNetWeights;
 use cria_kernels::resident;
 use cria_kernels::sparse_attention::{QsaNorms, QsaShape};
 mod batch;
+mod draft;
 mod hybrid;
 mod tune;
 use crate::expert_cache::{
@@ -21,6 +22,7 @@ use crate::math::{
 use crate::paged_kv::{PageId, PagedKvPool, paged_qsa_attention_step};
 use crate::state::{DeltaNetLayerState, LayerState, Qwen4State};
 pub use batch::*;
+pub use draft::{DraftSegment, Prediction, Wanted};
 use cria_kernels::{
     MmapPleTable, PinnedHostRingCollective, PleLookupOp, launch_gemv_bf16, launch_gemv_mxfp4,
     launch_gemv_mxfp8,
@@ -304,6 +306,20 @@ pub struct GpuEngine {
     collective: PinnedHostRingCollective,
     layer_deltanet_idx: Vec<Option<usize>>,
     layer_attn_idx: Vec<Option<usize>>,
+    /// Stays last, so that all buffers above are gone when it is dropped.
+    _cleanup: Vec<Cleanup>,
+}
+
+/// Gives free device memory back when it is dropped. Otherwise it would stay in CubeCL's pools, where
+/// other programs and the next plan cannot see it.
+struct Cleanup(Client);
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        if let Err(e) = self.0.memory_cleanup() {
+            tracing::debug!("device memory stays reserved: {e}");
+        }
+    }
 }
 
 enum MixerCall<'a> {
@@ -604,6 +620,7 @@ impl GpuEngine {
             }
         }
 
+        let clients: Vec<_> = stage_specs.iter().map(|(c, _)| c.clone()).collect();
         let world_size = stage_specs.len();
         let mut stages = Vec::with_capacity(world_size);
         let resident = model.uses_device_kv();
@@ -930,6 +947,10 @@ impl GpuEngine {
                     ffn,
                     ple_proj_w,
                 });
+                // The device has its copy, so do not collect all weights in host memory.
+                if layer % 4 == 3 {
+                    bundle.release_pages();
+                }
             }
             stages.push(GpuStage {
                 client,
@@ -963,6 +984,7 @@ impl GpuEngine {
             collective: PinnedHostRingCollective::new(world_size),
             layer_deltanet_idx,
             layer_attn_idx,
+            _cleanup: clients.into_iter().map(Cleanup).collect(),
         })
     }
 
@@ -975,6 +997,11 @@ impl GpuEngine {
     }
 
     /// Number of active pipeline stages.
+    /// See [`OcpBundle::release_pages`].
+    pub fn release_pages(&self) {
+        self.bundle.release_pages();
+    }
+
     pub fn stage_count(&self) -> usize {
         self.stages.len()
     }

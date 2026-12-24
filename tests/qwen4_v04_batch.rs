@@ -12,8 +12,8 @@ use cria_kernels::batch::{ROW_WORDS, SEGMENT_WORDS, Step};
 use cria_kernels::sparse_attention::QsaShape;
 use cria_ocp::OcpBundle;
 use cria_runtime::{
-    BatchConfig, BatchEngine, GpuEngine, Output, Outputs, Qwen4State, Segment, TieredExpertConfig,
-    TuneCache, TuneDevice, top1_argmax,
+    BatchConfig, BatchEngine, DraftSegment, GpuEngine, Output, Outputs, Prediction, Qwen4State,
+    Segment, TieredExpertConfig, TuneCache, TuneDevice, Wanted, top1_argmax,
 };
 use cubecl::client::Client;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,6 +34,7 @@ fn config(format: PageFormat) -> BatchConfig {
         pages: SLOTS * CONTEXT / PAGE,
         format,
         drafts: 4,
+        draft_layer: false,
         snapshots: 2,
         capture: true,
     }
@@ -87,6 +88,44 @@ fn relative_error(actual: &[f32], expected: &[f32]) -> f32 {
     let norm = expected.iter().map(|e| e * e).sum::<f32>().sqrt();
     let diff = actual.iter().zip(expected).map(|(a, e)| (a - e).powi(2));
     diff.sum::<f32>().sqrt() / norm
+}
+
+/// Process `prompt` with drafts of which some are wrong, and hand the logits of all valid rows to
+/// `check`. `before` runs ahead of every step.
+fn draft_rounds(
+    batch: &mut BatchEngine,
+    slot: usize,
+    prompt: &[u32],
+    before: impl Fn(&mut BatchEngine, usize),
+    mut check: impl FnMut(usize, &[f32]),
+) {
+    batch.clear_slot(slot);
+    step(batch, &[segment(slot, prompt, 0, 9)]);
+    let (mut pos, mut replay) = (9, 0);
+    for (round, accept) in [4, 0, 2, 1, 4, 4, 3, 0, 0, 1, 2, 4].into_iter().enumerate() {
+        // The first token is certain, `accept` drafts are right, and the rest are not.
+        let mut guess = prompt[pos..pos + 5].to_vec();
+        for g in &mut guess[accept + 1..] {
+            *g = (*g + 1 + round as u32) % 250;
+        }
+        let segment = Segment {
+            slot,
+            pos,
+            tokens: &guess,
+            previous: &prompt[..pos],
+            replay,
+            certain: 1,
+            outputs: Outputs::All,
+            greedy: false,
+        };
+        before(batch, round);
+        let logits = step(batch, &[segment]);
+        for (i, logits) in logits[..=accept].iter().enumerate() {
+            check(pos + i, logits);
+        }
+        pos += accept + 1;
+        replay = accept;
+    }
 }
 
 /// Every stored key and value is the nearest value its format can hold, from tiny to huge inputs.
@@ -197,11 +236,11 @@ fn pages_round_to_nearest(c: &Client) {
 /// Plans must know the engine's memory to the byte, or a full card would overflow.
 fn plan_matches_allocations(engine: &GpuEngine) {
     use cria_planner::{BatchShape, KvFormat, batch_memory};
-    for (kv_format, slots, rows, drafts) in [
-        (KvFormat::F32, 1, 1, 0),
-        (KvFormat::Fp16, 3, 20, 2),
-        (KvFormat::Int8, 2, 32, 4),
-        (KvFormat::Fp8, 4, 9, 1),
+    for (kv_format, slots, rows, drafts, draft_layer) in [
+        (KvFormat::F32, 1, 1, 0, false),
+        (KvFormat::Fp16, 3, 20, 2, true),
+        (KvFormat::Int8, 2, 32, 4, false),
+        (KvFormat::Fp8, 4, 9, 1, true),
     ] {
         let shape = BatchShape {
             slots,
@@ -211,6 +250,7 @@ fn plan_matches_allocations(engine: &GpuEngine) {
             kv_tokens: 5 * CONTEXT / 2,
             kv_format,
             drafts,
+            draft_layer,
             snapshots: 3,
         };
         let planned = batch_memory(&engine.model, &shape).total();
@@ -221,6 +261,83 @@ fn plan_matches_allocations(engine: &GpuEngine) {
             "{planned} vs {actual}"
         );
     }
+}
+
+/// The draft layer sees a sequence the same way however it was processed, and keeps no trace of
+/// guesses that turned out wrong.
+fn draft_layer_follows_the_sequence(engine: &GpuEngine, prompt: &[u32], expected: &[Vec<f32>]) {
+    let config = BatchConfig {
+        draft_layer: true,
+        ..config(PageFormat::F32)
+    };
+    let mut batch = open(engine, config);
+    let n = prompt.len() - 1;
+    let pass = |batch: &mut BatchEngine, slot, source, from: usize, tokens: &[u32]| {
+        let segment = DraftSegment {
+            slot,
+            source,
+            pos: from,
+            tokens,
+            wanted: Wanted::Logits,
+        };
+        match batch.draft_pass(&[segment]).unwrap().remove(0) {
+            Prediction::Logits(logits) => logits,
+            other => panic!("{other:?}"),
+        }
+    };
+
+    // Token by token, with a chain of wrong guesses after every one.
+    let mut single = Vec::new();
+    for t in 0..n {
+        let logits = step(&mut batch, &[segment(0, prompt, t, t + 1)]);
+        assert_eq!(logits[0], expected[t], "the draft layer changes the model");
+        single.push(pass(&mut batch, 0, 0, t, &prompt[t + 1..t + 2]));
+        for guess in 1..4 {
+            let wrong = [(prompt[t + 1] + 7 * guess as u32) % 250];
+            pass(&mut batch, 0, 0, t + guess, &wrong);
+        }
+    }
+    assert!(single.iter().flatten().all(|v| v.is_finite()));
+    assert_ne!(single[0], single[1]);
+
+    // In chunks, next to another slot, and without guesses.
+    let mut from = 0;
+    for size in [5, 1, 9, 2, 12, 3, 1, 14, 7, 1, 20] {
+        let to = (from + size).min(n);
+        if to == from {
+            break;
+        }
+        step(
+            &mut batch,
+            &[segment(2, prompt, 0, 3), segment(1, prompt, from, to)],
+        );
+        let logits = pass(&mut batch, 1, 3, from, &prompt[from + 1..to + 1]);
+        assert_eq!(logits, single[to - 1], "draft after token {to}");
+        batch.clear_slot(2);
+        from = to;
+    }
+    assert_eq!(from, n);
+
+    // The device's choice comes with the probability that the logits give it.
+    step(&mut batch, &[segment(3, prompt, 0, 8)]);
+    let wanted = DraftSegment {
+        slot: 3,
+        source: 0,
+        pos: 0,
+        tokens: &prompt[1..9],
+        wanted: Wanted::Best,
+    };
+    let Prediction::Best(token, chance) = batch.draft_pass(&[wanted]).unwrap().remove(0) else {
+        panic!("asked for the best token");
+    };
+    let logits = &single[7];
+    assert_eq!(token as usize, top1_argmax(logits));
+    let total: f32 = logits
+        .iter()
+        .map(|l| (l - logits[token as usize]).exp())
+        .sum();
+    assert!((chance * total - 1.0).abs() < 1e-4);
+    assert!(batch.graph_counts().1 > 100);
 }
 
 /// A second engine on another thread must not disturb a recording, whatever it does meanwhile.
@@ -427,34 +544,15 @@ fn run(client: Client) {
         assert_eq!(resumed, single[32..], "snapshot");
 
         // Wrong drafts leave no trace, and accepted ones do not run twice.
-        batch.clear_slot(0);
-        step(&mut batch, &[segment(0, &prompts[0], 0, 9)]);
-        let (mut pos, mut replay) = (9, 0);
-        for (round, accept) in [4, 0, 2, 1, 4, 4, 3, 0, 0, 1, 2, 4].into_iter().enumerate() {
-            // The first token is certain, `accept` drafts are right, and the rest are not.
-            let mut guess = prompts[0][pos..pos + 5].to_vec();
-            for g in &mut guess[accept + 1..] {
-                *g = (*g + 1 + round as u32) % 250;
-            }
-            let segment = Segment {
-                slot: 0,
-                pos,
-                tokens: &guess,
-                previous: &prompts[0][..pos],
-                replay,
-                certain: 1,
-                outputs: Outputs::All,
-                greedy: false,
-            };
-            let logits = step(&mut batch, &[segment]);
-            assert_eq!(
-                logits[..=accept],
-                single[pos..=pos + accept],
-                "draft round {round}"
-            );
-            pos += accept + 1;
-            replay = accept;
-        }
+        draft_rounds(
+            &mut batch,
+            0,
+            &prompts[0],
+            |_, _| {},
+            |t, logits| {
+                assert_eq!(logits, single[t], "token {t} after drafts");
+            },
+        );
 
         // Recorded steps do the same as launched ones.
         let (recorded, replays) = batch.graph_counts();
@@ -473,6 +571,7 @@ fn run(client: Client) {
         }
         assert_eq!(plain.graph_counts(), (0, 0));
         recording_beside_another_engine(&bundle, &client, &single);
+        draft_layer_follows_the_sequence(&engine, &prompts[0], &single);
 
         // The device picks the same tokens as the host, also next to a slot that wants logits.
         plain.clear_slot(0);
@@ -509,6 +608,25 @@ fn run(client: Client) {
                     assert!(error < 2e-5, "spilled token {t}: relative error {error}");
                 }
             }
+        }
+        // Drafts beside experts that move between the CPU and the device.
+        for (round, slot) in [0, 1, 2, 3, 0, 2].into_iter().enumerate() {
+            let prompt = &prompts[(round * 3) % SLOTS];
+            let expected = &expected[(round * 3) % SLOTS];
+            let before = spilled.swapped_experts();
+            let move_some = |batch: &mut BatchEngine, step: usize| {
+                for i in 0..6 {
+                    batch.fetch_expert((step + i) % 4, (step * 5 + i * 3 + round) % 8);
+                }
+            };
+            draft_rounds(&mut spilled, slot, prompt, move_some, |t, logits| {
+                let error = relative_error(logits, &expected[t]);
+                assert!(
+                    error < 2e-5,
+                    "round {round}, token {t}: relative error {error}"
+                );
+            });
+            eprintln!("{} experts moved", spilled.swapped_experts() - before);
         }
         assert!(
             spilled.swapped_experts() > 0,

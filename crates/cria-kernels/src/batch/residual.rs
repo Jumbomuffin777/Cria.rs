@@ -13,6 +13,7 @@ const KEEP: u32 = 0;
 const EMBEDDING: u32 = 1;
 const BLOCK: u32 = 2;
 const EXPERTS: u32 = 3;
+const JOINED: u32 = 4;
 
 #[cube]
 #[allow(clippy::too_many_arguments)]
@@ -23,6 +24,7 @@ fn updated(
     present: &Array<u32>,
     overflow: &[f32],
     row: u32,
+    stream: u32,
     h: u32,
     i: u32,
     gate: f32,
@@ -52,6 +54,8 @@ fn updated(
             routed += overflow[at as usize];
         }
         old + (routed + shared[at as usize] * share) * gate
+    } else if comptime!(source == JOINED) {
+        delta[(stream + i) as usize] + shared[at as usize]
     } else {
         old
     }
@@ -126,8 +130,8 @@ fn update_streams(
     while i < h {
         let old = x[(stream + i) as usize];
         let v = updated(
-            old, delta, shared, &present, overflow, row, h, i, gate, share, source, picks, holes,
-            extra,
+            old, delta, shared, &present, overflow, row, stream, h, i, gate, share, source, picks,
+            holes, extra,
         );
         if comptime!(source != KEEP && !gather) {
             x[(stream + i) as usize] = v;
@@ -143,8 +147,8 @@ fn update_streams(
             let old = x[(stream + i) as usize];
             let v = if gather {
                 updated(
-                    old, delta, shared, &present, overflow, row, h, i, gate, share, source, picks,
-                    holes, extra,
+                    old, delta, shared, &present, overflow, row, stream, h, i, gate, share, source,
+                    picks, holes, extra,
                 )
             } else {
                 old
@@ -241,6 +245,11 @@ pub enum Update<'a> {
     Keep,
     /// Start every stream from the token embedding.
     Embedding(&'a Handle),
+    /// Start every stream from its own row of `streams` plus the token's row of `token`.
+    Joined {
+        streams: &'a Handle,
+        token: &'a Handle,
+    },
     /// Add a block output, gated by the last columns of `gates`.
     Block {
         delta: &'a Handle,
@@ -297,6 +306,7 @@ impl Streams {
         let (source, delta, picks, shared, gates, router) = match update {
             Update::Keep => (KEEP, none, 1, none, none, none),
             Update::Embedding(e) => (EMBEDDING, e, 1, none, none, none),
+            Update::Joined { streams, token } => (JOINED, streams, 1, token, none, none),
             Update::Block { delta, gates } => (BLOCK, delta, 1, none, gates, none),
             Update::Experts {
                 picked,
@@ -311,6 +321,10 @@ impl Streams {
                 (EXPERTS, picked, count, shared, gates, router)
             }
         };
+        let delta_len = match source {
+            JOINED => n,
+            _ => rows * picks * self.hidden,
+        };
         unsafe {
             update_streams::launch_unchecked(
                 c,
@@ -318,7 +332,7 @@ impl Streams {
                 CubeDim::new_2d(32, PLANES as u32),
                 s.header_arg(),
                 s.outputs_arg(),
-                arg(delta, rows * picks * self.hidden),
+                arg(delta, delta_len),
                 arg(shared, rows * self.hidden),
                 arg(slots.unwrap_or(none), rows * picks),
                 arg(overflow.unwrap_or(none), rows * self.hidden),

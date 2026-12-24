@@ -7,15 +7,44 @@ use crate::gpu_engine::{BatchEngine, GpuEngine, TuneReport};
 use crate::paged_kv::KvCacheFormat;
 use crate::qwen4::Lexical;
 use crate::slots::{SlotConfig, SlotManager};
+use crate::speculative::{ExternalModelDrafter, MtpDrafter, NgramLookupDrafter, SpeculativeDrafter};
 use crate::tuning::{TuneCache, TuneDevice, Tuning};
 use cria_ocp::OcpBundle;
 use cria_planner::{
     ExecutionPlan, GpuDeviceInfo, KvFormat, MemoryTopology, PlanRequest, SystemProbe,
-    build_auto_plan, build_plan,
+    build_auto_plan, build_plan, draft_outputs,
 };
 use cria_recipes::{HardwareRecipe, QuantFormat};
 use cubecl::prelude::Client;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// Who guesses the next tokens.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum DrafterChoice {
+    /// The checkpoint's draft layer, or n-grams if it has none.
+    #[default]
+    Auto,
+    Off,
+    Mtp,
+    Ngram,
+    /// A small model with the same vocabulary, in a bundle of its own.
+    Model(PathBuf),
+}
+
+impl std::str::FromStr for DrafterChoice {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(match s {
+            "auto" => Self::Auto,
+            "off" => Self::Off,
+            "mtp" => Self::Mtp,
+            "ngram" => Self::Ngram,
+            other => return Err(format!("unknown drafter '{other}'")),
+        })
+    }
+}
 
 /// Capacities to open a model with.
 #[derive(Debug, Clone)]
@@ -29,7 +58,9 @@ pub struct ServingOptions {
     pub kv_tokens: usize,
     /// `None` takes the most exact format that keeps all experts in VRAM.
     pub kv_format: Option<KvFormat>,
+    /// Most guesses per slot and step.
     pub drafts: usize,
+    pub drafter: DrafterChoice,
     /// Memory for prefix snapshots.
     pub snapshot_bytes: usize,
     /// VRAM to use, instead of what is free now.
@@ -47,6 +78,7 @@ impl ServingOptions {
             kv_tokens: slots * context,
             kv_format: None,
             drafts: 0,
+            drafter: DrafterChoice::Auto,
             snapshot_bytes: cria_recipes::DEFAULT_CHECKPOINT_BYTES,
             vram_budget: None,
             config: SlotConfig::default(),
@@ -65,6 +97,61 @@ pub struct Serving {
     pub tuning: Option<TuneReport>,
 }
 
+/// Decide between the drafters. Without room for guesses there is nothing to draft.
+fn choose_drafter(bundle: &OcpBundle, o: &ServingOptions) -> Result<DrafterChoice, RuntimeError> {
+    let model = &bundle.manifest.model_recipe;
+    let layer = model.qwen4.is_some() && bundle.tensor_view("mtp.fc_hidden.weight").is_ok();
+    match &o.drafter {
+        _ if o.drafts == 0 => Ok(DrafterChoice::Off),
+        DrafterChoice::Auto if layer => Ok(DrafterChoice::Mtp),
+        DrafterChoice::Auto => Ok(DrafterChoice::Ngram),
+        DrafterChoice::Mtp if !layer => Err(RuntimeError::Model(
+            "the bundle has no draft layer that this version can run".into(),
+        )),
+        choice => Ok(choice.clone()),
+    }
+}
+
+fn with_drafter(
+    slots: SlotManager,
+    choice: &DrafterChoice,
+    client: &Client,
+) -> Result<SlotManager, RuntimeError> {
+    let drafter: Box<dyn SpeculativeDrafter> = match choice {
+        DrafterChoice::Off | DrafterChoice::Auto => return Ok(slots),
+        DrafterChoice::Mtp => Box::new(MtpDrafter::default()),
+        DrafterChoice::Ngram => Box::new(NgramLookupDrafter::default()),
+        DrafterChoice::Model(path) => {
+            let main = slots.limits();
+            let engine = GpuEngine::load_single(open_draft_model(path)?, client.clone())?;
+            let vocab = engine.model.dimensions.vocab_size;
+            if vocab != main.vocab {
+                return Err(RuntimeError::Model(format!(
+                    "the draft model knows {vocab} tokens, but the model knows {}",
+                    main.vocab
+                )));
+            }
+            let limits = Limits {
+                outputs: main.slots,
+                pages: main.slots * main.context.div_ceil(PAGE_TOKENS),
+                drafts: 0,
+                snapshots: main.slots,
+                ..main
+            };
+            let format = KvCacheFormat::F32Exact;
+            let executor = SequentialExecutor::new(Arc::new(engine), format, limits);
+            Box::new(ExternalModelDrafter::new(Box::new(executor))?)
+        }
+    };
+    Ok(slots.with_drafter(drafter))
+}
+
+fn open_draft_model(path: &Path) -> Result<Arc<OcpBundle>, RuntimeError> {
+    let bundle = OcpBundle::open(path)
+        .map_err(|e| RuntimeError::Model(format!("draft model {}: {e}", path.display())))?;
+    Ok(Arc::new(bundle))
+}
+
 /// Plan `bundle` for device `gpu` of `topology`.
 pub fn plan_serving(
     bundle: &OcpBundle,
@@ -75,6 +162,21 @@ pub fn plan_serving(
     let fail = |e: &dyn std::fmt::Display| RuntimeError::Model(format!("planning failed: {e}"));
     let mut topology = MemoryTopology::from_probe(probe);
     topology.gpus.retain(|g| g.index == gpu);
+    // A draft model takes its share before the model is placed.
+    let reserved = match choose_drafter(bundle, o)? {
+        DrafterChoice::Model(path) => {
+            let draft = open_draft_model(&path)?;
+            let tensors = draft.manifest.tensors.iter();
+            tensors.map(|t| t.data_len + t.scale_len).sum::<u64>()
+        }
+        _ => 0,
+    };
+    let device = probe.gpus.iter().find(|g| g.index == gpu);
+    let free = device.map(|d| d.free_vram_bytes.unwrap_or(d.total_vram_bytes));
+    let budget = match (o.vram_budget.or(free), reserved) {
+        (_, 0) => o.vram_budget,
+        (budget, reserved) => budget.map(|b| b.saturating_sub(reserved)),
+    };
     let hardware = HardwareRecipe::from_toml_str(include_str!(
         "../../../recipes/hardware/nvidia-sm89-ada.toml"
     ))
@@ -85,8 +187,9 @@ pub fn plan_serving(
         checkpoint_budget_bytes: o.snapshot_bytes,
         batch_rows: o.rows,
         drafts: o.drafts,
+        draft_layer: choose_drafter(bundle, o)? == DrafterChoice::Mtp,
         kv_tokens: Some(o.kv_tokens),
-        vram_budget_override: o.vram_budget,
+        vram_budget_override: budget,
         int8_kv: o.kv_format == Some(KvFormat::Int8),
         kv_cache_dtype: match o.kv_format {
             Some(KvFormat::Fp16) => Some(QuantFormat::Fp16),
@@ -124,7 +227,8 @@ pub fn open_serving(
         let plan = plan_serving(&bundle, probe, gpu, o)?;
         return open_planned(bundle, client, probe, gpu, plan, o);
     }
-    let engine = Arc::new(GpuEngine::load_single(bundle, client)?);
+    let drafter = choose_drafter(&bundle, o)?;
+    let engine = Arc::new(GpuEngine::load_single(bundle, client.clone())?);
     let format = match o.kv_format {
         None | Some(KvFormat::F32) => KvCacheFormat::F32Exact,
         Some(KvFormat::Fp16) => KvCacheFormat::Fp16,
@@ -134,7 +238,7 @@ pub fn open_serving(
     let limits = Limits {
         slots: o.slots,
         rows: o.rows.max(o.slots * (1 + o.drafts)),
-        outputs: o.slots * (1 + o.drafts),
+        outputs: draft_outputs(o.slots, o.drafts),
         context: o.context,
         pages: o.kv_tokens.div_ceil(PAGE_TOKENS),
         drafts: o.drafts,
@@ -152,8 +256,9 @@ pub fn open_serving(
         };
         executor = SequentialExecutor::new(Arc::clone(&engine), format, limits);
     }
+    let slots = SlotManager::new(Box::new(executor), o.config);
     Ok(Serving {
-        slots: SlotManager::new(Box::new(executor), o.config),
+        slots: with_drafter(slots, &drafter, &client)?,
         engine,
         plan: None,
         tuning: None,
@@ -172,15 +277,23 @@ pub fn open_planned(
     let batch = plan
         .batch
         .ok_or_else(|| RuntimeError::Model("the plan has no batched steps".into()))?;
+    let drafter = match choose_drafter(&bundle, o)? {
+        // The plan decides whether there is memory for the draft layer.
+        DrafterChoice::Mtp if !batch.shape.draft_layer => DrafterChoice::Ngram,
+        choice => choice,
+    };
     warm_tables(&bundle);
     let tiers = TieredExpertConfig::default();
     let engine = GpuEngine::from_plan(bundle, &plan, |_| Ok(client.clone()), tiers)?;
     let mut executor = engine.batch(batch.shape.into())?;
+    // The device has its copy now.
+    engine.release_pages();
     let device = probe.gpus.iter().find(|g| g.index == gpu);
     let tuning = device.and_then(|d| tune(&mut executor, d, client.name(), &o.tuning));
+    let slots = SlotManager::new(Box::new(executor), o.config);
     Ok(Serving {
         engine: Arc::new(engine),
-        slots: SlotManager::new(Box::new(executor), o.config),
+        slots: with_drafter(slots, &drafter, &client)?,
         plan: Some(plan),
         tuning,
     })
@@ -218,11 +331,10 @@ fn warm_tables(bundle: &Arc<OcpBundle>) {
     let bundle = Arc::clone(bundle);
     let read = move || {
         for name in names {
-            let Ok(view) = bundle.tensor_view(&name) else {
+            if let Err(e) = bundle.read_ahead(&name) {
+                tracing::debug!("n-gram tables are not cached: {e}");
                 return;
-            };
-            let touched = view.data.iter().step_by(4096).fold(0u8, |x, b| x ^ b);
-            std::hint::black_box(touched);
+            }
         }
     };
     // Without the thread, lookups are only slower.

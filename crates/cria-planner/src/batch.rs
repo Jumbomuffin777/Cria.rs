@@ -49,6 +49,9 @@ pub struct BatchShape {
     pub kv_format: KvFormat,
     /// Drafted tokens per slot and step.
     pub drafts: usize,
+    /// Whether the checkpoint's draft layer makes the drafts.
+    #[serde(default)]
+    pub draft_layer: bool,
     /// Sequence states kept for prompt prefixes.
     pub snapshots: usize,
 }
@@ -76,8 +79,13 @@ fn layers(model: &ModelRecipe, delta: bool) -> usize {
         .count()
 }
 
+/// Layers with sparse attention, including the draft layer.
+fn attention_layers(model: &ModelRecipe, draft_layer: bool) -> usize {
+    layers(model, false) + usize::from(draft_layer)
+}
+
 /// Bytes of one slot's sequence state, which is also the size of a snapshot.
-pub fn slot_state_bytes(model: &ModelRecipe, drafts: usize) -> u64 {
+pub fn slot_state_bytes(model: &ModelRecipe, drafts: usize, draft_layer: bool) -> u64 {
     let q = model.qwen4.as_ref().expect("Qwen4 model");
     let lin = model.linear_attention.as_ref().expect("validated");
     let matrices = lin.num_v_heads * lin.key_head_dim * lin.value_head_dim;
@@ -88,18 +96,23 @@ pub fn slot_state_bytes(model: &ModelRecipe, drafts: usize) -> u64 {
     } else {
         0
     };
-    let tails = layers(model, false) * INDEX_TAIL * q.indexer_dim;
+    let tails = attention_layers(model, draft_layer) * INDEX_TAIL * q.indexer_dim;
     ((layers(model, true) * (matrices + windows) + lexical + tails) * 4) as u64
 }
 
 /// Bytes of `tokens` tokens of keys, values and index keys over all layers, in whole pages.
-pub fn kv_bytes(model: &ModelRecipe, format: KvFormat, tokens: usize) -> u64 {
+pub fn kv_bytes(
+    model: &ModelRecipe,
+    format: KvFormat,
+    tokens: usize,
+    draft_layer: bool,
+) -> u64 {
     let q = model.qwen4.as_ref().expect("Qwen4 model");
     let attn = model.attention.as_ref().expect("validated");
     let (value, scale) = format.bytes();
     let heads = KV_PAGE * 2 * attn.num_kv_heads * (attn.head_dim * value + scale);
     let page = heads + KV_PAGE / QSA_GROUP * q.indexer_dim * 4;
-    (tokens.div_ceil(KV_PAGE) * page * layers(model, false)) as u64
+    (tokens.div_ceil(KV_PAGE) * page * attention_layers(model, draft_layer)) as u64
 }
 
 /// Bytes of the row buffers.
@@ -147,20 +160,38 @@ fn buffer_bytes(model: &ModelRecipe, shape: &BatchShape) -> u64 {
     let rows = shape.rows.next_power_of_two();
     let outputs = shape.outputs.next_power_of_two();
     let table = shape.slots * (8 + shape.context.div_ceil(KV_PAGE));
+    let draft = if shape.draft_layer {
+        // Row, source, and the projected streams and token. Two headers, segments and outputs.
+        rows * (4 + 1 + (b + 1) * h) + 8 + shape.slots * 8 + shape.slots.next_power_of_two()
+    } else {
+        0
+    };
     // Row number, logits, and the search result for each part of the vocabulary.
     let output = 1 + model.dimensions.vocab_size + PICK_PARTS * 3;
-    ((rows * row + outputs * output + table) * 4) as u64
+    ((rows * row + outputs * output + table + draft) * 4) as u64
 }
 
 /// Device memory of a batch engine, without weights.
 pub fn batch_memory(model: &ModelRecipe, shape: &BatchShape) -> BatchMemory {
-    let slot = slot_state_bytes(model, shape.drafts);
+    let slot = slot_state_bytes(model, shape.drafts, shape.draft_layer);
     BatchMemory {
         state_bytes: shape.slots as u64 * slot,
         snapshot_bytes: shape.snapshots as u64 * slot,
-        page_bytes: kv_bytes(model, shape.kv_format, shape.kv_tokens),
+        page_bytes: kv_bytes(
+            model,
+            shape.kv_format,
+            shape.kv_tokens,
+            shape.draft_layer,
+        ),
         buffer_bytes: buffer_bytes(model, shape),
     }
+}
+
+/// Rows per step that can return logits. Each one takes as much memory as the vocabulary is long, and
+/// the more slots decode, the less a guess is worth. So not every slot can check all its guesses in
+/// the same step.
+pub fn draft_outputs(slots: usize, drafts: usize) -> usize {
+    (slots * (1 + drafts)).min((2 * slots).max(32))
 }
 
 /// Experts to keep per layer so that `drop` experts leave the device. Every layer with absent

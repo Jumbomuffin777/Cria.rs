@@ -3,7 +3,7 @@
 #![allow(dead_code)]
 
 use cria_ocp::{OcpBundle, PackOptions, open_source, pack_bundle};
-use cria_recipes::{ModelRecipe, QuantRecipe, Qwen4Config};
+use cria_recipes::{LayerKind, ModelRecipe, QuantRecipe, Qwen4Config};
 use half::bf16;
 use safetensors::tensor::{Dtype, TensorView};
 use std::path::PathBuf;
@@ -28,8 +28,8 @@ pub fn values(seed: u64, n: usize, scale: f32) -> Vec<f32> {
 }
 
 /// Four layers, DeltaNet and sparse attention in turn, with the lexical memory at `inject`, which
-/// must be a DeltaNet layer. Sparse
-/// attention keeps two groups, so it drops tokens from the twelfth on.
+/// must be a DeltaNet layer. Sparse attention keeps two groups, so it drops tokens from the twelfth
+/// on. A draft layer follows the model.
 pub fn tiny_qwen4(inject: usize) -> ModelRecipe {
     let path = repo_root().join("recipes/models/qwen4-tiny-fixture.toml");
     let mut m = ModelRecipe::from_file(path).unwrap();
@@ -58,19 +58,49 @@ pub fn pack(tmp: &TempDir, model: &ModelRecipe, quant: &str) -> Arc<OcpBundle> {
     let path = repo_root().join(format!("recipes/quants/{quant}-moe-mxfp8-attn.toml"));
     let quant = QuantRecipe::from_file(path).unwrap();
     let mut raw: Vec<(String, Vec<usize>, Vec<u8>, Dtype)> = Vec::new();
-    for (i, spec) in model.expected_tensor_specs().iter().enumerate() {
+    let specs = model.expected_tensor_specs();
+    let mut tensors: Vec<_> = specs.into_iter().map(|s| (s.name, s.shape)).collect();
+    // The draft layer is built like an attention layer and the end of the model.
+    let attention = (0..model.dimensions.num_layers)
+        .find(|&l| model.layer_pattern.kind_at(l) == LayerKind::QsaMoe)
+        .unwrap();
+    let layer = format!("model.layers.{attention}.");
+    let copies: Vec<_> = tensors
+        .iter()
+        .filter_map(|(name, shape)| {
+            let copy = match name.strip_prefix(&layer) {
+                Some(rest) => format!("mtp.layers.0.{rest}"),
+                None => format!(
+                    "mtp.hyper_connection_mixer.{}",
+                    name.strip_prefix("model.hyper_connection_mixer.")?
+                ),
+            };
+            Some((copy, shape.clone()))
+        })
+        .collect();
+    tensors.extend(copies);
+    let h = model.dimensions.hidden_size;
+    for (name, shape) in [
+        ("fc_embedding", vec![h, h]),
+        ("fc_hidden", vec![h, h]),
+        ("pre_fc_norm_embedding", vec![h]),
+        ("pre_fc_norm_hidden", vec![model.residual.branches * h]),
+    ] {
+        tensors.push((format!("mtp.{name}.weight"), shape));
+    }
+    for (i, (name, shape)) in tensors.into_iter().enumerate() {
         // Expert choices need clear margins, or rounding would decide them.
-        let scale = if spec.name.ends_with("mlp.gate.weight") {
+        let scale = if name.ends_with("mlp.gate.weight") {
             0.6
         } else {
             0.2
         };
-        let v: Vec<_> = values(i as u64 + 1, spec.numel(), scale)
+        let v: Vec<_> = values(i as u64 + 1, shape.iter().product(), scale)
             .into_iter()
             .map(bf16::from_f32)
             .collect();
         let bytes = bytemuck::cast_slice(&v).to_vec();
-        raw.push((spec.name.clone(), spec.shape.clone(), bytes, Dtype::BF16));
+        raw.push((name, shape, bytes, Dtype::BF16));
     }
     for (name, v) in [
         ("layer_multipliers", vec![7i64, 13, 29]),

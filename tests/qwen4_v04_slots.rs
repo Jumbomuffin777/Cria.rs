@@ -7,7 +7,7 @@ mod common;
 use cria_kernels::batch::attention::PageFormat;
 use cria_runtime::{
     BatchConfig, Draft, DraftSlot, Executor, FinishReason, GpuEngine, KvCacheFormat, Limits,
-    NgramLookupDrafter, Qwen4State, Request, RuntimeError, Sampling, SequentialExecutor,
+    ExternalModelDrafter, MtpDrafter, NgramLookupDrafter, Price, Qwen4State, Request, RuntimeError, Sampling, SequentialExecutor,
     SlotConfig, SlotManager, SlotStatus, SpeculativeDrafter, top1_argmax,
 };
 use cubecl::client::Client;
@@ -22,6 +22,33 @@ struct Forgetful {
     made: usize,
 }
 
+const FREE: Price = Price {
+    row: 0.0,
+    second: 0.0,
+};
+
+/// Lets every guess be checked. Models with random weights are never sure of one.
+struct Eager<D>(D);
+
+impl<D: SpeculativeDrafter> SpeculativeDrafter for Eager<D> {
+    fn name(&self) -> &'static str {
+        "eager"
+    }
+
+    fn draft(
+        &mut self,
+        executor: &mut dyn Executor,
+        slots: &[DraftSlot<'_>],
+        _price: Price,
+    ) -> Result<Vec<Draft>, RuntimeError> {
+        self.0.draft(executor, slots, FREE)
+    }
+
+    fn reset(&mut self, slot: usize) {
+        self.0.reset(slot);
+    }
+}
+
 impl SpeculativeDrafter for Forgetful {
     fn name(&self) -> &'static str {
         "test"
@@ -31,7 +58,7 @@ impl SpeculativeDrafter for Forgetful {
         &mut self,
         _executor: &mut dyn Executor,
         slots: &[DraftSlot<'_>],
-        _worth: f32,
+        _price: Price,
     ) -> Result<Vec<Draft>, RuntimeError> {
         let mut guess = |s: &DraftSlot<'_>| {
             let mut draft = Draft::default();
@@ -40,7 +67,7 @@ impl SpeculativeDrafter for Forgetful {
             for &token in text.iter().flat_map(|t| &t[known..]).take(s.limit) {
                 self.made += 1;
                 let wrong = self.made.is_multiple_of(5);
-                draft.push((token + u32::from(wrong)) % 256, 0.9, s, 0.0);
+                draft.push((token + u32::from(wrong)) % 256, 0.9, s, FREE);
             }
             draft
         };
@@ -49,6 +76,15 @@ impl SpeculativeDrafter for Forgetful {
 }
 
 fn batched(engine: &GpuEngine, pages: usize, drafts: usize) -> Box<dyn Executor> {
+    with_layer(engine, pages, drafts, false)
+}
+
+fn with_layer(
+    engine: &GpuEngine,
+    pages: usize,
+    drafts: usize,
+    draft_layer: bool,
+) -> Box<dyn Executor> {
     let config = BatchConfig {
         slots: 3,
         rows: 20,
@@ -57,6 +93,7 @@ fn batched(engine: &GpuEngine, pages: usize, drafts: usize) -> Box<dyn Executor>
         pages,
         format: PageFormat::F32,
         drafts,
+        draft_layer,
         snapshots: 3,
         capture: true,
     };
@@ -84,10 +121,13 @@ fn sequential(engine: &Arc<GpuEngine>, drafts: usize) -> Box<dyn Executor> {
 }
 
 fn run(client: Client) {
-    let tmp = TempDir::new().unwrap();
+    let (tmp, other) = (TempDir::new().unwrap(), TempDir::new().unwrap());
     let model = common::tiny_qwen4(0);
     let bundle = common::pack(&tmp, &model, "nvfp4");
-    let engine = Arc::new(GpuEngine::load_single(bundle, client).unwrap());
+    let engine = Arc::new(GpuEngine::load_single(bundle, client.clone()).unwrap());
+    // The same weights, rounded differently, mostly guess right.
+    let bundle = common::pack(&other, &model, "mxfp4");
+    let small = Arc::new(GpuEngine::load_single(bundle, client).unwrap());
 
     // The first three prompts share 40 tokens, which is two and a half pages.
     let text: Vec<u32> = common::values(3, 200, 120.0)
@@ -144,6 +184,23 @@ fn run(client: Client) {
             Some(forgetful()),
         ),
         ("batched, n-grams", batched(&engine, 24, 4), Some(ngram())),
+        (
+            "batched, draft layer",
+            with_layer(&engine, 24, 3, true),
+            Some(Box::new(Eager(MtpDrafter::default()))),
+        ),
+        (
+            "batched, draft layer, few pages",
+            with_layer(&engine, 9, 2, true),
+            Some(Box::new(Eager(MtpDrafter::default()))),
+        ),
+        (
+            "batched, draft model",
+            batched(&engine, 24, 4),
+            Some(Box::new(Eager(
+                ExternalModelDrafter::new(sequential(&small, 0)).unwrap(),
+            ))),
+        ),
         ("sequential", sequential(&engine, 0), None),
         (
             "sequential, drafts",
@@ -178,7 +235,10 @@ fn run(client: Client) {
             "{name}: {} steps, {} tokens reused, {} preempted, {} of {} guesses right",
             m.steps, m.prefix_tokens_reused, m.preempted, m.accepted_tokens, m.drafted_tokens
         );
-        if name.contains("drafts") {
+        if name.contains("draft layer") {
+            assert!(m.drafted_tokens > 100);
+        }
+        if name.contains("drafts") || name.contains("draft model") {
             assert!(m.accepted_tokens > 20 && m.accepted_tokens < m.drafted_tokens);
         }
         assert!(drafts || m.drafted_tokens == 0);
