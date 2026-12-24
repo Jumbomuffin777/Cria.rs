@@ -16,14 +16,16 @@ Each bundle holds 32,869 tensors and 10,240 expert slices. Times include the fin
 
 The reference is the unmodified Transformers 5.27.1 forward pass in float32, fed with the weights of the packed bundle. Six prompts cover chat turns, repeated EOS tokens, mixed scripts and 2,300 tokens of text. 213 positions are compared.
 
-| Backend | Same top token | Largest KL, five short prompts | Largest KL, long prompt | Generated tokens confirmed |
-|---|---|---|---|---|
-| CUDA | 213 of 213 | 8.8e-7 | 1.5e-2 | 136 of 136 |
-| Vulkan | 213 of 213 | 1.2e-6 | 1.5e-2 | 136 of 136 |
+| Experts | Backend | Same top token | Largest KL, five short prompts | Largest KL, long prompt | Generated tokens confirmed |
+|---|---|---|---|---|---|
+| MXFP4 | CUDA | 213 of 213 | 8.8e-7 | 1.5e-2 | 136 of 136 |
+| MXFP4 | Vulkan | 213 of 213 | 1.2e-6 | 1.5e-2 | 136 of 136 |
+| NVFP4 | CUDA | 213 of 213 | 9.1e-7 | 1.2e-6 | not run |
+| NVFP4 | Vulkan | 213 of 213 | 9.1e-7 | 1.0e-6 | not run |
 
 Both backends generated identical tokens. Token IDs match the published tokenizer for nine cases, including a 6,897-token text and control-token text inside a message.
 
-The long prompt differs because of router near-ties. The router picks 8 of 256 experts, and about 1 in 3,400 choices is decided by less than 1e-5, which rounding can flip. One choice in this prompt is an exact tie. Two reference runs of different length resolve it differently, and then disagree with each other by the same amount as the runtime. The test therefore requires a KL below 1e-5 up to the first near-tie and a close match after it.
+The long prompt differs with MXFP4 because of router near-ties. The router picks 8 of 256 experts, and about 1 in 3,400 choices is decided by less than 1e-5, which rounding can flip. One choice in this prompt is an exact tie. Two reference runs of different length resolve it differently, and then disagree with each other by the same amount as the runtime. With the NVFP4 weights no such choice flips, and the same prompt matches to rounding error. The test therefore requires a KL below 1e-5 up to the first near-tie and a close match after it.
 
 ## Quantization loss
 
