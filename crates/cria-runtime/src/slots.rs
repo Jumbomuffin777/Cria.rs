@@ -143,8 +143,11 @@ pub struct SlotMetrics {
 pub struct SlotConfig {
     /// Requests that may wait for a slot. More are refused.
     pub queue: usize,
-    /// Largest slowdown of decoding slots while a prompt is processed.
+    /// Largest slowdown of decoding slots while prompts are processed.
     pub max_slowdown: f64,
+    /// Seconds of that slowdown that quiet phases can save up. A new prompt runs at full speed until
+    /// they are used up, so short ones start to answer at once.
+    pub burst: f64,
     /// Shortest distance between snapshots of a prompt, in pages.
     pub snapshot_stride: usize,
 }
@@ -154,6 +157,7 @@ impl Default for SlotConfig {
         Self {
             queue: 64,
             max_slowdown: 0.08,
+            burst: 2.0,
             snapshot_stride: 1,
         }
     }
@@ -290,6 +294,10 @@ impl PlainSteps {
 /// Finds how many prompt tokens fit next to decoding slots without slowing them down too much.
 struct Pace {
     limit: f64,
+    /// Seconds that prompts may still take from decoding slots at full speed, and the most that can
+    /// be saved up.
+    credit: f64,
+    burst: f64,
     /// Steps without prompt tokens, by the number of decoding slots.
     plain: Vec<PlainSteps>,
     /// Slowdown of the last few steps with prompt tokens.
@@ -302,9 +310,11 @@ impl Pace {
     /// Mixed steps between two plain ones, which keep the comparison up to date.
     const REFRESH: usize = 48;
 
-    fn new(slots: usize, limit: f64) -> Self {
+    fn new(slots: usize, limit: f64, burst: f64) -> Self {
         Self {
             limit,
+            credit: burst,
+            burst,
             plain: vec![PlainSteps::default(); slots + 1],
             mixed: VecDeque::new(),
             rows: 1,
@@ -315,7 +325,11 @@ impl Pace {
     /// Prompt tokens to add to a step with `decoding` slots.
     fn allowed(&self, decoding: usize) -> usize {
         // Three plain steps give a first estimate that one slow outlier cannot spoil.
-        if self.plain[decoding].0.len() < 3 || self.since_plain >= Self::REFRESH {
+        if self.plain[decoding].0.len() < 3 {
+            0
+        } else if self.credit > 0.0 {
+            usize::MAX
+        } else if self.since_plain >= Self::REFRESH {
             0
         } else {
             self.rows
@@ -328,6 +342,10 @@ impl Pace {
             return;
         }
         if prompt == 0 {
+            // A single plain step between two others is only there to compare them with.
+            if self.since_plain == 0 {
+                self.credit = (self.credit + self.limit * seconds).min(self.burst);
+            }
             self.plain[decoding].push(rows, seconds);
             self.since_plain = 0;
             return;
@@ -336,6 +354,10 @@ impl Pace {
         let Some(plain) = self.plain[decoding].at(rows) else {
             return;
         };
+        if self.credit > 0.0 {
+            self.credit -= (seconds - plain).max(0.0);
+            return;
+        }
         if self.mixed.len() == 9 {
             self.mixed.pop_front();
         }
@@ -410,7 +432,7 @@ impl SlotManager {
             pages: PageAllocator::new(limits.pages),
             cache: RadixPrefixCache::new(limits.recurrent),
             free_snapshots: (0..limits.snapshots).rev().collect(),
-            pace: Pace::new(limits.slots, config.max_slowdown),
+            pace: Pace::new(limits.slots, config.max_slowdown, config.burst),
             next_id: 0,
             outputs: Vec::new(),
             events: Vec::new(),
@@ -1705,9 +1727,52 @@ mod tests {
     }
 
     #[test]
+    fn short_prompts_use_saved_time() {
+        let (plain, per_row, most) = (0.020, 0.001, 57);
+        let mut pace = Pace::new(8, 0.10, 1.0);
+        let step = |pace: &mut Pace, waiting: bool| {
+            let rows = if waiting {
+                pace.allowed(7).min(most)
+            } else {
+                0
+            };
+            let seconds = plain + per_row * rows as f64;
+            pace.record(7, 7, rows, seconds);
+            (rows, seconds)
+        };
+        let spent = |pace: &mut Pace, steps: usize| {
+            let taken = (0..steps).map(|_| step(pace, true).1 - plain);
+            taken.sum::<f64>()
+        };
+        for _ in 0..3 {
+            step(&mut pace, false);
+        }
+        // At first a prompt takes whole steps, until it has used up the credit.
+        assert_eq!(step(&mut pace, true).0, most);
+        let burst = spent(&mut pace, 40);
+        assert!((0.9..1.2).contains(&burst), "{burst}");
+        // From then on a long prompt keeps to the limit, and saves nothing up.
+        let steps = 2000;
+        let share = spent(&mut pace, steps) / (steps as f64 * plain);
+        assert!((0.05..0.115).contains(&share), "{share}");
+        assert!(step(&mut pace, true).0 < 5);
+        // Ten quiet seconds bring one second back.
+        for _ in 0..250 {
+            step(&mut pace, false);
+        }
+        let half = spent(&mut pace, 20);
+        assert!((0.4..0.75).contains(&half), "{half}");
+        for _ in 0..5000 {
+            step(&mut pace, false);
+        }
+        let burst = spent(&mut pace, 40);
+        assert!((0.9..1.2).contains(&burst), "{burst}");
+    }
+
+    #[test]
     fn pace_settles_at_the_allowed_slowdown() {
         for (plain, per_row) in [(0.020, 0.0005), (0.012, 0.0002), (0.020, 0.004)] {
-            let mut pace = Pace::new(8, 0.10);
+            let mut pace = Pace::new(8, 0.10, 0.0);
             let mut noise = Dice::new(3);
             let mut mixed = Vec::new();
             for step in 0..3000 {
