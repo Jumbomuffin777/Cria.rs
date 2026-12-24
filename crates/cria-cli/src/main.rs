@@ -564,6 +564,7 @@ fn main() -> Result<()> {
                     max_ram_experts_per_layer: max_ram_experts,
                     ..TieredExpertConfig::default()
                 };
+                let t_load = Instant::now();
                 let eng = if let Some(path) = plan {
                     let spec: cria_planner::ExecutionPlan =
                         serde_json::from_slice(&std::fs::read(path)?)?;
@@ -594,8 +595,9 @@ fn main() -> Result<()> {
                     )?
                 };
                 println!(
-                    "Loaded {} on backend={backend} | stages={} | gpu_ple_bytes={} | prompt_tokens={}",
+                    "Loaded {} on backend={backend} in {:.2}s | stages={} | gpu_ple_bytes={} | prompt_tokens={}",
                     model.meta.id,
+                    t_load.elapsed().as_secs_f64(),
                     eng.stage_count(),
                     eng.gpu_ple_bytes(),
                     prompt_ids.len()

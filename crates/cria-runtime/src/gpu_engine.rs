@@ -381,7 +381,33 @@ impl GpuEngine {
         Self::load_pipeline(bundle, stage_specs, tiered_cfg, limits)
     }
 
+    /// Load with exact-fit device allocations. Weights live as long as the engine, so the pools
+    /// for temporary buffers would only add rounding and slack.
     fn load_pipeline(
+        bundle: Arc<OcpBundle>,
+        stage_specs: Vec<(Client, Range<usize>)>,
+        tiered_cfg: TieredExpertConfig,
+        vram_limits: Vec<Option<usize>>,
+    ) -> Result<Self, RuntimeError> {
+        fn persistent<'a, R: Send>(
+            clients: &'a [Client],
+            load: Box<dyn FnOnce() -> R + Send + 'a>,
+        ) -> R {
+            match clients.split_first() {
+                Some((client, rest)) => {
+                    client.memory_persistent_allocation((), move |()| persistent(rest, load))
+                }
+                None => load(),
+            }
+        }
+        let clients: Vec<_> = stage_specs.iter().map(|(c, _)| c.clone()).collect();
+        persistent(
+            &clients,
+            Box::new(move || Self::load_weights(bundle, stage_specs, tiered_cfg, vram_limits)),
+        )
+    }
+
+    fn load_weights(
         bundle: Arc<OcpBundle>,
         stage_specs: Vec<(Client, Range<usize>)>,
         tiered_cfg: TieredExpertConfig,

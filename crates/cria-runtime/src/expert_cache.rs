@@ -71,9 +71,11 @@ use cria_kernels::{
     launch_grouped_moe_gate_up_swiglu_mxfp4,
 };
 use cria_ocp::OcpBundle;
+use cubecl::bytes::Bytes;
 use cubecl::prelude::*;
 use cubecl::server::Handle;
 use parking_lot::Mutex;
+use rayon::prelude::*;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -447,48 +449,43 @@ impl GpuExpertStack {
         hidden: usize,
         moe_inter: usize,
     ) -> Result<Self, RuntimeError> {
-        let mut g_data = Vec::new();
-        let mut g_scales = Vec::new();
-        let mut u_data = Vec::new();
-        let mut u_scales = Vec::new();
-        let mut d_data = Vec::new();
-        let mut d_scales = Vec::new();
-
-        for e in 0..num_experts {
-            let gv = bundle.tensor_view(&format!(
-                "model.layers.{layer}.mlp.experts.{e}.gate_proj.weight"
-            ))?;
-            let uv = bundle.tensor_view(&format!(
-                "model.layers.{layer}.mlp.experts.{e}.up_proj.weight"
-            ))?;
-            let dv = bundle.tensor_view(&format!(
-                "model.layers.{layer}.mlp.experts.{e}.down_proj.weight"
-            ))?;
-            g_data.extend_from_slice(gv.data);
-            append_scales(&mut g_scales, gv.entry.tensor_scale, gv.scales);
-            u_data.extend_from_slice(uv.data);
-            append_scales(&mut u_scales, uv.entry.tensor_scale, uv.scales);
-            d_data.extend_from_slice(dv.data);
-            append_scales(&mut d_scales, dv.entry.tensor_scale, dv.scales);
-        }
-
+        // Every plane becomes one buffer holding all experts. NVFP4 scales start with their
+        // expert's tensor-wide factor.
+        let mut nv = false;
+        let mut planes = |key: &str| -> Result<[Handle; 2], RuntimeError> {
+            let views = (0..num_experts)
+                .map(|e| {
+                    let name = format!("model.layers.{layer}.mlp.experts.{e}.{key}_proj.weight");
+                    bundle.tensor_view(&name)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            nv |= views.iter().any(|v| v.entry.tensor_scale.is_some());
+            let factors: Vec<_> = views
+                .iter()
+                .map(|v| v.entry.tensor_scale.map(f32::to_le_bytes))
+                .collect();
+            let data: Vec<_> = views.iter().map(|v| v.data).collect();
+            let scales: Vec<&[u8]> = views
+                .iter()
+                .zip(&factors)
+                .flat_map(|(v, f)| f.as_ref().map(|f| &f[..]).into_iter().chain([v.scales]))
+                .collect();
+            Ok([upload_parts(client, &data), upload_parts(client, &scales)])
+        };
+        let [gate_data, gate_scales] = planes("gate")?;
+        let [up_data, up_scales] = planes("up")?;
+        let [down_data, down_scales] = planes("down")?;
         Ok(Self {
-            nv: bundle
-                .tensor_view(&format!(
-                    "model.layers.{layer}.mlp.experts.0.gate_proj.weight"
-                ))?
-                .entry
-                .format
-                == QuantFormat::Nvfp4E2m1,
+            nv,
             num_experts,
             hidden,
             moe_inter,
-            gate_data: upload_padded_u32(client, &g_data),
-            gate_scales: upload_padded_u32(client, &g_scales),
-            up_data: upload_padded_u32(client, &u_data),
-            up_scales: upload_padded_u32(client, &u_scales),
-            down_data: upload_padded_u32(client, &d_data),
-            down_scales: upload_padded_u32(client, &d_scales),
+            gate_data,
+            gate_scales,
+            up_data,
+            up_scales,
+            down_data,
+            down_scales,
         })
     }
 
@@ -889,15 +886,32 @@ impl TieredLayerExperts {
 }
 
 pub(crate) fn upload_padded_u32(client: &Client, bytes: &[u8]) -> Handle {
-    let rem = bytes.len() % 4;
-    if rem == 0 {
-        client.create_from_slice(bytes)
-    } else {
-        let mut padded = Vec::with_capacity(bytes.len() + (4 - rem));
-        padded.extend_from_slice(bytes);
-        padded.resize(bytes.len() + (4 - rem), 0);
-        client.create_from_slice(&padded)
+    upload_parts(client, &[bytes])
+}
+
+/// Upload the concatenation of `parts`, padded to whole `u32` words. Mapped weights are read by
+/// several threads at once and copied only once on the host.
+fn upload_parts(client: &Client, parts: &[&[u8]]) -> Handle {
+    const PIECE: usize = 1 << 20;
+    let len: usize = parts.iter().map(|p| p.len()).sum();
+    let mut out = vec![0u8; len.next_multiple_of(4)];
+    let mut rest = &mut out[..];
+    let mut pieces = Vec::new();
+    for part in parts {
+        let (head, tail) = rest.split_at_mut(part.len());
+        pieces.extend(head.chunks_mut(PIECE).zip(part.chunks(PIECE)));
+        rest = tail;
     }
+    if len > PIECE {
+        pieces
+            .into_par_iter()
+            .for_each(|(to, from)| to.copy_from_slice(from));
+    } else {
+        pieces
+            .into_iter()
+            .for_each(|(to, from)| to.copy_from_slice(from));
+    }
+    client.create(Bytes::from_bytes_vec(out))
 }
 
 pub(crate) fn read_f32_handle(client: &Client, handle: Handle) -> Result<Vec<f32>, RuntimeError> {
