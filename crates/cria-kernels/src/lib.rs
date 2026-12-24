@@ -19,7 +19,7 @@ pub use launch::*;
 pub use ple::*;
 
 use cria_recipes::QuantFormat;
-use cubecl::prelude::*;
+use cubecl::{prelude::*, server::Handle};
 use cubek::quantization::scheme::{QuantMode, QuantScheme, QuantStore, QuantValue, ScaleDtype};
 use thiserror::Error;
 
@@ -37,7 +37,8 @@ pub enum BackendKind {
 /// Matrix-core tier chosen from device properties and Hardware Recipe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MmaTier {
-    /// Blackwell `sm_120f` native block-scaled MMA (`MmaDefinition::new_scaled`).
+    /// Blackwell `sm_120f` native block-scaled MMA (`MmaDefinition::new_scaled`). Unverified, see
+    /// [`ScaledMma`](trait@ScaledMma).
     ScaledMma,
     /// Warp-level manual MMA with `ldmatrix`/`stmatrix`.
     ManualMma,
@@ -124,6 +125,30 @@ pub fn quant_scheme_for(format: QuantFormat) -> Option<QuantScheme> {
 pub trait KernelProvider: Send + Sync {
     fn backend(&self) -> BackendKind;
     fn mma_tier(&self) -> MmaTier;
+
+    /// Block-scaled matrix units, if the provider can use them. Without them, the portable kernels do
+    /// the work.
+    fn scaled_mma(&self) -> Option<&dyn ScaledMma> {
+        None
+    }
+}
+
+/// Optional hook for the block-scaled matrix units of Blackwell GPUs (`sm_120`), for example through
+/// PTX that a provider brings along.
+///
+/// **Unverified.** No such GPU was available, so nothing in this crate implements the hook or selects
+/// [`MmaTier::ScaledMma`]. An implementation must first match [`gemm`](batch::gemm::gemm) on real
+/// hardware.
+pub trait ScaledMma: Send + Sync {
+    /// Write the same values as [`gemm`](batch::gemm::gemm) without a fused nonlinearity.
+    fn gemm(
+        &self,
+        client: &Client,
+        w: &batch::gemm::Matrix,
+        x: Handle,
+        out: Handle,
+        rows: &batch::gemm::RowCount,
+    ) -> Result<(), KernelError>;
 }
 
 /// Trait boundary for portable multi-GPU collective operations (`all_reduce`, `all_to_all`).
