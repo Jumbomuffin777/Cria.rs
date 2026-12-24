@@ -1159,8 +1159,18 @@ fn bench_serving(
             left > 0
         }
     };
-    measure(slots, &mut count(100))?;
-    let alone = measure(slots, &mut count(steps))?;
+    // Often used experts move to the device first. Until then steps are slower than they will be, and
+    // a baseline from that time would hide a part of the slowdown.
+    let mut last = f64::INFINITY;
+    for _ in 0..20 {
+        let times = measure(slots, &mut count(100))?;
+        let mean = times.iter().sum::<f64>() / times.len() as f64;
+        if mean > 0.98 * last {
+            break;
+        }
+        last = mean;
+    }
+    let mut alone = measure(slots, &mut count(steps))?;
     let id = slots.submit_prompt(long.to_vec(), 1, vec![])?;
     let start = Instant::now();
     let running = |s: &SlotManager| s.active_count() > decoding && s.is_prefilling();
@@ -1174,10 +1184,10 @@ fn bench_serving(
     if slots.metrics().preempted > 0 {
         bail!("pages ran out, so the measurement is not valid");
     }
-    let after = if done < prefill {
-        alone.clone()
-    } else {
-        measure(slots, &mut count(steps.min(100)))?
+    // A second baseline shows whether the first one still holds.
+    let after = match done < prefill {
+        true => Vec::new(),
+        false => measure(slots, &mut count(steps))?,
     };
 
     let quantile = |times: &[f64], q: f64| {
@@ -1187,10 +1197,14 @@ fn bench_serving(
     };
     println!("Time between tokens of {decoding} decoding slots, in ms:");
     for (name, times) in [
-        ("alone", &alone),
+        ("alone before", &alone),
         ("beside the prompt", &beside),
-        ("afterwards", &after),
+        ("alone after", &after),
     ] {
+        if times.is_empty() {
+            println!("  {name:<18} not measured");
+            continue;
+        }
         println!(
             "  {name:<18} p50 {:6.2} | p95 {:6.2} | p99 {:6.2} | max {:7.2} | {} steps",
             quantile(times, 0.5),
@@ -1200,6 +1214,7 @@ fn bench_serving(
             times.len()
         );
     }
+    alone.extend(after);
     let jitter = |q| quantile(&beside, q) / quantile(&alone, q) - 1.0;
     println!(
         "Slowdown: p50 {:+.1}% | p95 {:+.1}% | prompt: {done} tokens in {seconds:.1} s, {:.0} tok/s, {:.1} per step",
