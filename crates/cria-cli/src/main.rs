@@ -31,6 +31,7 @@ use cria_runtime::{
     DrafterChoice, GpuEngine, PAGE_TOKENS, Request, Sampling, Serving, ServingOptions, SlotConfig, SlotManager, SlotMetrics, SlotStatus, StepTimes,
     TieredExpertConfig, kl_divergence, open_planned, open_serving,
 };
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -281,6 +282,9 @@ fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(filter.unwrap_or_else(|_| usual.into()))
         .with_target(false)
+        // Results go to the standard output, and some of them are read by programs.
+        .with_writer(std::io::stderr)
+        .with_ansi(std::io::stderr().is_terminal())
         .init();
 
     let cli = Cli::parse();
