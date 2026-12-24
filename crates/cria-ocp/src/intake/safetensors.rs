@@ -302,6 +302,22 @@ impl TensorSource for SafetensorsSource {
     fn integer_metadata(&self) -> BTreeMap<String, Vec<i64>> {
         self.integers.clone()
     }
+    fn fp8_scale(&self, name: &str) -> Option<f32> {
+        match (
+            self.index.get(name)?.dtype,
+            self.scales.get(name)?.as_slice(),
+        ) {
+            (Dtype::F8_E4M3, &[scale]) => Some(scale),
+            _ => None,
+        }
+    }
+    fn read_fp8(&self, name: &str, start: usize, len: usize) -> Result<Vec<u8>, OcpError> {
+        self.index
+            .get(name)
+            .filter(|r| r.dtype == Dtype::F8_E4M3)
+            .ok_or_else(|| OcpError::TensorNotFound(name.into()))?
+            .read(&self.paths, start, len)
+    }
     fn read_range(&self, name: &str, start: usize, len: usize) -> Result<Vec<f32>, OcpError> {
         let r = self
             .index

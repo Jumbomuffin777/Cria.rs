@@ -112,8 +112,9 @@ impl OcpBundle {
     }
 
     pub fn verify_all_sha256(&self) -> Result<(), OcpError> {
-        for (i, shard) in self.manifest.shards.iter().enumerate() {
-            let mmap = &self.mmaps[i];
+        use rayon::prelude::*;
+        let shards = self.manifest.shards.par_iter().zip(&self.mmaps);
+        shards.try_for_each(|(shard, mmap)| {
             let header = OcpShardHeader::from_bytes(mmap)?;
             let mut hasher = Sha256::new();
             // Avoid faulting the whole mmap into RSS during post-pack verification.
@@ -145,7 +146,7 @@ impl OcpBundle {
                     actual: actual_hex,
                 });
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }

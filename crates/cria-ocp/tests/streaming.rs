@@ -145,3 +145,43 @@ fn tensor_scale_is_global_across_streaming_tiles() {
     assert_eq!(result[0], 1.);
     assert_eq!(result.last().copied(), Some(4.));
 }
+
+#[test]
+fn fp8_table_keeps_source_codes_and_scale() {
+    use safetensors::tensor::{Dtype, TensorView, serialize_to_file};
+    let temp = tempfile::tempdir().unwrap();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../recipes");
+    let model = ModelRecipe::from_file(root.join("models/qwen4-tiny-fixture.toml")).unwrap();
+    let quant = QuantRecipe::from_file(root.join("quants/mxfp4-moe-mxfp8-attn.toml")).unwrap();
+    // The largest magnitude is 208, not the E4M3 maximum. Deriving a new scale would round again.
+    let codes: Vec<u8> = (0..=255u8)
+        .filter(|c| c & 0x7f <= 0x75)
+        .cycle()
+        .take(64 * 128)
+        .collect();
+    let scale = [half::bf16::from_f32(0.0123)];
+    let prefix = "layers.1.ple.ple_embedding.ngram_embedding";
+    let tensors = [
+        (
+            format!("model.language_model.{prefix}.shard_0.weight"),
+            TensorView::new(Dtype::F8_E4M3, vec![64, 128], &codes).unwrap(),
+        ),
+        (
+            format!("model.language_model.{prefix}.weight_scale"),
+            TensorView::new(Dtype::BF16, vec![1], bytemuck::cast_slice(&scale)).unwrap(),
+        ),
+    ];
+    serialize_to_file(tensors, None, &temp.path().join("model.safetensors")).unwrap();
+    let src = open_source(temp.path()).unwrap();
+    let dest = temp.path().join("bundle");
+    pack_bundle(src.as_ref(), &model, &quant, &dest, PackOptions::default()).unwrap();
+    let bundle = OcpBundle::open(dest).unwrap();
+    let name = format!("model.{prefix}.shard_0.weight");
+    let view = bundle.tensor_view(&name).unwrap();
+    assert_eq!(view.data, codes);
+    assert_eq!(view.entry.tensor_scale, Some(scale[0].to_f32()));
+    assert_eq!(
+        bundle.dequantize(&name).unwrap(),
+        src.read_f32(&name).unwrap()
+    );
+}

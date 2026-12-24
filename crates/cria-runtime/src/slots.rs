@@ -75,6 +75,7 @@ pub struct SlotManager {
     pub kv_pool: PagedKvPool,
     pub radix: RadixPrefixCache,
     linear: Option<cria_recipes::LinearAttentionConfig>,
+    state_on_device: bool,
     recurrent_layers: usize,
     slots: Vec<Option<AgentSlot>>,
     next_slot_id: usize,
@@ -136,7 +137,10 @@ impl SlotManager {
                 + std::mem::size_of::<DeltaNetLayerState>()
         });
         let ple_history = model.qwen4.as_ref().map_or(0, |q| {
-            (q.ple_kernel - 1) * 3 * model.residual.branches * model.dimensions.hidden_size * 4
+            ((q.ple_kernel - 1) * 3 + 1)
+                * model.residual.branches
+                * model.dimensions.hidden_size
+                * 4
         });
         let checkpoint_size_bytes = ple_history
             + recurrent_layers * state_bytes
@@ -163,6 +167,7 @@ impl SlotManager {
             ),
             radix: RadixPrefixCache::new(page_size, num_attn_layers, stride),
             linear: model.linear_attention.clone(),
+            state_on_device: model.qwen4.is_some(),
             recurrent_layers,
             slots: Vec::new(),
             next_slot_id: 0,
@@ -209,15 +214,7 @@ impl SlotManager {
             && let Some(lin) = &self.linear
         {
             pm.deltanet_states = (0..self.recurrent_layers)
-                .map(|_| {
-                    DeltaNetLayerState::new(
-                        lin.num_k_heads,
-                        lin.num_v_heads,
-                        lin.key_head_dim,
-                        lin.value_head_dim,
-                        lin.conv_kernel,
-                    )
-                })
+                .map(|_| DeltaNetLayerState::new(lin, self.state_on_device))
                 .collect();
         }
         for layer_pages in &pm.layer_kv_pages {
@@ -269,6 +266,12 @@ impl SlotManager {
             .filter_map(|s| s.as_ref())
             .filter(|s| matches!(s.status, SlotStatus::Prefilling | SlotStatus::Decoding))
             .count()
+    }
+
+    /// Whether any slot still has prompt tokens to process.
+    pub fn is_prefilling(&self) -> bool {
+        let mut slots = self.slots.iter().flatten();
+        slots.any(|s| s.status == SlotStatus::Prefilling)
     }
 
     /// Advance active slots using fair decode + lead-slot page-chunked prefill with dynamic Radix re-match.

@@ -64,6 +64,9 @@ pub const fn align_up(value: usize, align: usize) -> usize {
 
 pub const DEFAULT_CHECKPOINT_BYTES: usize = 256 * 1024 * 1024;
 
+/// Tokens that Qwen4 sparse attention selects together. Kernels are compiled for this size.
+pub const QSA_GROUP: usize = 4;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -123,6 +126,16 @@ mod tests {
             }
         }
         assert!(count >= 5, "expected at least 5 built-in hardware recipes");
+    }
+
+    #[test]
+    fn qwen4_rejects_group_sizes_without_a_kernel() {
+        let path = recipes_root().join("models/qwen4-35b-a3b.toml");
+        let mut model = ModelRecipe::from_file(path).unwrap();
+        for size in [None, Some(0), Some(8)] {
+            model.attention.as_mut().unwrap().indexer_block_size = size;
+            assert!(model.validate().is_err(), "accepted {size:?}");
+        }
     }
 
     #[test]

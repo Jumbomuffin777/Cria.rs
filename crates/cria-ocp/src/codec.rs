@@ -313,6 +313,33 @@ pub fn unpack_fp6_block32(bytes: &[u8; 24], out: &mut [u8; 32]) {
     }
 }
 
+/// Pack a block as E2M1 nibbles with the candidate `(code, scale)` of least squared error, and
+/// return its code. Clipping the largest value often costs less than the coarser step that a
+/// covering scale forces on all other values. Ties keep the earlier candidate.
+fn encode_e2m1_block(
+    block: &[f32],
+    candidates: impl Iterator<Item = (u8, f32)>,
+    out: &mut [u8],
+) -> u8 {
+    let inverse = |scale: f32| if scale == 0.0 { 0.0 } else { 1.0 / scale };
+    let mut best = (f32::INFINITY, 0u8, 0.0f32);
+    for (code, scale) in candidates {
+        let inv = inverse(scale);
+        let error: f32 = block
+            .iter()
+            .map(|&v| (v - e2m1_to_f32(f32_to_e2m1_rne(v * inv)) * scale).powi(2))
+            .sum();
+        if error < best.0 {
+            best = (error, code, inv);
+        }
+    }
+    for (byte, &[low, high]) in out.iter_mut().zip(block.as_chunks::<2>().0) {
+        let nibble = |v: f32| f32_to_e2m1_rne(v * best.2) & 0x0F;
+        *byte = nibble(low) | (nibble(high) << 4);
+    }
+    best.1
+}
+
 /// Packed quantized tensor payload (split Data and Scale planes).
 #[derive(Debug, Clone)]
 pub struct QuantizedTensor {
@@ -453,23 +480,16 @@ pub(crate) fn quantize_chunk(
                         *slot = v;
                         amax = amax.max(v.abs());
                     }
-                    let scale_bits = if amax == 0.0 {
+                    let covering = if amax == 0.0 {
                         0u8
                     } else {
                         f32_to_ue8m0_ceil(amax / 6.0)
                     };
-                    let inv = if amax == 0.0 {
-                        0.0
-                    } else {
-                        1.0 / ue8m0_to_f32(scale_bits)
-                    };
-                    *scale_slot = scale_bits;
-                    let out_base = b * 16;
-                    for pair in 0..16 {
-                        let lo = f32_to_e2m1_rne(buf[pair * 2] * inv);
-                        let hi = f32_to_e2m1_rne(buf[pair * 2 + 1] * inv);
-                        row_data[out_base + pair] = (lo & 0x0F) | ((hi & 0x0F) << 4);
-                    }
+                    let candidates = (covering.saturating_sub(2)..=covering)
+                        .rev()
+                        .map(|bits| (bits, ue8m0_to_f32(bits)));
+                    *scale_slot =
+                        encode_e2m1_block(&buf, candidates, &mut row_data[b * 16..(b + 1) * 16]);
                 }
             };
             if use_par && cols > 0 && row_data_bytes > 0 && blocks_per_row > 0 {
@@ -521,20 +541,13 @@ pub(crate) fn quantize_chunk(
                     } else {
                         (b_amax / 6.0) / t_scale
                     };
-                    let bs_bits = f32_to_e4m3_rne(raw_bs);
-                    let eff_scale = e4m3_to_f32(bs_bits) * t_scale;
-                    let inv = if eff_scale == 0.0 {
-                        0.0
-                    } else {
-                        1.0 / eff_scale
-                    };
-                    *scale_slot = bs_bits;
-                    let out_base = b * 8;
-                    for pair in 0..8 {
-                        let lo = f32_to_e2m1_rne(buf[pair * 2] * inv);
-                        let hi = f32_to_e2m1_rne(buf[pair * 2 + 1] * inv);
-                        row_data[out_base + pair] = (lo & 0x0F) | ((hi & 0x0F) << 4);
-                    }
+                    // Positive E4M3 codes grow with their value, eight per octave.
+                    let covering = f32_to_e4m3_rne(raw_bs);
+                    let candidates = (covering.saturating_sub(6)..=covering)
+                        .rev()
+                        .map(|bits| (bits, e4m3_to_f32(bits) * t_scale));
+                    *scale_slot =
+                        encode_e2m1_block(&buf, candidates, &mut row_data[b * 8..(b + 1) * 8]);
                 }
             };
             if use_par && cols > 0 && row_data_bytes > 0 && blocks_per_row > 0 {
@@ -866,6 +879,61 @@ mod tests {
         let mut unpacked = [0u8; 32];
         unpack_fp6_block32(&packed, &mut unpacked);
         assert_eq!(codes, unpacked);
+    }
+
+    /// A scale that covers the largest value wastes resolution on the rest of the block.
+    #[test]
+    fn four_bit_scales_minimize_block_error() {
+        // 3.1 needs scale 1.0 to stay in range, but clipping it to 3.0 at 0.5 is far cheaper.
+        let mut block = [0.26f32; 32];
+        block[5] = -3.1;
+        let packed = quantize_tensor(&block, &[1, 32], QuantFormat::Mxfp4E2m1).unwrap();
+        assert_eq!(ue8m0_to_f32(packed.scales[0]), 0.5);
+
+        // Bell-shaped values, as in trained weights.
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let values: Vec<f32> = (0..64 * 256)
+            .map(|_| {
+                (0..6)
+                    .map(|_| {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        (x >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+                    })
+                    .sum()
+            })
+            .collect();
+        for (format, block, limit) in [
+            (QuantFormat::Mxfp4E2m1, 32, 0.95),
+            (QuantFormat::Nvfp4E2m1, 16, 0.92),
+        ] {
+            let q = quantize_tensor(&values, &[64, 256], format).unwrap();
+            let out = dequantize_tensor(
+                &q.data,
+                &q.scales,
+                q.tensor_scale,
+                &q.logical_shape,
+                &q.padded_shape,
+                format,
+            )
+            .unwrap();
+            let covering: Vec<f32> = values
+                .chunks(block)
+                .flat_map(|b| {
+                    let need = b.iter().fold(0.0f32, |m, v| m.max(v.abs())) / 6.0;
+                    let scale = if format == QuantFormat::Mxfp4E2m1 {
+                        need.log2().ceil().exp2()
+                    } else {
+                        need
+                    };
+                    b.iter()
+                        .map(move |v| e2m1_to_f32(f32_to_e2m1_rne(v / scale)) * scale)
+                })
+                .collect();
+            let ratio = (rmse(&values, &out) / rmse(&values, &covering)).powi(2);
+            assert!(ratio < limit, "{format:?}: squared error ratio {ratio}");
+        }
     }
 
     #[test]

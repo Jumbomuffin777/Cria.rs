@@ -2,6 +2,7 @@
 //! 3-tier adaptive expert cache, paged KV cache, Radix prefix tree, multi-agent slots,
 //! and real Hugging Face `tokenizers 1.0` + Jinja2 chat template support.
 
+pub mod chat;
 pub mod expert_cache;
 pub mod gpu_engine;
 pub mod math;
@@ -13,6 +14,7 @@ pub mod slots;
 pub mod state;
 pub mod tokenizer;
 
+pub use chat::*;
 pub use expert_cache::*;
 pub use gpu_engine::*;
 pub use math::*;

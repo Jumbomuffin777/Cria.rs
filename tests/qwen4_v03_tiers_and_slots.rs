@@ -497,10 +497,12 @@ fn run_hf_tokenizer_e2e_test(backend_name: &str, client: cubecl::client::Client)
             ChatMessage {
                 role: "system".into(),
                 content: "Rust".into(),
+                ..Default::default()
             },
             ChatMessage {
                 role: "user".into(),
                 content: "Hello world from cria".into(),
+                ..Default::default()
             },
         ],
         true,

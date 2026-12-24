@@ -1,11 +1,15 @@
 //! Mutable per-sequence runtime state for hybrid Qwen4 (Gated DeltaNet + QSA + PLE history).
 
-use cria_recipes::{LayerKind, ModelRecipe};
+use cria_kernels::recurrent::{DeviceDeltaNet, DeviceLexical};
+use cria_kernels::sparse_attention::DeviceQsa;
+use cria_recipes::{LayerKind, LinearAttentionConfig, ModelRecipe};
 
 /// Per-layer Gated DeltaNet recurrent + causal short-convolution state (`O(1)` size).
 #[derive(Debug, Clone)]
 pub struct DeltaNetLayerState {
-    pub ple_history: Vec<f32>,
+    /// Qwen4 state lives on the device. Its host buffers stay empty.
+    pub device: Option<DeviceDeltaNet>,
+    pub lexical: Option<DeviceLexical>,
     pub conv_dim: usize,
     pub conv_kernel: usize,
     pub conv_buf: Vec<f32>, // [conv_dim * conv_kernel]
@@ -16,28 +20,26 @@ pub struct DeltaNetLayerState {
 }
 
 impl DeltaNetLayerState {
-    pub fn new(
-        num_k_heads: usize,
-        num_v_heads: usize,
-        key_head_dim: usize,
-        value_head_dim: usize,
-        conv_kernel: usize,
-    ) -> Self {
-        let conv_dim = 2 * num_k_heads * key_head_dim + num_v_heads * value_head_dim;
+    pub fn new(lin: &LinearAttentionConfig, on_device: bool) -> Self {
+        let conv_dim =
+            2 * lin.num_k_heads * lin.key_head_dim + lin.num_v_heads * lin.value_head_dim;
+        let host = usize::from(!on_device);
         Self {
-            ple_history: Vec::new(),
+            device: None,
+            lexical: None,
             conv_dim,
-            conv_kernel,
-            conv_buf: vec![0.0f32; conv_dim * conv_kernel],
-            num_v_heads,
-            key_head_dim,
-            value_head_dim,
-            state: vec![0.0f32; num_v_heads * key_head_dim * value_head_dim],
+            conv_kernel: lin.conv_kernel,
+            conv_buf: vec![0.0f32; host * conv_dim * lin.conv_kernel],
+            num_v_heads: lin.num_v_heads,
+            key_head_dim: lin.key_head_dim,
+            value_head_dim: lin.value_head_dim,
+            state: vec![0.0f32; host * lin.num_v_heads * lin.key_head_dim * lin.value_head_dim],
         }
     }
 
     pub fn reset(&mut self) {
-        self.ple_history.clear();
+        self.device = None;
+        self.lexical = None;
         self.conv_buf.fill(0.0);
         self.state.fill(0.0);
     }
@@ -47,6 +49,7 @@ impl DeltaNetLayerState {
 #[derive(Debug, Clone)]
 pub struct QsaLayerState {
     pub device: Option<cria_kernels::resident::DeviceKv>,
+    pub sparse: Option<DeviceQsa>,
     pub num_kv_heads: usize,
     pub head_dim: usize,
     pub block_size: usize,
@@ -68,6 +71,7 @@ impl QsaLayerState {
     ) -> Self {
         Self {
             device: None,
+            sparse: None,
             num_kv_heads,
             head_dim,
             block_size: block_size.max(1),
@@ -79,14 +83,16 @@ impl QsaLayerState {
     }
 
     pub fn seq_len(&self) -> usize {
-        self.device.as_ref().map_or_else(
-            || self.k_cache.len() / (self.num_kv_heads * self.head_dim),
-            |d| d.seq_len,
-        )
+        match (&self.device, &self.sparse) {
+            (Some(kv), _) => kv.seq_len,
+            (_, Some(kv)) => kv.seq_len(),
+            _ => self.k_cache.len() / (self.num_kv_heads * self.head_dim),
+        }
     }
 
     pub fn reset(&mut self) {
         self.device = None;
+        self.sparse = None;
         self.k_cache.clear();
         self.v_cache.clear();
         self.indexer_k_cache.clear();
@@ -115,11 +121,8 @@ impl Qwen4State {
                 LayerKind::DeltaNetMoe => {
                     let lin = model.linear_attention.as_ref().expect("validated");
                     layers.push(LayerState::DeltaNet(DeltaNetLayerState::new(
-                        lin.num_k_heads,
-                        lin.num_v_heads,
-                        lin.key_head_dim,
-                        lin.value_head_dim,
-                        lin.conv_kernel,
+                        lin,
+                        model.qwen4.is_some(),
                     )));
                 }
                 LayerKind::QsaMoe | LayerKind::GqaMoe | LayerKind::GqaDense => {

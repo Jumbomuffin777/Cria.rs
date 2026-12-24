@@ -33,6 +33,31 @@ fn copy_cache(src: &[f32], dst: &mut [f32], n: u32) {
     }
 }
 
+/// Copy the first `used` elements into a new buffer of `len` elements.
+pub(crate) fn copy_into(client: &Client, src: &Handle, used: usize, len: usize) -> Handle {
+    let dst = client.empty(len * 4);
+    if used > 0 {
+        // Two axes keep long caches within per-axis work-group limits.
+        let cubes = used.div_ceil(256);
+        let rows = cubes.div_ceil(65535);
+        unsafe {
+            copy_cache::launch_unchecked(
+                client,
+                CubeCount::Static(cubes.div_ceil(rows) as u32, rows as u32, 1),
+                CubeDim::new_1d(256),
+                BufferArg::from_raw_parts(src.clone(), used),
+                BufferArg::from_raw_parts(dst.clone(), len),
+                used as u32,
+            );
+        }
+    }
+    dst
+}
+
+pub(crate) fn copy(client: &Client, src: &Handle, len: usize) -> Handle {
+    copy_into(client, src, len, len)
+}
+
 /// One plane per query/key head. Store the current key and value as a single cache row.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
@@ -158,25 +183,17 @@ pub fn attention(
         .is_none_or(|s| s.capacity < len || std::sync::Arc::strong_count(&s.data) > 1)
     {
         let capacity = len.max(16).next_power_of_two();
-        let next = client.empty(capacity * stride * 4);
-        if let Some(old) = kv.as_ref()
-            && pos > 0
-        {
-            let n = pos * stride;
-            assert!(pos <= old.capacity);
-            unsafe {
-                copy_cache::launch_unchecked(
-                    client,
-                    CubeCount::Static(n.div_ceil(256) as u32, 1, 1),
-                    CubeDim::new_1d(256),
-                    BufferArg::from_raw_parts((*old.data).clone(), n),
-                    BufferArg::from_raw_parts(next.clone(), capacity * stride),
-                    n as u32,
-                );
+        let used = pos * stride;
+        let next = match kv.as_ref() {
+            Some(old) => {
+                assert!(pos <= old.capacity);
+                copy_into(client, &old.data, used, capacity * stride)
             }
-        } else {
-            assert_eq!(pos, 0);
-        }
+            None => {
+                assert_eq!(pos, 0);
+                client.empty(capacity * stride * 4)
+            }
+        };
         *kv = Some(DeviceKv {
             data: std::sync::Arc::new(next),
             capacity,
@@ -236,50 +253,62 @@ pub fn attention(
     out
 }
 
+/// Every unit ranks one expert. Experts ranked below `k` store their id and unnormalized weight.
+/// Ties go to the lower index, so ranks are unique.
 #[cube(launch_unchecked)]
-fn select_experts(logits: &[f32], ids: &mut [u32], weights: &mut [f32], n: u32, k: u32) {
-    let mut sum = 0.0f32;
-    let mut max = logits[0usize];
-    for i in 0..k {
-        let mut best = logits[0usize] - 3.4e38f32;
-        let mut id = 0u32;
-        for j in 0..n {
-            let mut used = false;
-            for prev in 0..i {
-                if ids[prev as usize] == j {
-                    used = true;
-                }
-            }
-            if !used && logits[j as usize] > best {
-                best = logits[j as usize];
-                id = j;
-            }
+fn rank_experts(logits: &[f32], ids: &mut [u32], weights: &mut [f32], n: u32, k: u32) {
+    let id = ABSOLUTE_POS as u32;
+    if id < n {
+        let own = logits[id as usize];
+        let mut rank = 0u32;
+        let mut high = own;
+        for other in 0..n {
+            let logit = logits[other as usize];
+            let better = logit > own || (logit == own && other < id);
+            rank += select(better, 1u32, 0u32);
+            high = select(logit > high, logit, high);
         }
-        if i == 0u32 {
-            max = best;
+        if rank < k {
+            ids[rank as usize] = id;
+            weights[rank as usize] = crate::ops::dequant::exp_neg_cube(high - own);
         }
-        let w = crate::ops::dequant::exp_neg_cube(max - best);
-        ids[i as usize] = id;
-        weights[i as usize] = w;
-        sum += w;
-    }
-    for i in 0..k {
-        weights[i as usize] /= sum;
     }
 }
 
+#[cube(launch_unchecked)]
+fn normalize_weights(raw: &[f32], weights: &mut [f32], k: u32) {
+    let slot = ABSOLUTE_POS as u32;
+    if slot < k {
+        let mut sum = 0.0f32;
+        for i in 0..k {
+            sum += raw[i as usize];
+        }
+        weights[slot as usize] = raw[slot as usize] / sum;
+    }
+}
+
+/// Ids and softmax weights of the `k` best experts, best first.
 pub fn route(client: &Client, logits: Handle, n: usize, k: usize) -> (Handle, Handle) {
     let ids = client.empty(k * 4);
+    let raw = client.empty(k * 4);
     let weights = client.empty(k * 4);
     unsafe {
-        select_experts::launch_unchecked(
+        rank_experts::launch_unchecked(
             client,
-            CubeCount::Static(1, 1, 1),
-            CubeDim::new_1d(1),
+            CubeCount::Static(n.div_ceil(64) as u32, 1, 1),
+            CubeDim::new_1d(64),
             BufferArg::from_raw_parts(logits, n),
             BufferArg::from_raw_parts(ids.clone(), k),
-            BufferArg::from_raw_parts(weights.clone(), k),
+            BufferArg::from_raw_parts(raw.clone(), k),
             n as u32,
+            k as u32,
+        );
+        normalize_weights::launch_unchecked(
+            client,
+            CubeCount::Static(k.div_ceil(32) as u32, 1, 1),
+            CubeDim::new_1d(32),
+            BufferArg::from_raw_parts(raw, k),
+            BufferArg::from_raw_parts(weights.clone(), k),
             k as u32,
         );
     }

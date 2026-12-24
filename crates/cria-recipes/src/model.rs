@@ -438,7 +438,7 @@ impl ModelRecipe {
                 || q.indexer_heads == 0
                 || self.attention.as_ref().is_none_or(|a| {
                     a.kind != AttentionKind::Qsa
-                        || a.indexer_block_size.unwrap_or(0) == 0
+                        || a.indexer_block_size != Some(crate::QSA_GROUP)
                         || a.top_k_blocks.unwrap_or(0) == 0
                         || a.head_dim / 2 != q.indexer_dim
                         || (a.head_dim as f64 * a.partial_rotary_factor) as usize > q.indexer_dim

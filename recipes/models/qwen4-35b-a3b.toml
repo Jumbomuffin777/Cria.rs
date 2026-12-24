@@ -96,7 +96,7 @@ shared_expert_up = "model.layers.{layer}.mlp.shared_expert.up_proj.weight"
 shared_expert_down = "model.layers.{layer}.mlp.shared_expert.down_proj.weight"
 
 [chat]
-template = "chatml"
-tool_call_format = "hermes_json"
+template = "qwen4"
+tool_call_format = "qwen4_xml"
 stop_tokens = ["<|im_end|>", "<|endoftext|>"]
 reasoning_tags = ["<think>", "</think>"]
