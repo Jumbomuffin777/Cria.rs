@@ -1,5 +1,6 @@
 //! Asymmetric multi-GPU & 3-tier memory execution planner.
 
+use crate::batch::{BatchMemory, BatchShape, KvFormat, batch_memory, layer_caps, slot_state_bytes};
 use crate::{PlannerError, SystemProbe};
 use cria_ocp::Manifest;
 use cria_recipes::{HardwareRecipe, LayerKind, ModelRecipe, QuantFormat, QuantRecipe, TierHint};
@@ -11,6 +12,8 @@ pub struct TopologyGpu {
     pub name: String,
     pub vendor: String,
     pub total_vram_bytes: u64,
+    /// Memory that no program uses right now. Unknown for simulated devices.
+    pub free_vram_bytes: Option<u64>,
     pub supports_cuda: bool,
     pub supports_vulkan: bool,
 }
@@ -35,6 +38,7 @@ impl MemoryTopology {
                 name: g.name.clone(),
                 vendor: g.vendor.clone(),
                 total_vram_bytes: g.total_vram_bytes,
+                free_vram_bytes: g.free_vram_bytes,
                 supports_cuda: g.supports_cuda,
                 supports_vulkan: g.supports_vulkan,
             })
@@ -59,6 +63,7 @@ impl MemoryTopology {
                 ),
                 vendor: "simulated".into(),
                 total_vram_bytes: bytes,
+                free_vram_bytes: None,
                 supports_cuda: true,
                 supports_vulkan: true,
             })
@@ -80,6 +85,12 @@ pub struct PlanRequest {
     pub kv_cache_dtype: Option<QuantFormat>,
     pub int8_kv: bool,
     pub checkpoint_budget_bytes: usize,
+    /// Tokens per batched step. Qwen4 runs batched on one device unless this is zero.
+    pub batch_rows: usize,
+    /// Drafted tokens per slot and step.
+    pub drafts: usize,
+    /// Tokens that all slots share in batched mode. Every slot can fill its context by default.
+    pub kv_tokens: Option<usize>,
     pub vram_budget_override: Option<u64>,
     pub ram_budget_override: Option<u64>,
 }
@@ -92,6 +103,9 @@ impl Default for PlanRequest {
             kv_cache_dtype: None,
             int8_kv: false,
             checkpoint_budget_bytes: cria_recipes::DEFAULT_CHECKPOINT_BYTES,
+            batch_rows: 64,
+            drafts: 0,
+            kv_tokens: None,
             vram_budget_override: None,
             ram_budget_override: None,
         }
@@ -113,6 +127,9 @@ pub struct GpuAllocation {
     pub gpu_index: usize,
     pub name: String,
     pub total_vram_bytes: u64,
+    /// Free memory when the plan was made, if known.
+    #[serde(default)]
+    pub free_vram_bytes: Option<u64>,
     pub usable_vram_bytes: u64,
     pub weight_share_ratio: f64,
     pub assigned_layers: Vec<usize>,
@@ -122,7 +139,17 @@ pub struct GpuAllocation {
     pub hot_expert_cache_bytes: u64,
     pub hot_experts_resident: usize,
     pub total_routed_experts_assigned: usize,
+    /// Experts per layer in VRAM for batched steps. Empty when every expert fits.
+    #[serde(default)]
+    pub layer_expert_caps: Vec<usize>,
     pub headroom_bytes: i64,
+}
+
+/// Capacities and memory of the batch engine.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct BatchPlan {
+    pub shape: BatchShape,
+    pub memory: BatchMemory,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -156,6 +183,9 @@ pub struct ExecutionPlan {
     pub gpus: Vec<GpuAllocation>,
     pub tiers: TierSummary,
     pub fits_core_in_vram: bool,
+    /// Set when the model runs in batched steps.
+    #[serde(default)]
+    pub batch: Option<BatchPlan>,
     pub warnings: Vec<String>,
 }
 
@@ -275,6 +305,29 @@ pub fn build_plan(
             ));
         }
     };
+    let batch = (model.qwen4.is_some() && topo.gpus.len() == 1 && req.batch_rows > 0).then(|| {
+        let slot = slot_state_bytes(model, req.drafts);
+        let shape = BatchShape {
+            slots: req.slots,
+            // Every slot can decode in the same step.
+            rows: req.batch_rows.max(req.slots * (1 + req.drafts)),
+            outputs: req.slots * (1 + req.drafts),
+            context: req.context_len,
+            kv_tokens: req.kv_tokens.unwrap_or(req.slots * req.context_len),
+            kv_format: match req.kv_cache_dtype {
+                _ if req.int8_kv => KvFormat::Int8,
+                Some(QuantFormat::Fp16) => KvFormat::Fp16,
+                Some(_) => KvFormat::Fp8,
+                None => KvFormat::F32,
+            },
+            drafts: req.drafts,
+            snapshots: (req.checkpoint_budget_bytes as u64 / slot) as usize,
+        };
+        BatchPlan {
+            shape,
+            memory: batch_memory(model, &shape),
+        }
+    });
     // Qwen4 keeps recurrent state on the device in every mode. Attention caches are there only for
     // a single exact sequence, because slots share pages in host memory.
     let device_recurrent = model.qwen4.is_some();
@@ -326,8 +379,13 @@ pub fn build_plan(
         recurrent += history;
         per_layer_kv[model.ple.inject_layer] += history * req.slots as u64;
     }
-    let kv_and_deltanet_state_bytes: u64 = per_layer_kv.iter().sum();
-    let checkpoint_budget_bytes = if contiguous {
+    let kv_and_deltanet_state_bytes: u64 = match &batch {
+        Some(b) => b.memory.state_bytes + b.memory.page_bytes,
+        None => per_layer_kv.iter().sum(),
+    };
+    let checkpoint_budget_bytes = if let Some(b) = &batch {
+        b.memory.snapshot_bytes
+    } else if contiguous {
         0
     } else {
         (req.checkpoint_budget_bytes as u64).min(
@@ -344,6 +402,9 @@ pub fn build_plan(
         .map(|l| per_layer_kv[l])
         .sum();
     let device_state = |layers: &[usize]| -> u64 {
+        if let Some(b) = &batch {
+            return b.memory.total();
+        }
         let on_device = |l: usize| device_cache || (device_recurrent && recurrent_layer(l));
         let sum = |keep: &dyn Fn(usize) -> bool| -> u64 {
             let kept = layers.iter().filter(|&&l| keep(l));
@@ -364,8 +425,11 @@ pub fn build_plan(
         .gpus
         .iter()
         .map(|g| {
-            let total = req.vram_budget_override.unwrap_or(g.total_vram_bytes);
-            total.saturating_sub(reserve)
+            // Other programs keep what they use now.
+            let free = g.free_vram_bytes.unwrap_or(g.total_vram_bytes);
+            let available = free.min(g.total_vram_bytes);
+            let budget = req.vram_budget_override.unwrap_or(available);
+            budget.saturating_sub(reserve)
         })
         .collect();
     let total_usable_vram: u64 = usable_per_gpu.iter().sum();
@@ -451,9 +515,18 @@ pub fn build_plan(
                 * num_experts_per_layer as u128)
                 / assigned_exp_bytes as u128) as usize
         };
-        let hot_experts_resident = per_layer_cap * layers.len();
-        let hot_bytes = ((assigned_exp_bytes as u128 * per_layer_cap as u128)
-            / num_experts_per_layer.max(1) as u128) as u64;
+        let mut hot_experts_resident = per_layer_cap * layers.len();
+        let mut layer_expert_caps = Vec::new();
+        if batch.is_some() && assigned_exp_bytes > remaining_for_experts {
+            // Batched steps can treat every layer differently.
+            let fit = (remaining_for_experts as u128 * assigned_exp_count as u128
+                / assigned_exp_bytes as u128) as usize;
+            let drop = assigned_exp_count - fit;
+            layer_expert_caps = layer_caps(layers.len(), num_experts_per_layer, drop);
+            hot_experts_resident = fit;
+        }
+        let hot_bytes = ((assigned_exp_bytes as u128 * hot_experts_resident as u128)
+            / assigned_exp_count.max(1) as u128) as u64;
         total_hot_expert_vram += hot_bytes;
         let headroom = usable as i64 - (core_bytes + device_state + hot_bytes) as i64;
         if headroom < 0 {
@@ -469,6 +542,7 @@ pub fn build_plan(
             gpu_index: g.index,
             name: g.name.clone(),
             total_vram_bytes: req.vram_budget_override.unwrap_or(g.total_vram_bytes),
+            free_vram_bytes: g.free_vram_bytes,
             usable_vram_bytes: usable,
             weight_share_ratio: shares[i],
             assigned_layers: layers.clone(),
@@ -477,6 +551,7 @@ pub fn build_plan(
             hot_expert_cache_bytes: hot_bytes,
             hot_experts_resident,
             total_routed_experts_assigned: assigned_exp_count,
+            layer_expert_caps,
             headroom_bytes: headroom,
         });
     }
@@ -486,7 +561,9 @@ pub fn build_plan(
         .ram_budget_override
         .unwrap_or((topo.total_ram_bytes as f64 * hw.host_tiers.ram_budget_fraction) as u64);
 
-    let state = kv_and_deltanet_state_bytes + checkpoint_budget_bytes - device_kv_bytes;
+    // Batched steps keep all sequence state in VRAM, next to their row buffers.
+    let state =
+        (kv_and_deltanet_state_bytes + checkpoint_budget_bytes).saturating_sub(device_kv_bytes);
     if state > ram_budget {
         warnings.push("Host KV, recurrent and snapshot memory exceed the RAM budget".into());
     }
@@ -543,6 +620,7 @@ pub fn build_plan(
             ram_expert_bytes: experts_in_ram,
         },
         fits_core_in_vram,
+        batch,
         warnings,
     })
 }
@@ -614,6 +692,7 @@ mod tests {
         let mut req = PlanRequest {
             context_len: 4096,
             slots: 1,
+            batch_rows: 0,
             ..Default::default()
         };
         let plan = |req: &PlanRequest| build_plan(&model, &quant, &hw, &topo, req, None).unwrap();
@@ -643,5 +722,45 @@ mod tests {
         assert_eq!(paged.tiers.device_kv_bytes, 2 * recurrent + snapshots);
         assert_eq!(paged.tiers.tier2_ram_bytes, host_kv + paged.tiers.ple_bytes);
         assert_eq!(paged.gpus[0].kv_and_state_bytes, 2 * recurrent + snapshots);
+    }
+
+    #[test]
+    fn batched_plans_respect_free_memory() {
+        let load = |path: &str| std::fs::read_to_string(format!("../../recipes/{path}")).unwrap();
+        let model = ModelRecipe::from_toml_str(&load("models/qwen4-35b-a3b.toml")).unwrap();
+        let quant = QuantRecipe::from_toml_str(&load("quants/nvfp4-moe-mxfp8-attn.toml")).unwrap();
+        let hw = HardwareRecipe::from_file("../../recipes/hardware/nvidia-sm89-ada.toml").unwrap();
+        let mut topo = MemoryTopology::from_simulated_vram(&[32 << 30], 64 << 30, 16.);
+        let req = PlanRequest {
+            context_len: 36 << 10,
+            slots: 8,
+            kv_tokens: Some(64 << 10),
+            int8_kv: true,
+            ..Default::default()
+        };
+        let plan =
+            |topo: &MemoryTopology| build_plan(&model, &quant, &hw, topo, &req, None).unwrap();
+
+        // Everything fits, so nothing is spilled and all sequence state is in VRAM.
+        let roomy = plan(&topo);
+        let batch = roomy.batch.unwrap();
+        assert!(roomy.fits_core_in_vram && roomy.gpus[0].layer_expert_caps.is_empty());
+        assert_eq!(roomy.gpus[0].kv_and_state_bytes, batch.memory.total());
+        assert_eq!(roomy.tiers.tier2_ram_bytes, roomy.tiers.ple_bytes);
+        // INT8 pages take 260 words per token and layer for keys and values, and 32 for index keys.
+        assert_eq!(batch.memory.page_bytes, (64 << 10) * 10 * (260 + 32) * 4);
+
+        // Programs on the desktop use a part of the card.
+        topo.gpus[0].free_vram_bytes = Some(20 << 30);
+        let tight = plan(&topo);
+        let gpu = &tight.gpus[0];
+        let used = gpu.core_weights_bytes + gpu.kv_and_state_bytes + gpu.hot_expert_cache_bytes;
+        assert!(used + (hw.memory.vram_reserve_mb << 20) <= 20 << 30);
+        assert!(gpu.headroom_bytes >= 0 && gpu.headroom_bytes < 4 << 20);
+        let kept: usize = gpu.layer_expert_caps.iter().sum();
+        assert_eq!(kept, gpu.hot_experts_resident);
+        assert!(gpu.layer_expert_caps[..20].iter().all(|&cap| cap == 256));
+        assert!(gpu.layer_expert_caps.iter().all(|&cap| cap >= 128));
+        assert!(tight.tiers.ram_expert_bytes > 0);
     }
 }

@@ -18,6 +18,9 @@ pub struct GpuDeviceInfo {
     pub vendor: String,
     pub vendor_id: u32,
     pub total_vram_bytes: u64,
+    /// Memory that no program uses right now, where the driver reports it.
+    #[serde(default)]
+    pub free_vram_bytes: Option<u64>,
     pub compute_capability: Option<(i32, i32)>,
     pub sm_count: Option<i32>,
     pub warp_size: Option<i32>,
@@ -250,6 +253,7 @@ fn probe_cuda_devices() -> Vec<GpuDeviceInfo> {
                 vendor: "nvidia".into(),
                 vendor_id: 0x10DE,
                 total_vram_bytes: total_mem as u64,
+                free_vram_bytes: pci_bus_id.as_deref().and_then(crate::nvml::free_bytes),
                 compute_capability: cc,
                 sm_count,
                 warp_size,
@@ -322,12 +326,14 @@ fn probe_wgpu_devices() -> Vec<GpuDeviceInfo> {
             _ => "other",
         }
         .to_string();
+        let (total, free) = adapter_memory(&adapter);
         out.push(GpuDeviceInfo {
             index: i,
             name: info.name,
             vendor,
             vendor_id: info.vendor,
-            total_vram_bytes: adapter_memory(&adapter),
+            total_vram_bytes: total,
+            free_vram_bytes: free,
             compute_capability: None,
             sm_count: None,
             warp_size: None,
@@ -452,33 +458,59 @@ fn native_adapter_reports_memory_without_cuda() {
     let adapters = probe_wgpu_devices();
     assert!(!adapters.is_empty());
     for device in adapters {
-        eprintln!("{} reports {} bytes", device.name, device.total_vram_bytes);
+        eprintln!(
+            "{} reports {} bytes, {:?} free",
+            device.name, device.total_vram_bytes, device.free_vram_bytes
+        );
         assert!(device.total_vram_bytes > 0);
+        assert!(
+            device
+                .free_vram_bytes
+                .is_none_or(|free| free <= device.total_vram_bytes)
+        );
     }
 }
 
-fn adapter_memory(adapter: &wgpu::Adapter) -> u64 {
+/// Total device memory, and what the system lets a new process use of it.
+fn adapter_memory(adapter: &wgpu::Adapter) -> (u64, Option<u64>) {
     // SAFETY: read-only query while the adapter guard keeps the instance/device alive.
     #[cfg(not(target_vendor = "apple"))]
     unsafe {
         if let Some(vk) = adapter.as_hal::<wgpu::hal::api::Vulkan>() {
-            let mem = vk
-                .shared_instance()
-                .raw_instance()
-                .get_physical_device_memory_properties(vk.raw_physical_device());
-            return mem.memory_heaps[..mem.memory_heap_count as usize]
+            let instance = vk.shared_instance().raw_instance();
+            let device = vk.raw_physical_device();
+            let supported = instance
+                .enumerate_device_extension_properties(device)
+                .unwrap_or_default()
                 .iter()
-                .filter(|heap| heap.flags.contains(ash::vk::MemoryHeapFlags::DEVICE_LOCAL))
-                .map(|heap| heap.size)
-                .sum();
+                .any(|e| e.extension_name_as_c_str() == Ok(ash::ext::memory_budget::NAME));
+            let mut budget = ash::vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+            let mut memory = ash::vk::PhysicalDeviceMemoryProperties2::default();
+            if supported {
+                memory = memory.push_next(&mut budget);
+            }
+            instance.get_physical_device_memory_properties2(device, &mut memory);
+            let heaps = memory.memory_properties;
+            let local: Vec<usize> = (0..heaps.memory_heap_count as usize)
+                .filter(|&i| {
+                    let flags = heaps.memory_heaps[i].flags;
+                    flags.contains(ash::vk::MemoryHeapFlags::DEVICE_LOCAL)
+                })
+                .collect();
+            let total = local.iter().map(|&i| heaps.memory_heaps[i].size).sum();
+            let free = supported.then(|| {
+                let left = |&i: &usize| budget.heap_budget[i].saturating_sub(budget.heap_usage[i]);
+                local.iter().map(left).sum()
+            });
+            return (total, free);
         }
     }
     #[cfg(target_vendor = "apple")]
     unsafe {
         use objc2_metal::MTLDevice;
         if let Some(metal) = adapter.as_hal::<wgpu::hal::api::Metal>() {
-            return metal.raw_device().recommendedMaxWorkingSetSize();
+            return (metal.raw_device().recommendedMaxWorkingSetSize(), None);
         }
     }
-    0
+    (0, None)
 }

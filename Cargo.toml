@@ -41,6 +41,7 @@ cudarc = { version = "0.19", default-features = false, features = [
 globset = "0.4"
 half = { version = "2.7", features = ["bytemuck", "serde"] }
 hex = "0.4"
+libloading = "0.9"
 memmap2 = "0.9"
 minijinja = "3.1"
 parking_lot = "0.13"

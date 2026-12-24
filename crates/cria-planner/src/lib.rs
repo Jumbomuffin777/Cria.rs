@@ -1,8 +1,11 @@
 //! Hardware probing (`cria probe`) and asymmetric multi-GPU + 3-tier memory planning.
 
+pub mod batch;
+mod nvml;
 pub mod planner;
 pub mod probe;
 
+pub use batch::*;
 pub use planner::*;
 pub use probe::*;
 
