@@ -1,5 +1,16 @@
 schema_version = 1
 
+# Names below are canonical after Safetensors import.
+[qwen4]
+source_prefix = "model.language_model."
+indexer_heads = 4
+indexer_dim = 128
+ple_shards = 128
+ple_heads_per_order = 8
+ple_kernel = 4
+eos = 248044
+
+
 [meta]
 id = "qwen4-35b-a3b"
 family = "qwen4_moe"
@@ -28,8 +39,8 @@ num_v_heads = 32
 key_head_dim = 128
 value_head_dim = 128
 conv_kernel = 4
-gate_activation = "silu"
-state_dtype = "bf16"
+gate_activation = "sigmoid"
+state_dtype = "f32"
 
 [attention]
 kind = "qsa"
@@ -39,6 +50,7 @@ head_dim = 256
 qk_norm = true
 rope_theta = 10000000.0
 rope_style = "neox"
+partial_rotary_factor = 0.25
 indexer_block_size = 4
 top_k_blocks = 512
 
@@ -54,9 +66,9 @@ expert_activation = "swiglu"
 
 [ple]
 enabled = true
-inject_layer = 2
+inject_layer = 1
 ngram_orders = [2, 3]
-table_entries = 10000000
+table_entries = 160003584
 embed_dim = 2048
 table_dtype = "fp8_e4m3"
 tier_hint = "ram_or_nvme"
@@ -68,10 +80,7 @@ prefix = "mtp.{head}"
 
 [tensor_map]
 embed = "model.embed_tokens.weight"
-final_norm = "model.norm.weight"
 lm_head = "lm_head.weight"
-input_norm = "model.layers.{layer}.input_layernorm.weight"
-post_attn_norm = "model.layers.{layer}.post_attention_layernorm.weight"
 attn_q = "model.layers.{layer}.self_attn.q_proj.weight"
 attn_k = "model.layers.{layer}.self_attn.k_proj.weight"
 attn_v = "model.layers.{layer}.self_attn.v_proj.weight"
@@ -85,8 +94,6 @@ expert_down = "model.layers.{layer}.mlp.experts.{expert}.down_proj.weight"
 shared_expert_gate = "model.layers.{layer}.mlp.shared_expert.gate_proj.weight"
 shared_expert_up = "model.layers.{layer}.mlp.shared_expert.up_proj.weight"
 shared_expert_down = "model.layers.{layer}.mlp.shared_expert.down_proj.weight"
-ple_table = "model.layers.{layer}.ple.ngram_table.weight"
-ple_proj = "model.layers.{layer}.ple.proj.weight"
 
 [chat]
 template = "chatml"

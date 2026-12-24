@@ -116,10 +116,7 @@ impl GgufSource {
         let file = File::open(path)?;
         // SAFETY: Read-only mmap of an immutable GGUF file.
         let mmap = unsafe { Mmap::map(&file)? };
-        let mut cur = Cursor {
-            buf: &mmap,
-            pos: 0,
-        };
+        let mut cur = Cursor { buf: &mmap, pos: 0 };
 
         let magic = cur.read_bytes(4)?;
         if magic != GGUF_MAGIC {
@@ -259,13 +256,19 @@ impl TensorSource for GgufSource {
         &self.tensors
     }
 
-    fn read_f32(&self, name: &str) -> Result<Vec<f32>, OcpError> {
+    fn read_range(&self, name: &str, offset: usize, len: usize) -> Result<Vec<f32>, OcpError> {
         let meta = self
             .index
             .get(name)
             .ok_or_else(|| OcpError::TensorNotFound(name.to_string()))?;
-        let start = self.data_start + meta.offset;
-        let end = start + meta.byte_len;
+        if offset.checked_add(len).is_none_or(|end| end > meta.numel) {
+            return Err(OcpError::InvalidShape(name.into()));
+        }
+        let start = self.data_start + meta.offset + ggml_byte_len(meta.dtype, offset)?;
+        let end = start + ggml_byte_len(meta.dtype, len)?;
+        if end > self.data_start + meta.offset + meta.byte_len {
+            return Err(OcpError::InvalidShape(name.into()));
+        }
         if end > self.mmap.len() {
             return Err(OcpError::Gguf(format!(
                 "tensor {name} exceeds file bounds ({end} > {})",
@@ -273,7 +276,7 @@ impl TensorSource for GgufSource {
             )));
         }
         let raw = &self.mmap[start..end];
-        let mut out = vec![0.0f32; meta.numel];
+        let mut out = vec![0.0f32; len];
 
         match meta.dtype {
             SourceDtype::F32 => {
@@ -382,7 +385,10 @@ pub struct GgufWriteTensor<'a> {
 }
 
 /// Write a minimal valid GGUF v3 file with the given raw tensor payloads.
-pub fn write_gguf_v3(path: impl AsRef<Path>, tensors: &[GgufWriteTensor<'_>]) -> Result<(), OcpError> {
+pub fn write_gguf_v3(
+    path: impl AsRef<Path>,
+    tensors: &[GgufWriteTensor<'_>],
+) -> Result<(), OcpError> {
     let mut file = File::create(path)?;
     file.write_all(GGUF_MAGIC)?;
     file.write_all(&3u32.to_le_bytes())?; // version 3

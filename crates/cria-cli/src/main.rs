@@ -3,22 +3,20 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use cria_kernels::{
-    BackendKind, detect_cpu_simd_isa, dot_mxfp4_row_scalar, dot_mxfp8_row_scalar,
-    matvec_mxfp4_cpu, matvec_mxfp8_cpu, quant_scheme_for,
+    BackendKind, detect_cpu_simd_isa, dot_mxfp4_row_scalar, dot_mxfp8_row_scalar, matvec_mxfp4_cpu,
+    matvec_mxfp8_cpu, quant_scheme_for,
 };
 #[cfg(any(feature = "vulkan", feature = "cuda"))]
 use cria_kernels::{
     launch_gemv_mxfp4, launch_gemv_mxfp8, launch_grouped_moe_down_reduce_mxfp4,
     launch_grouped_moe_gate_up_swiglu_mxfp4,
 };
-use cria_ocp::{OcpBundle, PackOptions, open_source, pack_bundle, quantize_tensor};
 #[cfg(any(feature = "vulkan", feature = "cuda"))]
 use cria_ocp::dequantize_tensor;
+use cria_ocp::{OcpBundle, PackOptions, open_source, pack_bundle, quantize_tensor};
 use cria_planner::{MemoryTopology, PlanRequest, build_plan, probe_system};
 use cria_recipes::{HardwareRecipe, ModelRecipe, QuantFormat, QuantRecipe};
-use cria_runtime::{
-    ChatMessage, CriaTokenizer, Qwen4State, ReferenceEngine, top1_argmax,
-};
+use cria_runtime::{ChatMessage, CriaTokenizer, Qwen4State, ReferenceEngine, top1_argmax};
 #[cfg(any(feature = "vulkan", feature = "cuda"))]
 use cria_runtime::{GpuEngine, KvCacheFormat, SlotManager, TieredExpertConfig, kl_divergence};
 use std::path::PathBuf;
@@ -93,8 +91,12 @@ enum Commands {
         simulate_ram: Option<String>,
         #[arg(long, default_value_t = 32768)]
         context_len: usize,
-        #[arg(long, default_value_t = 4)]
+        #[arg(long, default_value_t = 1)]
         slots: usize,
+        #[arg(long, default_value_t = 256)]
+        checkpoint_mib: usize,
+        #[arg(long, default_value = "f32")]
+        kv_format: String,
         #[arg(long)]
         json: bool,
     },
@@ -122,6 +124,14 @@ enum Commands {
         /// Concurrent agent slots sharing a Radix-Tree Prefix Cache (`--slots N`).
         #[arg(long, default_value_t = 1)]
         slots: usize,
+        #[arg(long, default_value_t = 256)]
+        checkpoint_mib: usize,
+        /// ExecutionPlan JSON emitted by plan --json, indices refer to the selected backend.
+        #[arg(long)]
+        plan: Option<PathBuf>,
+        /// Additional independent raw token sequences (CSV). One sequence per flag.
+        #[arg(long)]
+        extra_tokens: Vec<String>,
         /// Cap Tier-1 VRAM routed experts per layer (enables 3-tier cache + CPU SIMD overflow).
         #[arg(long)]
         max_vram_experts: Option<usize>,
@@ -251,7 +261,11 @@ fn main() -> Result<()> {
             };
             let report = pack_bundle(source.as_ref(), &model_recipe, &quant_recipe, &output, opts)?;
             if !no_copy_tokenizer && input.is_dir() {
-                for fname in ["tokenizer.json", "tokenizer_config.json", "generation_config.json"] {
+                for fname in [
+                    "tokenizer.json",
+                    "tokenizer_config.json",
+                    "generation_config.json",
+                ] {
                     let src_f = input.join(fname);
                     if src_f.exists() {
                         std::fs::copy(&src_f, output.join(fname))?;
@@ -328,6 +342,8 @@ fn main() -> Result<()> {
             simulate_ram,
             context_len,
             slots,
+            checkpoint_mib,
+            kv_format,
             json,
         } => {
             let model_recipe = ModelRecipe::from_file(&model)?;
@@ -359,6 +375,16 @@ fn main() -> Result<()> {
             let req = PlanRequest {
                 context_len,
                 slots,
+                checkpoint_budget_bytes: checkpoint_mib
+                    .checked_mul(1 << 20)
+                    .context("checkpoint budget overflow")?,
+                int8_kv: kv_format == "int8",
+                kv_cache_dtype: match kv_format.as_str() {
+                    "f32" | "int8" => None,
+                    "fp8" => Some(QuantFormat::Fp8E4m3),
+                    "fp16" => Some(QuantFormat::Fp16),
+                    _ => bail!("invalid KV format"),
+                },
                 ..PlanRequest::default()
             };
             let plan = build_plan(
@@ -424,6 +450,9 @@ fn main() -> Result<()> {
             prompt_tokens,
             max_tokens,
             slots,
+            checkpoint_mib,
+            plan,
+            extra_tokens,
             max_vram_experts,
             max_ram_experts,
             kv_format,
@@ -481,9 +510,14 @@ fn main() -> Result<()> {
 
             let ocp = Arc::new(OcpBundle::open(&bundle)?);
             let model = ocp.manifest.model_recipe.clone();
-            let mut state = Qwen4State::new(&model);
-
+            if slots == 0 || extra_tokens.len() >= slots || prompt_ids.is_empty() {
+                bail!("require one nonempty prompt and enough slots");
+            }
             if backend == "reference" {
+                if plan.is_some() || slots != 1 || kv_format != "f32" {
+                    bail!("reference backend supports only a single f32 slot without a GPU plan");
+                }
+                let mut state = Qwen4State::new(&model);
                 let src = open_source(verify_parity.as_deref().unwrap_or(&bundle))?;
                 let eng = ReferenceEngine::from_source(model, src.as_ref())?;
                 let mut generated = Vec::new();
@@ -509,13 +543,43 @@ fn main() -> Result<()> {
 
             #[cfg(any(feature = "vulkan", feature = "cuda"))]
             {
-                let client = open_cubecl_client(&backend)?;
+                let checkpoint_bytes = checkpoint_mib
+                    .checked_mul(1 << 20)
+                    .context("checkpoint budget overflow")?;
                 let tiered_cfg = TieredExpertConfig {
                     max_vram_experts_per_layer: max_vram_experts,
                     max_ram_experts_per_layer: max_ram_experts,
                     ..TieredExpertConfig::default()
                 };
-                let eng = GpuEngine::load_single_with_config(Arc::clone(&ocp), client, tiered_cfg)?;
+                let eng = if let Some(path) = plan {
+                    let spec: cria_planner::ExecutionPlan =
+                        serde_json::from_slice(&std::fs::read(path)?)?;
+                    if spec.slots != slots
+                        || spec.kv_format != kv_format
+                        || spec.checkpoint_limit != checkpoint_bytes
+                        || prompt_ids.len().saturating_add(max_tokens) > spec.context_len
+                        || extra_tokens.iter().any(|s| {
+                            s.split(',').count().saturating_add(max_tokens) > spec.context_len
+                        })
+                    {
+                        bail!("run settings differ from the plan or exceed its context length");
+                    }
+                    GpuEngine::from_plan(
+                        Arc::clone(&ocp),
+                        &spec,
+                        |i| {
+                            open_device(&backend, i)
+                                .map_err(|e| cria_runtime::RuntimeError::Model(e.to_string()))
+                        },
+                        tiered_cfg,
+                    )?
+                } else {
+                    GpuEngine::load_single_with_config(
+                        Arc::clone(&ocp),
+                        open_cubecl_client(&backend)?,
+                        tiered_cfg,
+                    )?
+                };
                 println!(
                     "Loaded {} on backend={backend} | stages={} | gpu_ple_bytes={} | prompt_tokens={}",
                     model.meta.id,
@@ -524,36 +588,70 @@ fn main() -> Result<()> {
                     prompt_ids.len()
                 );
 
-                if slots > 1 {
-                    let fmt = KvCacheFormat::from_cli(&kv_format)?;
-                    let max_pages = (prompt_ids.len() + max_tokens + 64) * slots;
-                    let mut mgr = SlotManager::new(&eng, slots, 16, max_pages, fmt, 1);
-                    for s in 0..slots {
-                        let mut sp = prompt_ids.clone();
-                        if s > 0 {
-                            sp.push((1000 + s) as u32);
-                        }
-                        mgr.submit_prompt(sp, max_tokens, None, eos_ids.clone())?;
+                let fmt = KvCacheFormat::from_cli(&kv_format)?;
+                if slots > 1 || fmt != KvCacheFormat::F32Exact {
+                    let mut prompts = vec![prompt_ids.clone()];
+                    for csv in extra_tokens {
+                        prompts.push(
+                            csv.split(',')
+                                .map(|s| s.trim().parse::<u32>())
+                                .collect::<Result<Vec<_>, _>>()?,
+                        );
+                    }
+                    let layers = (0..model.dimensions.num_layers)
+                        .filter(|&l| {
+                            model.layer_pattern.kind_at(l) != cria_recipes::LayerKind::DeltaNetMoe
+                        })
+                        .count();
+                    let max_pages = prompts
+                        .iter()
+                        .try_fold(0usize, |sum, p| {
+                            sum.checked_add(
+                                p.len()
+                                    .checked_add(max_tokens)?
+                                    .div_ceil(16)
+                                    .checked_mul(layers)?,
+                            )
+                        })
+                        .context("page capacity overflow")?;
+                    let mut mgr = SlotManager::with_budget(
+                        &eng,
+                        slots,
+                        16,
+                        max_pages,
+                        fmt,
+                        1,
+                        checkpoint_bytes,
+                    );
+                    for ids in prompts {
+                        mgr.submit_prompt(ids, max_tokens, None, eos_ids.clone())?;
                     }
                     let t0 = Instant::now();
                     let outs = mgr.run_to_completion(&eng)?;
                     let elapsed = t0.elapsed().as_secs_f64().max(1e-9);
                     let m = mgr.metrics();
                     println!(
-                        "Multi-slot ({slots} slots, kv={kv_format}) done in {:.2}s | reuse={:.1}% (warm={:.1}%) | prefill_reduction={:.2}x | pages_alloc={} shared={}",
+                        "Paged decode (capacity={slots}, kv={kv_format}) done in {:.2}s | reuse={:.1}% (warm={:.1}%) | prefill_reduction={:.2}x | pages_alloc={} peak_shared={}",
                         elapsed,
                         m.kv_reuse_ratio * 100.0,
                         m.warm_kv_reuse_ratio * 100.0,
                         m.prefill_compute_reduction,
                         m.pages_allocated,
-                        m.pages_shared
+                        m.peak_pages_shared
                     );
-                    if let Some(ref tok) = tok_opt
-                        && let Some(first) = outs.first()
-                    {
-                        println!("Slot 0 output: {}", tok.decode(&first.generated_tokens, true)?);
+                    for out in outs {
+                        if let Some(tok) = &tok_opt {
+                            println!(
+                                "Slot {} output: {}",
+                                out.slot_id,
+                                tok.decode(&out.generated_tokens, true)?
+                            );
+                        } else {
+                            println!("Slot {} tokens: {:?}", out.slot_id, out.generated_tokens);
+                        }
                     }
                 } else {
+                    let mut state = Qwen4State::new(&model);
                     let t_prefill = Instant::now();
                     let mut last_logits = Vec::new();
                     for &tok in &prompt_ids {
@@ -627,8 +725,21 @@ fn main() -> Result<()> {
             }
             #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
             {
-                let _ = (ocp, state, max_tokens, slots, max_vram_experts, max_ram_experts, kv_format, verify_parity, eos_ids);
-                bail!("rebuild cria-cli with `--features vulkan` or `--features cuda` to run on GPU");
+                let _ = (
+                    plan,
+                    checkpoint_mib,
+                    ocp,
+                    max_tokens,
+                    slots,
+                    max_vram_experts,
+                    max_ram_experts,
+                    kv_format,
+                    verify_parity,
+                    eos_ids,
+                );
+                bail!(
+                    "rebuild cria-cli with `--features vulkan` or `--features cuda` to run on GPU"
+                );
             }
         }
         Commands::Bench {
@@ -658,7 +769,9 @@ fn main() -> Result<()> {
             #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
             {
                 let _ = (backend, m, k, iters, warmup);
-                bail!("rebuild cria-cli with `--features vulkan` or `--features cuda` to run GPU benchmarks");
+                bail!(
+                    "rebuild cria-cli with `--features vulkan` or `--features cuda` to run GPU benchmarks"
+                );
             }
         }
     }
@@ -756,16 +869,24 @@ fn bench_pack(m: usize, k: usize, iters: usize) -> Result<()> {
 
 #[cfg(any(feature = "vulkan", feature = "cuda"))]
 fn open_cubecl_client(backend: &str) -> Result<cubecl::client::Client> {
+    open_device(backend, 0)
+}
+
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
+fn open_device(backend: &str, index: usize) -> Result<cubecl::client::Client> {
     match backend {
         #[cfg(feature = "vulkan")]
         "vulkan" => Ok(cubecl::Device::Wgpu(
-            cubecl::device::WgpuDevice::new(cubecl::device::WgpuDeviceKind::DiscreteGpu(0))
+            cubecl::device::WgpuDevice::new(cubecl::device::WgpuDeviceKind::DiscreteGpu(index))
                 .on(cubecl::device::WgpuBackend::Vulkan),
         )
         .client()),
         #[cfg(feature = "cuda")]
-        "cuda" => Ok(cubecl::Device::Cuda(cubecl::device::CudaDevice::new(0)).client()),
-        other => bail!("backend '{other}' is not enabled in this build (compiled: {:?})", compiled_backends()),
+        "cuda" => Ok(cubecl::Device::Cuda(cubecl::device::CudaDevice::new(index)).client()),
+        other => bail!(
+            "backend '{other}' is not enabled in this build (compiled: {:?})",
+            compiled_backends()
+        ),
     }
 }
 
@@ -788,7 +909,9 @@ fn bench_gpu_gemv(
     // Synthesize random-like weights and quantize using cria-ocp
     let mut w_f32 = vec![0.0f32; m * k];
     for (i, slot) in w_f32.iter_mut().enumerate() {
-        let h = (i as u64).wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let h = (i as u64)
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         *slot = (((h >> 40) as f32) / (1u64 << 24) as f32 - 0.5) * 1.2;
     }
     let qt = quantize_tensor(&w_f32, &[m, k], fmt)?;
@@ -1095,11 +1218,20 @@ fn mb(bytes: u64) -> f64 {
 
 fn parse_bytes(s: &str) -> Result<u64> {
     let lower = s.to_ascii_lowercase();
-    let (num_str, mult) = if let Some(n) = lower.strip_suffix("gib").or_else(|| lower.strip_suffix('g')) {
+    let (num_str, mult) = if let Some(n) = lower
+        .strip_suffix("gib")
+        .or_else(|| lower.strip_suffix('g'))
+    {
         (n, 1024u64 * 1024 * 1024)
-    } else if let Some(n) = lower.strip_suffix("mib").or_else(|| lower.strip_suffix('m')) {
+    } else if let Some(n) = lower
+        .strip_suffix("mib")
+        .or_else(|| lower.strip_suffix('m'))
+    {
         (n, 1024u64 * 1024)
-    } else if let Some(n) = lower.strip_suffix("kib").or_else(|| lower.strip_suffix('k')) {
+    } else if let Some(n) = lower
+        .strip_suffix("kib")
+        .or_else(|| lower.strip_suffix('k'))
+    {
         (n, 1024u64)
     } else {
         (lower.as_str(), 1u64)

@@ -158,7 +158,11 @@ pub fn launch_grouped_moe_down_reduce_mxfp4(
     moe_inter: usize,
     top_k: usize,
 ) {
-    assert_eq!(moe_inter % 32, 0, "grouped MoE down requires moe_inter % 32 == 0");
+    assert_eq!(
+        moe_inter % 32,
+        0,
+        "grouped MoE down requires moe_inter % 32 == 0"
+    );
     let cube_dim = CubeDim::new_2d(32, 4);
     let cube_count = CubeCount::Static((hidden as u32).div_ceil(4), 1, 1);
     let w_vec_len = num_experts * hidden * (moe_inter / 32);
@@ -218,6 +222,89 @@ pub fn launch_silu_mul(client: &Client, gate: Handle, up: Handle, out: Handle, n
             BufferArg::from_raw_parts(up, n),
             BufferArg::from_raw_parts(out, n),
             n as u32,
+        );
+    }
+}
+
+/// Launch grouped MoE gate+up+SwiGLU in NVFP4 (1 dispatch for all `top_k` active experts).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_grouped_moe_gate_up_swiglu_nvfp4(
+    client: &Client,
+    x: Handle,
+    expert_ids: Handle,
+    gate_data: Handle,
+    gate_scales: Handle,
+    up_data: Handle,
+    up_scales: Handle,
+    out: Handle,
+    num_experts: usize,
+    moe_inter: usize,
+    k: usize,
+    top_k: usize,
+) {
+    assert_eq!(k % 16, 0, "grouped MoE requires K % 16 == 0");
+    let cube_dim = CubeDim::new_2d(32, 4);
+    let cube_count = CubeCount::Static((moe_inter as u32).div_ceil(4), top_k as u32, 1);
+    let w_vec_len = num_experts * moe_inter * (k / 16);
+    let s_words = num_experts + (num_experts * moe_inter * (k / 16)).div_ceil(4);
+
+    unsafe {
+        moe::grouped_moe_gate_up_swiglu_nvfp4_kernel::launch_unchecked(
+            client,
+            cube_count,
+            cube_dim,
+            BufferArg::from_raw_parts(x, k / 4),
+            BufferArg::from_raw_parts(expert_ids, top_k),
+            BufferArg::from_raw_parts(gate_data, w_vec_len),
+            BufferArg::from_raw_parts(gate_scales, s_words),
+            BufferArg::from_raw_parts(up_data, w_vec_len),
+            BufferArg::from_raw_parts(up_scales, s_words),
+            BufferArg::from_raw_parts(out, top_k * moe_inter),
+            moe_inter as u32,
+            k as u32,
+        );
+    }
+}
+
+/// Launch grouped MoE down projection + weighted reduction in NVFP4 (1 dispatch for all `top_k` active experts).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_grouped_moe_down_reduce_nvfp4(
+    client: &Client,
+    hidden_act: Handle,
+    expert_ids: Handle,
+    expert_weights: Handle,
+    down_data: Handle,
+    down_scales: Handle,
+    out: Handle,
+    num_experts: usize,
+    hidden: usize,
+    moe_inter: usize,
+    top_k: usize,
+) {
+    assert_eq!(
+        moe_inter % 16,
+        0,
+        "grouped MoE down requires moe_inter % 16 == 0"
+    );
+    let cube_dim = CubeDim::new_2d(32, 4);
+    let cube_count = CubeCount::Static((hidden as u32).div_ceil(4), 1, 1);
+    let w_vec_len = num_experts * hidden * (moe_inter / 16);
+    let s_words = num_experts + (num_experts * hidden * (moe_inter / 16)).div_ceil(4);
+
+    unsafe {
+        moe::grouped_moe_down_reduce_nvfp4_kernel::launch_unchecked(
+            client,
+            cube_count,
+            cube_dim,
+            BufferArg::from_raw_parts(hidden_act, top_k * (moe_inter / 4)),
+            BufferArg::from_raw_parts(expert_ids, top_k),
+            BufferArg::from_raw_parts(expert_weights, top_k),
+            BufferArg::from_raw_parts(down_data, w_vec_len),
+            BufferArg::from_raw_parts(down_scales, s_words),
+            BufferArg::from_raw_parts(out, hidden),
+            hidden as u32,
+            moe_inter as u32,
+            top_k as u32,
         );
     }
 }

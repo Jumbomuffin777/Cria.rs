@@ -1,11 +1,11 @@
 //! Exact pure-Rust `f32` reference forward pass for `Qwen4` parity oracle testing.
 
+use crate::RuntimeError;
 use crate::math::{
     gated_deltanet_step, gated_multi_branch_mix, gated_multi_branch_update, matvec_f32,
     qsa_attention_step, rmsnorm, sigmoid, silu, top_k_softmax,
 };
 use crate::state::{LayerState, Qwen4State};
-use crate::RuntimeError;
 use cria_ocp::TensorSource;
 use cria_recipes::{LayerKind, ModelRecipe, ResidualKind};
 use std::collections::HashMap;
@@ -16,7 +16,13 @@ pub struct ReferenceEngine {
 }
 
 impl ReferenceEngine {
-    pub fn from_source(model: ModelRecipe, source: &dyn TensorSource) -> Result<Self, RuntimeError> {
+    pub fn from_source(
+        model: ModelRecipe,
+        source: &dyn TensorSource,
+    ) -> Result<Self, RuntimeError> {
+        if model.qwen4.is_some() {
+            return Err(RuntimeError::Model("Qwen4 requires the packed engine. Use independent Transformers logits as reference".into()));
+        }
         let mut weights = HashMap::with_capacity(source.tensors().len());
         for t in source.tensors() {
             weights.insert(t.name.clone(), source.read_f32(&t.name)?);
@@ -47,8 +53,8 @@ impl ReferenceEngine {
         let inv_n = 1.0f32 / (orders.len() as f32);
         for &order in orders {
             let start = recent_tokens.len().saturating_sub(order);
-            let idx = cria_kernels::MmapPleTable::hash_ngram(&recent_tokens[start..], entries)
-                as usize;
+            let idx =
+                cria_kernels::MmapPleTable::hash_ngram(&recent_tokens[start..], entries) as usize;
             let row = &table[idx * embed_dim..(idx + 1) * embed_dim];
             for (d, &v) in out.iter_mut().zip(row.iter()) {
                 *d += v * inv_n;
@@ -58,7 +64,11 @@ impl ReferenceEngine {
     }
 
     /// Run a single token step, mutating `state`, and return `logits` `[vocab_size]`.
-    pub fn forward_token(&self, token_id: u32, state: &mut Qwen4State) -> Result<Vec<f32>, RuntimeError> {
+    pub fn forward_token(
+        &self,
+        token_id: u32,
+        state: &mut Qwen4State,
+    ) -> Result<Vec<f32>, RuntimeError> {
         let h = self.model.dimensions.hidden_size;
         let v = self.model.dimensions.vocab_size;
         let eps = self.model.dimensions.rms_norm_eps as f32;
@@ -68,9 +78,12 @@ impl ReferenceEngine {
             1
         };
 
-        state.recent_tokens.push(token_id);
+        crate::state::remember(&mut state.recent_tokens, token_id, &self.model);
 
-        let embed = self.w(&self.model.tensor_name("embed", "model.embed_tokens.weight", None, None))?;
+        let embed =
+            self.w(&self
+                .model
+                .tensor_name("embed", "model.embed_tokens.weight", None, None))?;
         let tok_idx = (token_id as usize) % v;
         let tok_emb = &embed[tok_idx * h..(tok_idx + 1) * h];
 
@@ -120,9 +133,15 @@ impl ReferenceEngine {
             // Read input vector (4-branch gated residual mixer or single stream)
             let (attn_in_raw, res_mix) = if branches > 1 {
                 let r = self.model.residual.bottleneck_rank;
-                let down_w = self.w(&format!("model.layers.{layer}.gated_residual.proj_down.weight"))?;
-                let up_w = self.w(&format!("model.layers.{layer}.gated_residual.proj_up.weight"))?;
-                let bn_w = self.w(&format!("model.layers.{layer}.gated_residual.branch_norm.weight"))?;
+                let down_w = self.w(&format!(
+                    "model.layers.{layer}.gated_residual.proj_down.weight"
+                ))?;
+                let up_w = self.w(&format!(
+                    "model.layers.{layer}.gated_residual.proj_up.weight"
+                ))?;
+                let bn_w = self.w(&format!(
+                    "model.layers.{layer}.gated_residual.branch_norm.weight"
+                ))?;
                 let mut down_out = vec![0.0f32; r];
                 matvec_f32(down_w, &streams, r, branches * h, &mut down_out);
                 let (mixed, mix) =
@@ -146,43 +165,53 @@ impl ReferenceEngine {
             let attn_delta = match kind {
                 LayerKind::DeltaNetMoe => {
                     let lin = self.model.linear_attention.as_ref().expect("validated");
-                    let qkv_dim =
-                        2 * lin.num_k_heads * lin.key_head_dim + lin.num_v_heads * lin.value_head_dim;
+                    let qkv_dim = 2 * lin.num_k_heads * lin.key_head_dim
+                        + lin.num_v_heads * lin.value_head_dim;
                     let v_dim = lin.num_v_heads * lin.value_head_dim;
                     let mut qkv = vec![0.0f32; qkv_dim];
                     let mut z = vec![0.0f32; v_dim];
                     let mut a = vec![0.0f32; lin.num_v_heads];
                     let mut b = vec![0.0f32; lin.num_v_heads];
                     matvec_f32(
-                        self.w(&format!("model.layers.{layer}.linear_attn.in_proj_qkv.weight"))?,
+                        self.w(&format!(
+                            "model.layers.{layer}.linear_attn.in_proj_qkv.weight"
+                        ))?,
                         &x_norm,
                         qkv_dim,
                         h,
                         &mut qkv,
                     );
                     matvec_f32(
-                        self.w(&format!("model.layers.{layer}.linear_attn.in_proj_z.weight"))?,
+                        self.w(&format!(
+                            "model.layers.{layer}.linear_attn.in_proj_z.weight"
+                        ))?,
                         &x_norm,
                         v_dim,
                         h,
                         &mut z,
                     );
                     matvec_f32(
-                        self.w(&format!("model.layers.{layer}.linear_attn.in_proj_a.weight"))?,
+                        self.w(&format!(
+                            "model.layers.{layer}.linear_attn.in_proj_a.weight"
+                        ))?,
                         &x_norm,
                         lin.num_v_heads,
                         h,
                         &mut a,
                     );
                     matvec_f32(
-                        self.w(&format!("model.layers.{layer}.linear_attn.in_proj_b.weight"))?,
+                        self.w(&format!(
+                            "model.layers.{layer}.linear_attn.in_proj_b.weight"
+                        ))?,
                         &x_norm,
                         lin.num_v_heads,
                         h,
                         &mut b,
                     );
-                    let conv_w = self.w(&format!("model.layers.{layer}.linear_attn.conv1d.weight"))?;
-                    let norm_w = self.w(&format!("model.layers.{layer}.linear_attn.norm.weight"))?;
+                    let conv_w =
+                        self.w(&format!("model.layers.{layer}.linear_attn.conv1d.weight"))?;
+                    let norm_w =
+                        self.w(&format!("model.layers.{layer}.linear_attn.norm.weight"))?;
                     let LayerState::DeltaNet(ref mut ls) = state.layers[layer] else {
                         return Err(RuntimeError::Model("layer state mismatch".into()));
                     };
@@ -315,11 +344,8 @@ impl ReferenceEngine {
                     h,
                     &mut router_logits,
                 );
-                let (exp_ids, exp_weights) = top_k_softmax(
-                    &router_logits,
-                    moe.num_experts_per_tok,
-                    moe.norm_topk_prob,
-                );
+                let (exp_ids, exp_weights) =
+                    top_k_softmax(&router_logits, moe.num_experts_per_tok, moe.norm_topk_prob);
 
                 let mi = moe.moe_intermediate_size;
                 let mut delta = vec![0.0f32; h];
@@ -401,7 +427,9 @@ impl ReferenceEngine {
                     );
                     let mut sgate = [0.0f32; 1];
                     matvec_f32(
-                        self.w(&format!("model.layers.{layer}.mlp.shared_expert_gate.weight"))?,
+                        self.w(&format!(
+                            "model.layers.{layer}.mlp.shared_expert_gate.weight"
+                        ))?,
                         &moe_in,
                         1,
                         h,
@@ -467,14 +495,19 @@ impl ReferenceEngine {
                 final_in[i] += streams[b * h + i] * inv_b;
             }
         }
-        let final_norm_w = self.w(&self.model.tensor_name("final_norm", "model.norm.weight", None, None))?;
+        let final_norm_w =
+            self.w(&self
+                .model
+                .tensor_name("final_norm", "model.norm.weight", None, None))?;
         let mut normed = vec![0.0f32; h];
         rmsnorm(&final_in, final_norm_w, eps, &mut normed);
 
         let lm_head_name = if self.model.dimensions.tie_word_embeddings {
-            self.model.tensor_name("embed", "model.embed_tokens.weight", None, None)
+            self.model
+                .tensor_name("embed", "model.embed_tokens.weight", None, None)
         } else {
-            self.model.tensor_name("lm_head", "lm_head.weight", None, None)
+            self.model
+                .tensor_name("lm_head", "lm_head.weight", None, None)
         };
         let mut logits = vec![0.0f32; v];
         matvec_f32(self.w(&lm_head_name)?, &normed, v, h, &mut logits);

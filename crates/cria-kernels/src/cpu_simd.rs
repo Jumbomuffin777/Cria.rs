@@ -41,8 +41,7 @@ pub fn detect_cpu_simd_isa() -> CpuSimdIsa {
         {
             return CpuSimdIsa::Avx512;
         }
-        if std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma")
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
         {
             return CpuSimdIsa::Avx2Fma;
         }
@@ -73,8 +72,8 @@ const E4M3_F32_LUT: [f32; 256] = {
             let mag = (mant as f32) * (1.0 / 512.0);
             if sign != 0 { -mag } else { mag }
         } else {
-            let mag = (1.0 + (mant as f32) / 8.0)
-                * f32::from_bits(((exp as i32 - 7 + 127) as u32) << 23);
+            let mag =
+                (1.0 + (mant as f32) / 8.0) * f32::from_bits(((exp as i32 - 7 + 127) as u32) << 23);
             if sign != 0 { -mag } else { mag }
         };
         lut[i] = val;
@@ -280,14 +279,46 @@ unsafe fn dot_mxfp4_row_neon(row_data: &[u8], row_scales: &[u8], x: &[f32]) -> f
 
             let xp = x.as_ptr().add(b * 32);
             let mut blk = vdupq_n_f32(0.0);
-            blk = vfmaq_f32(blk, vcvtq_f32_s32(vmovl_s16(vget_low_s16(w0_lo))), vld1q_f32(xp));
-            blk = vfmaq_f32(blk, vcvtq_f32_s32(vmovl_s16(vget_high_s16(w0_lo))), vld1q_f32(xp.add(4)));
-            blk = vfmaq_f32(blk, vcvtq_f32_s32(vmovl_s16(vget_low_s16(w0_hi))), vld1q_f32(xp.add(8)));
-            blk = vfmaq_f32(blk, vcvtq_f32_s32(vmovl_s16(vget_high_s16(w0_hi))), vld1q_f32(xp.add(12)));
-            blk = vfmaq_f32(blk, vcvtq_f32_s32(vmovl_s16(vget_low_s16(w1_lo))), vld1q_f32(xp.add(16)));
-            blk = vfmaq_f32(blk, vcvtq_f32_s32(vmovl_s16(vget_high_s16(w1_lo))), vld1q_f32(xp.add(20)));
-            blk = vfmaq_f32(blk, vcvtq_f32_s32(vmovl_s16(vget_low_s16(w1_hi))), vld1q_f32(xp.add(24)));
-            blk = vfmaq_f32(blk, vcvtq_f32_s32(vmovl_s16(vget_high_s16(w1_hi))), vld1q_f32(xp.add(28)));
+            blk = vfmaq_f32(
+                blk,
+                vcvtq_f32_s32(vmovl_s16(vget_low_s16(w0_lo))),
+                vld1q_f32(xp),
+            );
+            blk = vfmaq_f32(
+                blk,
+                vcvtq_f32_s32(vmovl_s16(vget_high_s16(w0_lo))),
+                vld1q_f32(xp.add(4)),
+            );
+            blk = vfmaq_f32(
+                blk,
+                vcvtq_f32_s32(vmovl_s16(vget_low_s16(w0_hi))),
+                vld1q_f32(xp.add(8)),
+            );
+            blk = vfmaq_f32(
+                blk,
+                vcvtq_f32_s32(vmovl_s16(vget_high_s16(w0_hi))),
+                vld1q_f32(xp.add(12)),
+            );
+            blk = vfmaq_f32(
+                blk,
+                vcvtq_f32_s32(vmovl_s16(vget_low_s16(w1_lo))),
+                vld1q_f32(xp.add(16)),
+            );
+            blk = vfmaq_f32(
+                blk,
+                vcvtq_f32_s32(vmovl_s16(vget_high_s16(w1_lo))),
+                vld1q_f32(xp.add(20)),
+            );
+            blk = vfmaq_f32(
+                blk,
+                vcvtq_f32_s32(vmovl_s16(vget_low_s16(w1_hi))),
+                vld1q_f32(xp.add(24)),
+            );
+            blk = vfmaq_f32(
+                blk,
+                vcvtq_f32_s32(vmovl_s16(vget_high_s16(w1_hi))),
+                vld1q_f32(xp.add(28)),
+            );
 
             acc = vfmaq_f32(acc, blk, vdupq_n_f32(0.5 * ue8m0_to_f32(scale_byte)));
         }
@@ -506,6 +537,110 @@ pub fn cpu_moe_expert_ffn_mxfp4(
     }
 }
 
+/// Row-major NVFP4 projection. Each 16 weights share one E4M3 block scale.
+#[derive(Clone, Copy)]
+pub struct NvMatrix<'a> {
+    pub data: &'a [u8],
+    pub scales: &'a [u8],
+    pub tensor_scale: f32,
+}
+
+impl NvMatrix<'_> {
+    pub fn dot(&self, row: usize, x: &[f32]) -> f32 {
+        assert!(x.len().is_multiple_of(16));
+        let blocks = x.len() / 16;
+        let scales = &self.scales[row * blocks..(row + 1) * blocks];
+        let data = &self.data[row * blocks * 8..(row + 1) * blocks * 8];
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: CPU capabilities and complete 8-byte/16-float blocks checked above.
+            return unsafe { nv_dot_avx2(data, scales, x) } * self.tensor_scale;
+        }
+        let mut sum = 0.0;
+        for (b, &scale) in scales.iter().enumerate() {
+            let mut dot = 0.0;
+            for i in 0..16 {
+                dot += e2m1_to_f32(data[8 * b + i / 2] >> ((i % 2) * 4)) * x[16 * b + i];
+            }
+            sum += dot * e4m3_to_f32(scale);
+        }
+        sum * self.tensor_scale
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn nv_dot_avx2(data: &[u8], scales: &[u8], x: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    unsafe {
+        let lut = _mm_loadu_si128(E2M1_X2_I8.as_ptr().cast());
+        let mask = _mm_set1_epi8(15);
+        let mut acc = _mm256_setzero_ps();
+        for (b, &s) in scales.iter().enumerate() {
+            let raw = _mm_loadl_epi64(data.as_ptr().add(8 * b).cast());
+            let n = _mm_and_si128(_mm_unpacklo_epi8(raw, _mm_srli_epi16::<4>(raw)), mask);
+            let w = _mm_shuffle_epi8(lut, n);
+            let lo = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(w));
+            let hi = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(w)));
+            let xp = x.as_ptr().add(b * 16);
+            let dot = _mm256_fmadd_ps(
+                lo,
+                _mm256_loadu_ps(xp),
+                _mm256_mul_ps(hi, _mm256_loadu_ps(xp.add(8))),
+            );
+            acc = _mm256_fmadd_ps(dot, _mm256_set1_ps(e4m3_to_f32(s) * 0.5), acc);
+        }
+        hsum256_ps(acc)
+    }
+}
+
+pub fn cpu_moe_expert_ffn_nvfp4(
+    x: &[f32],
+    [gate, up, down]: [NvMatrix<'_>; 3],
+    inter: usize,
+    weight: f32,
+    out: &mut [f32],
+) {
+    let act: Vec<_> = (0..inter)
+        .into_par_iter()
+        .map(|r| {
+            let g = gate.dot(r, x);
+            (g / (1.0 + (-g).exp())) * up.dot(r, x)
+        })
+        .collect();
+    out.par_iter_mut()
+        .enumerate()
+        .for_each(|(r, y)| *y += weight * down.dot(r, &act));
+}
+
+#[test]
+fn nvfp4_dot_matches_two_level_dequantization() {
+    let w: Vec<_> = (0..240)
+        .map(|i| (i as f32 * 0.71).cos() * (1 + i / 16) as f32)
+        .collect();
+    let x: Vec<_> = (0..48).map(|i| (i as f32 * 0.11).sin()).collect();
+    let q = cria_ocp::quantize_tensor(&w, &[5, 48], cria_recipes::QuantFormat::Nvfp4E2m1).unwrap();
+    let dq = cria_ocp::dequantize_tensor(
+        &q.data,
+        &q.scales,
+        q.tensor_scale,
+        &q.logical_shape,
+        &q.padded_shape,
+        q.format,
+    )
+    .unwrap();
+    let m = NvMatrix {
+        data: &q.data,
+        scales: &q.scales,
+        tensor_scale: q.tensor_scale.unwrap(),
+    };
+    for (i, row) in dq.as_chunks::<48>().0.iter().enumerate() {
+        let expected: f32 = row.iter().zip(&x).map(|(a, b)| a * b).sum();
+        assert!((expected - m.dot(i, &x)).abs() < 1e-4);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -576,9 +711,24 @@ mod tests {
     #[test]
     fn cpu_moe_expert_ffn_matches_dequant_f32() {
         let (hidden, moe_inter) = (128usize, 64usize);
-        let g = quantize_tensor(&synth(10, moe_inter * hidden), &[moe_inter, hidden], QuantFormat::Mxfp4E2m1).unwrap();
-        let u = quantize_tensor(&synth(20, moe_inter * hidden), &[moe_inter, hidden], QuantFormat::Mxfp4E2m1).unwrap();
-        let d = quantize_tensor(&synth(30, hidden * moe_inter), &[hidden, moe_inter], QuantFormat::Mxfp4E2m1).unwrap();
+        let g = quantize_tensor(
+            &synth(10, moe_inter * hidden),
+            &[moe_inter, hidden],
+            QuantFormat::Mxfp4E2m1,
+        )
+        .unwrap();
+        let u = quantize_tensor(
+            &synth(20, moe_inter * hidden),
+            &[moe_inter, hidden],
+            QuantFormat::Mxfp4E2m1,
+        )
+        .unwrap();
+        let d = quantize_tensor(
+            &synth(30, hidden * moe_inter),
+            &[hidden, moe_inter],
+            QuantFormat::Mxfp4E2m1,
+        )
+        .unwrap();
         let x = synth(40, hidden);
         let weight = 0.37f32;
 
@@ -588,9 +738,33 @@ mod tests {
             weight, &mut got,
         );
 
-        let gd = dequantize_tensor(&g.data, &g.scales, None, &[moe_inter, hidden], &g.padded_shape, QuantFormat::Mxfp4E2m1).unwrap();
-        let ud = dequantize_tensor(&u.data, &u.scales, None, &[moe_inter, hidden], &u.padded_shape, QuantFormat::Mxfp4E2m1).unwrap();
-        let dd = dequantize_tensor(&d.data, &d.scales, None, &[hidden, moe_inter], &d.padded_shape, QuantFormat::Mxfp4E2m1).unwrap();
+        let gd = dequantize_tensor(
+            &g.data,
+            &g.scales,
+            None,
+            &[moe_inter, hidden],
+            &g.padded_shape,
+            QuantFormat::Mxfp4E2m1,
+        )
+        .unwrap();
+        let ud = dequantize_tensor(
+            &u.data,
+            &u.scales,
+            None,
+            &[moe_inter, hidden],
+            &u.padded_shape,
+            QuantFormat::Mxfp4E2m1,
+        )
+        .unwrap();
+        let dd = dequantize_tensor(
+            &d.data,
+            &d.scales,
+            None,
+            &[hidden, moe_inter],
+            &d.padded_shape,
+            QuantFormat::Mxfp4E2m1,
+        )
+        .unwrap();
         let mut act = vec![0.0f32; moe_inter];
         for r in 0..moe_inter {
             let mut gv = 0.0f32;

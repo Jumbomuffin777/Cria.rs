@@ -12,9 +12,9 @@ use cria_kernels::{
     cpu_moe_expert_ffn_mxfp4, detect_cpu_simd_isa, dot_mxfp4_row_scalar, dot_mxfp8_row_scalar,
     matvec_mxfp4_cpu, matvec_mxfp8_cpu,
 };
-use cria_ocp::{dequantize_tensor, quantize_tensor};
 #[cfg(any(feature = "vulkan", feature = "cuda"))]
 use cria_ocp::{OcpBundle, PackOptions, open_source, pack_bundle};
+use cria_ocp::{dequantize_tensor, quantize_tensor};
 use cria_recipes::QuantFormat;
 #[cfg(any(feature = "vulkan", feature = "cuda"))]
 use cria_recipes::{ModelRecipe, QuantRecipe};
@@ -36,9 +36,7 @@ use tempfile::TempDir;
 
 #[cfg(any(feature = "vulkan", feature = "cuda"))]
 fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..")
 }
 
 #[cfg(any(feature = "vulkan", feature = "cuda"))]
@@ -53,10 +51,27 @@ fn synthetic_values(seed: usize, len: usize) -> Vec<f32> {
 
 #[cfg(any(feature = "vulkan", feature = "cuda"))]
 fn build_tiny_qwen4_bundle(tmp: &TempDir) -> (ModelRecipe, Arc<OcpBundle>) {
+    build_with_quant(tmp, "mxfp4")
+}
+
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
+fn build_with_quant(tmp: &TempDir, quant_name: &str) -> (ModelRecipe, Arc<OcpBundle>) {
     let root = repo_root();
-    let model = ModelRecipe::from_file(root.join("recipes/models/qwen4-tiny-fixture.toml")).unwrap();
-    let quant =
-        QuantRecipe::from_file(root.join("recipes/quants/mxfp4-moe-mxfp8-attn.toml")).unwrap();
+    let model =
+        ModelRecipe::from_file(root.join("recipes/models/qwen4-tiny-fixture.toml")).unwrap();
+    build_model(tmp, model, quant_name)
+}
+
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
+fn build_model(
+    tmp: &TempDir,
+    model: ModelRecipe,
+    quant_name: &str,
+) -> (ModelRecipe, Arc<OcpBundle>) {
+    let quant = QuantRecipe::from_file(
+        repo_root().join(format!("recipes/quants/{quant_name}-moe-mxfp8-attn.toml")),
+    )
+    .unwrap();
     let st_path = tmp.path().join("model.safetensors");
     let specs = model.expected_tensor_specs();
     let mut raw_bytes: Vec<(String, Vec<usize>, Vec<u8>)> = Vec::with_capacity(specs.len());
@@ -77,12 +92,37 @@ fn build_tiny_qwen4_bundle(tmp: &TempDir) -> (ModelRecipe, Arc<OcpBundle>) {
         let bytes = bytemuck::cast_slice(&bf16_vals).to_vec();
         raw_bytes.push((spec.name.clone(), spec.shape.clone(), bytes));
     }
+    if model.qwen4.is_some() {
+        for (k, v) in [
+            ("layer_multipliers", vec![7i64, 13, 29]),
+            ("ngram_heads_offsets", vec![0, 256, 512, 768]),
+            ("ngram_heads_vocab_sizes", vec![251; 4]),
+        ] {
+            raw_bytes.push((
+                format!("model.layers.0.ple.ple_embedding.{k}"),
+                vec![v.len()],
+                bytemuck::cast_slice(&v).to_vec(),
+            ));
+        }
+    }
     let views: Vec<(&str, TensorView<'_>)> = raw_bytes
         .iter()
         .map(|(name, shape, bytes)| {
             (
                 name.as_str(),
-                TensorView::new(Dtype::BF16, shape.clone(), bytes).unwrap(),
+                TensorView::new(
+                    if name.ends_with(".weight")
+                        || name.ends_with("A_log")
+                        || name.ends_with("dt_bias")
+                    {
+                        Dtype::BF16
+                    } else {
+                        Dtype::I64
+                    },
+                    shape.clone(),
+                    bytes,
+                )
+                .unwrap(),
             )
         })
         .collect();
@@ -90,7 +130,14 @@ fn build_tiny_qwen4_bundle(tmp: &TempDir) -> (ModelRecipe, Arc<OcpBundle>) {
 
     let bundle_dir = tmp.path().join("qwen4.cria");
     let src = open_source(&st_path).unwrap();
-    pack_bundle(src.as_ref(), &model, &quant, &bundle_dir, PackOptions::default()).unwrap();
+    pack_bundle(
+        src.as_ref(),
+        &model,
+        &quant,
+        &bundle_dir,
+        PackOptions::default(),
+    )
+    .unwrap();
     (model, Arc::new(OcpBundle::open(&bundle_dir).unwrap()))
 }
 
@@ -138,19 +185,25 @@ fn cpu_simd_mxfp4_and_mxfp8_exact_parity() {
     // Full CPU MoE expert FFN
     let (h, mi) = (128usize, 64usize);
     let gw = quantize_tensor(
-        &(0..mi * h).map(|i| ((i as f32) * 0.03).sin()).collect::<Vec<_>>(),
+        &(0..mi * h)
+            .map(|i| ((i as f32) * 0.03).sin())
+            .collect::<Vec<_>>(),
         &[mi, h],
         QuantFormat::Mxfp4E2m1,
     )
     .unwrap();
     let uw = quantize_tensor(
-        &(0..mi * h).map(|i| ((i as f32) * 0.05).cos()).collect::<Vec<_>>(),
+        &(0..mi * h)
+            .map(|i| ((i as f32) * 0.05).cos())
+            .collect::<Vec<_>>(),
         &[mi, h],
         QuantFormat::Mxfp4E2m1,
     )
     .unwrap();
     let dw = quantize_tensor(
-        &(0..h * mi).map(|i| ((i as f32) * 0.07).sin()).collect::<Vec<_>>(),
+        &(0..h * mi)
+            .map(|i| ((i as f32) * 0.07).sin())
+            .collect::<Vec<_>>(),
         &[h, mi],
         QuantFormat::Mxfp4E2m1,
     )
@@ -160,9 +213,33 @@ fn cpu_simd_mxfp4_and_mxfp8_exact_parity() {
     cpu_moe_expert_ffn_mxfp4(
         &xh, &gw.data, &gw.scales, &uw.data, &uw.scales, &dw.data, &dw.scales, h, mi, 0.5, &mut acc,
     );
-    let gd = dequantize_tensor(&gw.data, &gw.scales, None, &[mi, h], &gw.padded_shape, QuantFormat::Mxfp4E2m1).unwrap();
-    let ud = dequantize_tensor(&uw.data, &uw.scales, None, &[mi, h], &uw.padded_shape, QuantFormat::Mxfp4E2m1).unwrap();
-    let dd = dequantize_tensor(&dw.data, &dw.scales, None, &[h, mi], &dw.padded_shape, QuantFormat::Mxfp4E2m1).unwrap();
+    let gd = dequantize_tensor(
+        &gw.data,
+        &gw.scales,
+        None,
+        &[mi, h],
+        &gw.padded_shape,
+        QuantFormat::Mxfp4E2m1,
+    )
+    .unwrap();
+    let ud = dequantize_tensor(
+        &uw.data,
+        &uw.scales,
+        None,
+        &[mi, h],
+        &uw.padded_shape,
+        QuantFormat::Mxfp4E2m1,
+    )
+    .unwrap();
+    let dd = dequantize_tensor(
+        &dw.data,
+        &dw.scales,
+        None,
+        &[h, mi],
+        &dw.padded_shape,
+        QuantFormat::Mxfp4E2m1,
+    )
+    .unwrap();
     let act: Vec<f32> = (0..mi)
         .map(|r| {
             let g: f32 = (0..h).map(|j| gd[r * h + j] * xh[j]).sum();
@@ -187,58 +264,65 @@ fn cpu_simd_mxfp4_and_mxfp8_exact_parity() {
 #[cfg(any(feature = "vulkan", feature = "cuda"))]
 fn run_tiered_expert_test(backend_name: &str, client: cubecl::client::Client) {
     let tmp = TempDir::new().unwrap();
-    let (model, ocp) = build_tiny_qwen4_bundle(&tmp);
+    for format in ["nvfp4", "mxfp4"] {
+        let dir = TempDir::new_in(tmp.path()).unwrap();
+        let (model, ocp) = build_with_quant(&dir, format);
 
-    let full_eng = GpuEngine::load_single(Arc::clone(&ocp), client.clone()).unwrap();
-    let tiered_cfg = TieredExpertConfig {
-        max_vram_experts_per_layer: Some(2),
-        max_ram_experts_per_layer: Some(2),
-        promotion_threshold: 2,
-        prefetch_lookahead: 1,
-    };
-    let tiered_eng = GpuEngine::load_single_with_config(ocp, client, tiered_cfg).unwrap();
+        let full_eng = GpuEngine::load_single(Arc::clone(&ocp), client.clone()).unwrap();
+        let tiered_cfg = TieredExpertConfig {
+            max_vram_experts_per_layer: Some(2),
+            max_ram_experts_per_layer: Some(2),
+            promotion_threshold: 2,
+            prefetch_lookahead: 1,
+        };
+        let tiered_eng =
+            GpuEngine::load_single_with_config(ocp, client.clone(), tiered_cfg).unwrap();
 
-    let mut full_state = Qwen4State::new(&model);
-    let mut tiered_state = Qwen4State::new(&model);
-    let seq: Vec<u32> = (0..32).map(|i| [1u32, 42, 7, 19][i % 4]).collect();
+        let mut full_state = Qwen4State::new(&model);
+        let mut tiered_state = Qwen4State::new(&model);
+        let seq: Vec<u32> = (0..32).map(|i| [1u32, 42, 7, 19][i % 4]).collect();
 
-    let mut max_kl = 0.0f32;
-    let mut max_diff = 0.0f32;
-    for &tok in &seq {
-        let lf = full_eng.forward_token(tok, &mut full_state).unwrap();
-        let lt = tiered_eng.forward_token(tok, &mut tiered_state).unwrap();
-        max_kl = max_kl.max(kl_divergence(&lf, &lt));
-        let d = lf
-            .iter()
-            .zip(lt.iter())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f32, f32::max);
-        max_diff = max_diff.max(d);
+        let mut max_kl = 0.0f32;
+        let mut max_diff = 0.0f32;
+        for &tok in &seq {
+            let lf = full_eng.forward_token(tok, &mut full_state).unwrap();
+            let lt = tiered_eng.forward_token(tok, &mut tiered_state).unwrap();
+            max_kl = max_kl.max(kl_divergence(&lf, &lt));
+            let d = lf
+                .iter()
+                .zip(lt.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            max_diff = max_diff.max(d);
+        }
+
+        let tel = tiered_eng.expert_telemetry();
+        for (vram, ram) in tiered_eng.layer_expert_counts() {
+            assert!(vram <= 2, "VRAM cap exceeded: {vram}");
+            assert!(ram <= 2, "RAM cap exceeded: {ram}");
+        }
+        eprintln!(
+            "[{backend_name}] 3-tier experts: T1={} T2_cpu={} prefetch={} T3_miss={} promos={} evicts={} hit_rate={:.1}% max_KL={max_kl:.6} max_diff={max_diff:.6}",
+            tel.tier1_hits,
+            tel.tier2_cpu_hits,
+            tel.prefetch_hits,
+            tel.tier3_nvme_misses,
+            tel.promotions,
+            tel.evictions,
+            tel.hot_hit_rate() * 100.0
+        );
+        assert!(
+            tel.promotions > 0,
+            "expected adaptive Tier-2 -> Tier-1 promotions"
+        );
+        assert!(tel.tier1_hits > 0, "expected Tier-1 VRAM hits");
+        assert!(
+            tel.tier2_cpu_hits + tel.tier3_nvme_misses > 0,
+            "expected Tier-2/Tier-3 execution"
+        );
+        assert!(max_kl < 0.001, "3-tier KL too high: {max_kl}");
+        assert!(max_diff < 1e-4, "3-tier max_diff too high: {max_diff}");
     }
-
-    let tel = tiered_eng.expert_telemetry();
-    for (vram, ram) in tiered_eng.layer_expert_counts() {
-        assert!(vram <= 2, "VRAM cap exceeded: {vram}");
-        assert!(ram <= 2, "RAM cap exceeded: {ram}");
-    }
-    eprintln!(
-        "[{backend_name}] 3-tier experts: T1={} T2_cpu={} prefetch={} T3_miss={} promos={} evicts={} hit_rate={:.1}% max_KL={max_kl:.6} max_diff={max_diff:.6}",
-        tel.tier1_hits,
-        tel.tier2_cpu_hits,
-        tel.prefetch_hits,
-        tel.tier3_nvme_misses,
-        tel.promotions,
-        tel.evictions,
-        tel.hot_hit_rate() * 100.0
-    );
-    assert!(tel.promotions > 0, "expected adaptive Tier-2 -> Tier-1 promotions");
-    assert!(tel.tier1_hits > 0, "expected Tier-1 VRAM hits");
-    assert!(
-        tel.tier2_cpu_hits + tel.tier3_nvme_misses > 0,
-        "expected Tier-2/Tier-3 execution"
-    );
-    assert!(max_kl < 0.001, "3-tier KL too high: {max_kl}");
-    assert!(max_diff < 1e-4, "3-tier max_diff too high: {max_diff}");
 }
 
 #[cfg(any(feature = "vulkan", feature = "cuda"))]
@@ -306,7 +390,10 @@ fn run_radix_8_slots_test(backend_name: &str, client: cubecl::client::Client) {
         "prefill compute reduction too low: {}",
         metrics.prefill_compute_reduction
     );
-    assert!(metrics.pages_shared > 0, "expected shared physical KV pages");
+    assert!(
+        metrics.peak_pages_shared > 0,
+        "expected shared physical KV pages"
+    );
 
     let mut worst_diff = 0.0f32;
     for (i, out) in outs.iter().enumerate() {
@@ -334,7 +421,11 @@ fn run_radix_8_slots_test(backend_name: &str, client: cubecl::client::Client) {
     );
 
     // Also verify quantized KV formats (`Fp16`, `Fp8E4m3`, `Int8`) work cleanly and match warm==cold
-    for fmt in [KvCacheFormat::Fp16, KvCacheFormat::Fp8E4m3, KvCacheFormat::Int8] {
+    for fmt in [
+        KvCacheFormat::Fp16,
+        KvCacheFormat::Fp8E4m3,
+        KvCacheFormat::Int8,
+    ] {
         let mut qmgr = SlotManager::new(&eng, 2, 16, 256, fmt, 1);
         qmgr.submit_prompt(prompts[0][..48].to_vec(), 2, None, Vec::new())
             .unwrap();
@@ -430,7 +521,10 @@ fn run_hf_tokenizer_e2e_test(backend_name: &str, client: cubecl::client::Client)
     }
     let next = (top1_argmax(&logits) as u32) % 13;
     let decoded = tok.decode(&[next], false).unwrap();
-    eprintln!("[{backend_name}] tokenizer E2E: prompt_ids={} next_id={next} decoded={decoded:?}", ids.len());
+    eprintln!(
+        "[{backend_name}] tokenizer E2E: prompt_ids={} next_id={next} decoded={decoded:?}",
+        ids.len()
+    );
     assert!(!decoded.is_empty());
     assert!(tok.eos_token_ids().contains(&2));
 }
@@ -487,4 +581,152 @@ fn hf_tokenizer_and_chat_template_e2e_vulkan() {
 fn hf_tokenizer_and_chat_template_e2e_cuda() {
     let client = cubecl::Device::Cuda(cubecl::device::CudaDevice::new(0)).client();
     run_hf_tokenizer_e2e_test("cuda", client);
+}
+
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
+fn stabilization(client: cubecl::client::Client) {
+    use cria_recipes::{AttentionKind, LayerKind, Qwen4Config, ResidualKind};
+    let fixture = || {
+        ModelRecipe::from_file(repo_root().join("recipes/models/qwen4-tiny-fixture.toml")).unwrap()
+    };
+    for kind in [
+        LayerKind::GqaDense,
+        LayerKind::GqaMoe,
+        LayerKind::DeltaNetMoe,
+    ] {
+        let mut m = fixture();
+        if kind == LayerKind::DeltaNetMoe {
+            m.qwen4 = Some(Qwen4Config {
+                indexer_dim: 16,
+                indexer_heads: 4,
+                ple_heads_per_order: 2,
+                ple_shards: 8,
+                source_prefix: "model.language_model.".into(),
+                ple_kernel: 4,
+                eos: 255,
+            });
+            m.attention.as_mut().unwrap().partial_rotary_factor = 0.25;
+            m.attention.as_mut().unwrap().top_k_blocks = Some(2);
+            m.ple.inject_layer = 0;
+            m.linear_attention.as_mut().unwrap().gate_activation = "sigmoid".into();
+        } else {
+            m.layer_pattern.repeat = vec![kind];
+            m.residual.kind = ResidualKind::Standard;
+            m.ple.enabled = false;
+            m.ple.ngram_orders.clear();
+            let a = m.attention.as_mut().unwrap();
+            a.kind = AttentionKind::Gqa;
+            a.indexer_block_size = None;
+            a.top_k_blocks = None;
+            m.moe.as_mut().unwrap().num_shared_experts = 0;
+            if kind == LayerKind::GqaDense {
+                m.moe = None;
+                m.dimensions.intermediate_size = Some(256);
+            }
+        }
+        let tmp = TempDir::new().unwrap();
+        let (model, bundle) = build_model(&tmp, m, "nvfp4");
+        let hw = cria_recipes::HardwareRecipe::from_file(
+            repo_root().join("recipes/hardware/nvidia-sm89-ada.toml"),
+        )
+        .unwrap();
+        let topo =
+            cria_planner::MemoryTopology::from_simulated_vram(&[8 << 30, 8 << 30], 16 << 30, 16.);
+        let req = cria_planner::PlanRequest {
+            context_len: 64,
+            slots: 1,
+            ..Default::default()
+        };
+        let mut plan = cria_planner::build_plan(
+            &model,
+            &bundle.manifest.quant_recipe,
+            &hw,
+            &topo,
+            &req,
+            Some(&bundle.manifest),
+        )
+        .unwrap();
+        if kind == LayerKind::GqaMoe {
+            plan.gpus[1].hot_experts_resident = 0;
+        }
+        let mut devices = Vec::new();
+        let eng = GpuEngine::from_plan(
+            bundle.clone(),
+            &plan,
+            |ordinal| {
+                devices.push(ordinal);
+                Ok(client.clone())
+            },
+            Default::default(),
+        )
+        .unwrap();
+        assert_eq!(devices, [0, 1]);
+        assert_eq!(eng.stage_count(), 2);
+        if kind == LayerKind::GqaMoe {
+            let counts = eng.layer_expert_counts();
+            assert_eq!(counts[0].0, model.moe.as_ref().unwrap().num_routed_experts);
+            assert_eq!(counts.last().unwrap().0, 0);
+        }
+        assert_eq!(eng.uses_resident_decode(), kind != LayerKind::DeltaNetMoe);
+        let mut cold = Qwen4State::new(&model);
+        let prompt: Vec<_> = (0..21u32).collect();
+        let mut expected = vec![];
+        for &id in &prompt {
+            expected = eng.forward_token(id, &mut cold).unwrap();
+        }
+        assert!(expected.iter().all(|x| x.is_finite()));
+        let mut mgr = SlotManager::with_budget(&eng, 1, 4, 12, KvCacheFormat::F32Exact, 1, 64000);
+        mgr.submit_prompt(prompt.clone(), 0, None, vec![]).unwrap();
+        let out = mgr.run_to_completion(&eng).unwrap().remove(0);
+        assert!(out.last_logits.iter().all(|x| x.is_finite()));
+        let max = expected
+            .iter()
+            .zip(&out.last_logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        eprintln!("{kind:?} resident vs paged max diff {max}");
+        assert!(max < 1e-4);
+        assert_eq!(mgr.kv_pool.allocated_pages(), mgr.radix.cached_pages());
+        assert!(mgr.radix.checkpoint_count() * mgr.checkpoint_size_bytes <= 64000);
+        mgr.submit_prompt(prompt.clone(), 0, None, vec![]).unwrap();
+        let warm = mgr.run_to_completion(&eng).unwrap().remove(0);
+        assert!(warm.prefix_tokens_reused > 0);
+        assert_eq!(warm.last_logits, out.last_logits);
+        for n in 1..=3 {
+            mgr.submit_prompt(vec![n; 21], 0, None, vec![]).unwrap();
+            assert_eq!(mgr.run_to_completion(&eng).unwrap().len(), 1);
+            assert!(mgr.kv_pool.allocated_pages() <= 12);
+        }
+        mgr.drain_and_clear();
+        assert_eq!(mgr.kv_pool.allocated_pages(), 0);
+        if kind == LayerKind::GqaMoe {
+            drop(eng);
+            let mut bundle = Arc::try_unwrap(bundle).ok().unwrap();
+            let w = bundle
+                .manifest
+                .tensors
+                .iter_mut()
+                .find(|t| t.name.contains(".experts."))
+                .unwrap();
+            w.format = QuantFormat::Bf16;
+            assert!(cria_runtime::validate_experts(&bundle).is_err());
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn stabilization_cuda() {
+    stabilization(cubecl::Device::Cuda(cubecl::device::CudaDevice::new(0)).client());
+}
+#[cfg(feature = "vulkan")]
+#[test]
+fn stabilization_vulkan() {
+    stabilization(
+        cubecl::Device::Wgpu(
+            cubecl::device::WgpuDevice::new(cubecl::device::WgpuDeviceKind::DiscreteGpu(0))
+                .on(cubecl::device::WgpuBackend::Vulkan),
+        )
+        .client(),
+    );
 }

@@ -6,12 +6,12 @@
 
 use crate::{
     ExpertSliceEntry, Manifest, OCP_VERSION, OcpBundle, OcpError, OcpShardHeader, PAGE_ALIGN,
-    PLANE_ALIGN, ShardEntry, SourceInfo, TensorEntry, TensorSource, quantize_tensor,
+    PLANE_ALIGN, ShardEntry, SourceInfo, TensorEntry, TensorSource,
 };
 use cria_recipes::{
-    ModelRecipe, PackLayout, QuantRecipe, ResolvedQuantRule, SCHEMA_VERSION, TierHint, align_up,
+    ModelRecipe, PackLayout, QuantFormat, QuantRecipe, ResolvedQuantRule, SCHEMA_VERSION, TierHint,
 };
-use rayon::prelude::*;
+
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -152,6 +152,9 @@ pub fn pack_bundle(
 ) -> Result<PackReport, OcpError> {
     let start = Instant::now();
     let output_dir = output_dir.as_ref();
+    if model.qwen4.is_some() {
+        validate_text_tensors(source, model)?;
+    }
     let shards_dir = output_dir.join("shards");
     fs::create_dir_all(&shards_dir)?;
 
@@ -166,16 +169,23 @@ pub fn pack_bundle(
 
     for t in src_tensors {
         total_input_bytes += t.byte_len;
-        let rule = matcher.resolve(&t.name);
+        // Auxiliary towers are preserved but never participate in text routing.
+        let mut rule = matcher.resolve(&t.name);
+        if t.name.starts_with("mtp.") || t.name.starts_with("model.visual.") {
+            rule.pack_layout = PackLayout::RowMajor;
+            rule.tier_hint = TierHint::Nvme;
+        }
         if matches!(rule.tier_hint, TierHint::RamOrNvme | TierHint::Nvme) {
             ple_items.push((t.name.clone(), t.shape.clone(), rule, t.byte_len));
         } else if rule.pack_layout == PackLayout::ExpertGrouped
             && let Some(le) = parse_layer_expert(&t.name)
         {
-            expert_groups
-                .entry(le)
-                .or_default()
-                .push((t.name.clone(), t.shape.clone(), rule, t.byte_len));
+            expert_groups.entry(le).or_default().push((
+                t.name.clone(),
+                t.shape.clone(),
+                rule,
+                t.byte_len,
+            ));
         } else {
             core_items.push((t.name.clone(), t.shape.clone(), rule, t.byte_len));
         }
@@ -187,209 +197,86 @@ pub fn pack_bundle(
     let mut format_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut tier_bytes: BTreeMap<String, u64> = BTreeMap::new();
 
-    // 1. Pack Tier-1 core tensors (batch of 16 to bound peak RSS)
-    if !core_items.is_empty() {
-        let mut writer = ShardWriter::create(
-            &shards_dir,
-            shard_writers.len() as u32,
-            format!("shard-{:05}.ocp", shard_writers.len()),
-            "core_vram".into(),
-        )?;
-        for chunk in core_items.chunks(16) {
-            let quantized: Vec<_> = chunk
-                .par_iter()
-                .map(|(name, shape, rule, _)| -> Result<_, OcpError> {
-                    let vals = source.read_f32(name)?;
-                    let qt = quantize_tensor(&vals, shape, rule.format)?;
-                    Ok((name.clone(), *rule, qt))
+    // Tensor planes are streamed in row order. Keep small expert groups indivisible.
+    let groups: Vec<_> = expert_groups
+        .into_iter()
+        .map(|(id, items)| (Some(id), items))
+        .collect();
+    let singles = |items: Vec<PackItem>| {
+        items
+            .into_iter()
+            .map(|item| (None, vec![item]))
+            .collect::<Vec<_>>()
+    };
+    for (tier, groups) in [
+        ("core_vram", singles(core_items)),
+        ("moe_experts", groups),
+        ("ple_offload", singles(ple_items)),
+    ] {
+        let mut current: Option<ShardWriter> = None;
+        let mut local = 0;
+        for (expert, items) in groups {
+            let estimate = items
+                .iter()
+                .map(|(_, shape, rule, _)| {
+                    let cols = shape.last().copied().unwrap_or(1).max(1);
+                    let sizes = rule
+                        .format
+                        .packed_sizes(shape.iter().product::<usize>() / cols, cols);
+                    (sizes.data_bytes + sizes.scale_bytes + 2 * PLANE_ALIGN) as u64
                 })
-                .collect::<Result<Vec<_>, OcpError>>()?;
-
-            for (name, rule, qt) in quantized {
-                let est = (qt.data.len() + qt.scales.len() + PAGE_ALIGN) as u64;
-                if writer.tensor_count > 0 && writer.cursor + est > opts.max_shard_bytes {
-                    let idx = shard_writers.len() as u32;
-                    shard_writers.push(writer);
-                    writer = ShardWriter::create(
-                        &shards_dir,
-                        idx + 1,
-                        format!("shard-{:05}.ocp", idx + 1),
-                        "core_vram".into(),
-                    )?;
+                .sum::<u64>()
+                + PAGE_ALIGN as u64;
+            if let Some(w) = current.take() {
+                if w.cursor + estimate > opts.max_shard_bytes {
+                    shard_writers.push(w);
+                } else {
+                    current = Some(w);
                 }
-                let data_offset = writer.pad_to(PAGE_ALIGN)?;
-                writer.write_bytes(&qt.data)?;
-                let scale_offset = writer.pad_to(PLANE_ALIGN)?;
-                writer.write_bytes(&qt.scales)?;
-                writer.tensor_count += 1;
-
-                *format_counts.entry(rule.format.as_str().into()).or_insert(0) += 1;
-                *tier_bytes.entry(format!("{:?}", rule.tier_hint)).or_insert(0) +=
-                    (qt.data.len() + qt.scales.len()) as u64;
-
-                tensor_entries.push(TensorEntry {
-                    name,
-                    shard: writer.index,
-                    data_offset,
-                    data_len: qt.data.len() as u64,
-                    scale_offset,
-                    scale_len: qt.scales.len() as u64,
-                    tensor_scale: qt.tensor_scale,
-                    logical_shape: qt.logical_shape,
-                    padded_shape: qt.padded_shape,
-                    format: qt.format,
-                    block_size: rule.block_size,
-                    scale_dtype: rule.scale_dtype,
-                    layout: rule.pack_layout,
-                    tier_hint: rule.tier_hint,
-                    expert_slice_id: None,
-                });
             }
-        }
-        shard_writers.push(writer);
-    }
-
-    // 2. Pack Expert-Grouped MoE slices (each (layer, expert) is one 4096-byte-aligned contiguous slice)
-    if !expert_groups.is_empty() {
-        let mut writer = ShardWriter::create(
-            &shards_dir,
-            shard_writers.len() as u32,
-            format!("shard-{:05}.ocp", shard_writers.len()),
-            "moe_experts".into(),
-        )?;
-        let group_vec: Vec<_> = expert_groups.into_iter().collect();
-        for chunk in group_vec.chunks(8) {
-            let quantized_groups: Vec<_> = chunk
-                .par_iter()
-                .map(|((layer, expert), items)| -> Result<_, OcpError> {
-                    let mut out = Vec::with_capacity(items.len());
-                    for (name, shape, rule, _) in items {
-                        let vals = source.read_f32(name)?;
-                        let qt = quantize_tensor(&vals, shape, rule.format)?;
-                        out.push((name.clone(), *rule, qt));
-                    }
-                    Ok((*layer, *expert, out))
-                })
-                .collect::<Result<Vec<_>, OcpError>>()?;
-
-            for (layer, expert, group) in quantized_groups {
-                let slice_bytes: usize = group
-                    .iter()
-                    .map(|(_, _, qt)| {
-                        align_up(qt.data.len(), PLANE_ALIGN) + align_up(qt.scales.len(), PLANE_ALIGN)
-                    })
-                    .sum();
-                if writer.tensor_count > 0
-                    && writer.cursor + slice_bytes as u64 + PAGE_ALIGN as u64 > opts.max_shard_bytes
-                {
-                    let next_idx = shard_writers.len() as u32 + 1;
-                    shard_writers.push(writer);
-                    writer = ShardWriter::create(
-                        &shards_dir,
-                        next_idx,
-                        format!("shard-{next_idx:05}.ocp"),
-                        "moe_experts".into(),
-                    )?;
-                }
-
-                let slice_id = format!("L{layer}.E{expert}");
-                let slice_start = writer.pad_to(PAGE_ALIGN)?;
-                for (name, rule, qt) in group {
-                    let data_offset = writer.pad_to(PLANE_ALIGN)?;
-                    writer.write_bytes(&qt.data)?;
-                    let scale_offset = writer.pad_to(PLANE_ALIGN)?;
-                    writer.write_bytes(&qt.scales)?;
-                    writer.tensor_count += 1;
-
-                    *format_counts.entry(rule.format.as_str().into()).or_insert(0) += 1;
-                    *tier_bytes.entry(format!("{:?}", rule.tier_hint)).or_insert(0) +=
-                        (qt.data.len() + qt.scales.len()) as u64;
-
-                    tensor_entries.push(TensorEntry {
-                        name,
-                        shard: writer.index,
-                        data_offset,
-                        data_len: qt.data.len() as u64,
-                        scale_offset,
-                        scale_len: qt.scales.len() as u64,
-                        tensor_scale: qt.tensor_scale,
-                        logical_shape: qt.logical_shape,
-                        padded_shape: qt.padded_shape,
-                        format: qt.format,
-                        block_size: rule.block_size,
-                        scale_dtype: rule.scale_dtype,
-                        layout: rule.pack_layout,
-                        tier_hint: rule.tier_hint,
-                        expert_slice_id: Some(slice_id.clone()),
-                    });
-                }
-                let slice_end = writer.pad_to(PAGE_ALIGN)?;
+            if current.is_none() {
+                let idx = shard_writers.len();
+                let filename = if tier == "ple_offload" {
+                    format!("shard-ple-{local:05}.ocp")
+                } else {
+                    format!("shard-{idx:05}.ocp")
+                };
+                current = Some(ShardWriter::create(
+                    &shards_dir,
+                    idx as u32,
+                    filename,
+                    tier.into(),
+                )?);
+                local += 1;
+            }
+            let writer = current.as_mut().unwrap();
+            let start = writer.pad_to(PAGE_ALIGN)?;
+            let id = expert.map(|(l, e)| format!("L{l}.E{e}"));
+            for (name, shape, rule, _) in items {
+                let entry = stream_tensor(writer, source, name, shape, rule, id.clone())?;
+                *format_counts
+                    .entry(rule.format.as_str().into())
+                    .or_insert(0) += 1;
+                *tier_bytes
+                    .entry(format!("{:?}", rule.tier_hint))
+                    .or_insert(0) += entry.data_len + entry.scale_len;
+                tensor_entries.push(entry);
+            }
+            if let Some((layer, expert)) = expert {
+                let end = writer.pad_to(PAGE_ALIGN)?;
                 expert_slices.push(ExpertSliceEntry {
-                    id: slice_id,
+                    id: id.unwrap(),
                     layer,
                     expert,
                     shard: writer.index,
-                    offset: slice_start,
-                    byte_len: slice_end - slice_start,
+                    offset: start,
+                    byte_len: end - start,
                 });
             }
         }
-        shard_writers.push(writer);
-    }
-
-    // 3. Pack PLE / n-gram / NVMe-offload tensors into dedicated shard(s)
-    if !ple_items.is_empty() {
-        let mut ple_sub_idx = 0usize;
-        let mut writer = ShardWriter::create(
-            &shards_dir,
-            shard_writers.len() as u32,
-            format!("shard-ple-{ple_sub_idx:05}.ocp"),
-            "ple_offload".into(),
-        )?;
-        for (name, shape, rule, _) in ple_items {
-            let vals = source.read_f32(&name)?;
-            let qt = quantize_tensor(&vals, &shape, rule.format)?;
-            let est = (qt.data.len() + qt.scales.len() + PAGE_ALIGN) as u64;
-            if writer.tensor_count > 0 && writer.cursor + est > opts.max_shard_bytes {
-                ple_sub_idx += 1;
-                let next_idx = shard_writers.len() as u32 + 1;
-                shard_writers.push(writer);
-                writer = ShardWriter::create(
-                    &shards_dir,
-                    next_idx,
-                    format!("shard-ple-{ple_sub_idx:05}.ocp"),
-                    "ple_offload".into(),
-                )?;
-            }
-            let data_offset = writer.pad_to(PAGE_ALIGN)?;
-            writer.write_bytes(&qt.data)?;
-            let scale_offset = writer.pad_to(PLANE_ALIGN)?;
-            writer.write_bytes(&qt.scales)?;
-            writer.tensor_count += 1;
-
-            *format_counts.entry(rule.format.as_str().into()).or_insert(0) += 1;
-            *tier_bytes.entry(format!("{:?}", rule.tier_hint)).or_insert(0) +=
-                (qt.data.len() + qt.scales.len()) as u64;
-
-            tensor_entries.push(TensorEntry {
-                name,
-                shard: writer.index,
-                data_offset,
-                data_len: qt.data.len() as u64,
-                scale_offset,
-                scale_len: qt.scales.len() as u64,
-                tensor_scale: qt.tensor_scale,
-                logical_shape: qt.logical_shape,
-                padded_shape: qt.padded_shape,
-                format: qt.format,
-                block_size: rule.block_size,
-                scale_dtype: rule.scale_dtype,
-                layout: rule.pack_layout,
-                tier_hint: rule.tier_hint,
-                expert_slice_id: None,
-            });
+        if let Some(w) = current {
+            shard_writers.push(w);
         }
-        shard_writers.push(writer);
     }
 
     let shard_count = shard_writers.len() as u32;
@@ -403,6 +290,7 @@ pub fn pack_bundle(
 
     let manifest = Manifest {
         schema_version: SCHEMA_VERSION,
+        integer_metadata: source.integer_metadata(),
         model_recipe: model.clone(),
         quant_recipe: quant.clone(),
         source: SourceInfo {
@@ -436,4 +324,141 @@ pub fn pack_bundle(
         format_counts,
         tier_bytes,
     })
+}
+
+/// One pass for block-local formats, two for a shared tensor scale. Only the
+/// compact scale plane and one 4M-element tile are live at a time.
+fn stream_tensor(
+    writer: &mut ShardWriter,
+    source: &dyn TensorSource,
+    name: String,
+    shape: Vec<usize>,
+    rule: ResolvedQuantRule,
+    expert_slice_id: Option<String>,
+) -> Result<TensorEntry, OcpError> {
+    let cols = *shape
+        .last()
+        .filter(|&&c| c > 0)
+        .ok_or_else(|| OcpError::InvalidShape(name.clone()))?;
+    let count = shape
+        .iter()
+        .try_fold(1usize, |n, &d| n.checked_mul(d))
+        .filter(|&n| n > 0)
+        .ok_or_else(|| OcpError::InvalidShape(name.clone()))?;
+    let tile = ((4 * 1024 * 1024 / cols) / 256)
+        .max(1)
+        .min((count / cols).div_ceil(256))
+        * 256;
+    let step = if cols > 16384 { cols } else { tile * cols };
+    let ranges = || {
+        (0..count)
+            .step_by(step)
+            .map(|start| (start, (count - start).min(step)))
+    };
+    let first = if count <= step {
+        Some(source.read_range(&name, 0, count)?)
+    } else {
+        None
+    };
+    let mut amax = None;
+    if first.is_none()
+        && matches!(
+            rule.format,
+            QuantFormat::Nvfp4E2m1 | QuantFormat::Fp8E4m3 | QuantFormat::Fp8E5m2
+        )
+    {
+        let mut maximum = 0.0f32;
+        for (offset, len) in ranges() {
+            for v in source.read_range(&name, offset, len)? {
+                maximum = maximum.max(v.abs());
+            }
+        }
+        amax = Some(maximum);
+    }
+    let data_offset = writer.pad_to(PLANE_ALIGN)?;
+    let mut first = first;
+    let mut scales = Vec::new();
+    let mut tensor_scale = None;
+    let mut padded_shape = shape.clone();
+    for (offset, len) in ranges() {
+        let values = match first.take() {
+            Some(v) => v,
+            None => source.read_range(&name, offset, len)?,
+        };
+        let qt = crate::codec::quantize_chunk(&values, &[len / cols, cols], rule.format, amax)?;
+        tensor_scale = qt.tensor_scale;
+        *padded_shape.last_mut().unwrap() = qt.padded_shape[1];
+        writer.write_bytes(&qt.data)?;
+        scales.extend_from_slice(&qt.scales);
+    }
+    let data_len = writer.cursor - data_offset;
+    let scale_offset = writer.pad_to(PLANE_ALIGN)?;
+    writer.write_bytes(&scales)?;
+    writer.tensor_count += 1;
+    Ok(TensorEntry {
+        name,
+        shard: writer.index,
+        data_offset,
+        data_len,
+        scale_offset,
+        scale_len: scales.len() as u64,
+        tensor_scale,
+        logical_shape: shape,
+        padded_shape,
+        format: rule.format,
+        block_size: rule.block_size,
+        scale_dtype: rule.scale_dtype,
+        layout: rule.pack_layout,
+        tier_hint: rule.tier_hint,
+        expert_slice_id,
+    })
+}
+
+/// Validate canonical decoder names and shapes before creating any output files.
+/// Vision and MTP tensors remain available as auxiliary weights.
+pub fn validate_text_tensors(
+    source: &dyn TensorSource,
+    model: &ModelRecipe,
+) -> Result<usize, OcpError> {
+    let mut shapes: std::collections::HashMap<_, _> = source
+        .tensors()
+        .iter()
+        .filter(|t| !t.name.starts_with("model.visual.") && !t.name.starts_with("mtp."))
+        .map(|t| (t.name.as_str(), t.shape.as_slice()))
+        .collect();
+    let count = shapes.len();
+    for spec in model.expected_tensor_specs() {
+        let shape = shapes
+            .remove(spec.name.as_str())
+            .ok_or_else(|| OcpError::TensorNotFound(spec.name.clone()))?;
+        if shape != spec.shape {
+            return Err(OcpError::InvalidShape(format!(
+                "{}: expected {:?}, found {shape:?}",
+                spec.name, spec.shape
+            )));
+        }
+    }
+    if let Some(extra) = shapes.keys().next() {
+        return Err(OcpError::InvalidShape(format!(
+            "unexpected decoder tensor {extra}"
+        )));
+    }
+    if let Some(q) = &model.qwen4 {
+        let meta = source.integer_metadata();
+        let heads = q.ple_heads_per_order * model.ple.ngram_orders.len();
+        for (name, len) in [
+            ("layer_multipliers", 3),
+            ("ngram_heads_offsets", heads),
+            ("ngram_heads_vocab_sizes", heads),
+        ] {
+            let key = format!(
+                "model.layers.{}.ple.ple_embedding.{name}",
+                model.ple.inject_layer
+            );
+            if meta.get(&key).is_none_or(|v| v.len() != len) {
+                return Err(OcpError::InvalidShape(key));
+            }
+        }
+    }
+    Ok(count)
 }

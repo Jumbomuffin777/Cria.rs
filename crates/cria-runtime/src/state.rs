@@ -5,6 +5,7 @@ use cria_recipes::{LayerKind, ModelRecipe};
 /// Per-layer Gated DeltaNet recurrent + causal short-convolution state (`O(1)` size).
 #[derive(Debug, Clone)]
 pub struct DeltaNetLayerState {
+    pub ple_history: Vec<f32>,
     pub conv_dim: usize,
     pub conv_kernel: usize,
     pub conv_buf: Vec<f32>, // [conv_dim * conv_kernel]
@@ -24,6 +25,7 @@ impl DeltaNetLayerState {
     ) -> Self {
         let conv_dim = 2 * num_k_heads * key_head_dim + num_v_heads * value_head_dim;
         Self {
+            ple_history: Vec::new(),
             conv_dim,
             conv_kernel,
             conv_buf: vec![0.0f32; conv_dim * conv_kernel],
@@ -35,6 +37,7 @@ impl DeltaNetLayerState {
     }
 
     pub fn reset(&mut self) {
+        self.ple_history.clear();
         self.conv_buf.fill(0.0);
         self.state.fill(0.0);
     }
@@ -43,6 +46,7 @@ impl DeltaNetLayerState {
 /// Per-layer QSA (Qwen Sparse Attention) KV cache + compressed block summaries.
 #[derive(Debug, Clone)]
 pub struct QsaLayerState {
+    pub device: Option<cria_kernels::resident::DeviceKv>,
     pub num_kv_heads: usize,
     pub head_dim: usize,
     pub block_size: usize,
@@ -63,6 +67,7 @@ impl QsaLayerState {
         top_k_blocks: usize,
     ) -> Self {
         Self {
+            device: None,
             num_kv_heads,
             head_dim,
             block_size: block_size.max(1),
@@ -74,10 +79,14 @@ impl QsaLayerState {
     }
 
     pub fn seq_len(&self) -> usize {
-        self.k_cache.len() / (self.num_kv_heads * self.head_dim)
+        self.device.as_ref().map_or_else(
+            || self.k_cache.len() / (self.num_kv_heads * self.head_dim),
+            |d| d.seq_len,
+        )
     }
 
     pub fn reset(&mut self) {
+        self.device = None;
         self.k_cache.clear();
         self.v_cache.clear();
         self.indexer_k_cache.clear();
@@ -140,5 +149,15 @@ impl Qwen4State {
         }
         self.recent_tokens.clear();
         self.pos = 0;
+    }
+}
+
+pub(crate) fn remember(history: &mut Vec<u32>, token: u32, model: &ModelRecipe) {
+    let limit = model.ple.ngram_orders.iter().copied().max().unwrap_or(0);
+    if limit > 0 {
+        if history.len() >= limit {
+            history.drain(..=history.len() - limit);
+        }
+        history.push(token);
     }
 }
