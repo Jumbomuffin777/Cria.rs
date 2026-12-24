@@ -540,9 +540,11 @@ fn run_hf_tokenizer_e2e_test(backend_name: &str, client: cubecl::client::Client)
                 ..Default::default()
             },
         ],
+        &[],
         true,
         false,
     );
+    let rendered = rendered.unwrap();
     assert!(rendered.contains("<|im_start|>system\nRust<|im_end|>"));
     assert!(rendered.contains("<|im_start|>assistant\n"));
 

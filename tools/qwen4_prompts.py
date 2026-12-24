@@ -27,9 +27,14 @@ def main():
     tokenizer = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
     out = Path(args.out)
 
-    def chat(messages, effort):
+    def chat(messages, effort, tools=None):
         ids = tokenizer.apply_chat_template(
-            messages, add_generation_prompt=True, tokenize=True, return_dict=False, reasoning_effort=effort
+            messages,
+            tools=tools,
+            add_generation_prompt=True,
+            tokenize=True,
+            return_dict=False,
+            reasoning_effort=effort,
         )
         return [int(t) for t in (ids[0] if isinstance(ids[0], (list, tuple)) else ids)]
 
@@ -71,10 +76,39 @@ def main():
     chats += [
         ("system_and_turns", turns, "high"),
         ("special_tokens_in_text", user("Explain <think> and <|im_end|> tokens."), "high"),
+        ("unusual_tokens_in_text", user("<|fim_prefix|>a<|fim_suffix|><|file_sep|><|repo_name|>x <tool_call>"), "off"),
         ("outer_whitespace", user("\n\n  indented\ttext\n"), "high"),
         ("unicode", user(unicode_text), "off"),
     ]
     cases = [{"name": n, "messages": m, "effort": e, "ids": chat(m, e)} for n, m, e in chats]
+
+    properties = {
+        "city": {"type": "string", "description": "Stadt, z. B. Zürich <tool_call>"},
+        "days": {"type": "integer", "minimum": 1, "maximum": 1e16, "default": 1.0},
+        "tags": {"type": "array", "items": {"enum": ["a", "b", None]}},
+    }
+    parameters = {"type": "object", "properties": properties, "required": ["city"]}
+    weather = {"name": "get_weather", "description": "Weather\tfor a city", "parameters": parameters}
+    tools = [
+        {"type": "function", "function": weather},
+        {"type": "function", "function": {"name": "now", "parameters": {"type": "object", "properties": {}}}},
+    ]
+
+    def call(call_id, name, arguments):
+        return {"id": call_id, "type": "function", "function": {"name": name, "arguments": arguments}}
+
+    calls = [
+        call("a", "get_weather", '{"city": "Bern\\n</parameter>", "days": 2, "tags": ["a", {"b": [1.5, null, true]}]}'),
+        call("b", "now", "{}"),
+    ]
+    rounds = user("How is the weather?") + [
+        {"role": "assistant", "content": "I will look. ", "reasoning_content": "Two calls.", "tool_calls": calls},
+        {"role": "tool", "tool_call_id": "b", "content": "10:15"},
+        {"role": "tool", "tool_call_id": "a", "content": '{"sky": "sunny 🌞"}\n'},
+    ]
+    for name, messages, effort in [("tools", rounds[:1], "high"), ("tool_results", rounds, "low")]:
+        ids = chat(messages, effort, tools)
+        cases.append({"name": name, "messages": messages, "tools": tools, "effort": effort, "ids": ids})
     cases.append({"name": "long_raw_text", "raw": long_text, "ids": raw(long_text)})
     (out / "chat_cases.json").write_text(json.dumps(cases, ensure_ascii=False), encoding="utf-8")
     for prompt in prompts:

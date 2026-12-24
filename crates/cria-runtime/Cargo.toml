@@ -21,6 +21,7 @@ cubecl = { workspace = true, features = ["std", "stdlib"] }
 cubecl-environment = { workspace = true }
 half = { workspace = true }
 minijinja = { workspace = true }
+minijinja-contrib = { workspace = true }
 parking_lot = { workspace = true }
 pollster = { workspace = true }
 rayon = { workspace = true }

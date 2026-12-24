@@ -630,7 +630,7 @@ fn main() -> Result<()> {
                 if raw_prompt {
                     tok.encode(text)?
                 } else {
-                    encode_chat(tok, &model, &msgs, reasoning_effort)?
+                    tok.encode_chat(&model, &msgs, &[], reasoning_effort)?
                 }
             } else {
                 prompt_tokens
@@ -968,20 +968,6 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-/// Tokens of a conversation in the model's own format, up to where its answer starts.
-fn encode_chat(
-    tokenizer: &CriaTokenizer,
-    model: &ModelRecipe,
-    messages: &[ChatMessage],
-    effort: ReasoningEffort,
-) -> Result<Vec<u32>> {
-    Ok(if model.qwen4.is_some() {
-        tokenizer.encode_qwen4_chat(messages, effort, true)?
-    } else {
-        tokenizer.encode(&tokenizer.apply_chat_template(messages, true, false))?
-    })
-}
-
 fn bench_cpu_simd(op: &str, m: usize, k: usize, iters: usize, warmup: usize) -> Result<()> {
     let fmt = match op {
         "cpu-simd-mxfp4" => QuantFormat::Mxfp4E2m1,
@@ -1278,7 +1264,7 @@ fn bench_drafts(
             content: prompt.into(),
             ..Default::default()
         };
-        let tokens = encode_chat(&tokenizer, &model, &[message], ReasoningEffort::Off);
+        let tokens = tokenizer.encode_chat(&model, &[message], &[], ReasoningEffort::Off);
         (name, tokens)
     });
     let mut groups = Vec::new();
@@ -1287,7 +1273,7 @@ fn bench_drafts(
             groups.push((name, vec![tokens?]));
         }
     } else {
-        let all = prompts.into_iter().map(|p| p.1).collect::<Result<Vec<_>>>()?;
+        let all = prompts.into_iter().map(|p| p.1).collect::<Result<Vec<_>, _>>()?;
         let mixed = all.iter().cycle().take(side_by_side).cloned().collect();
         groups.push(("mixed", mixed));
     }
