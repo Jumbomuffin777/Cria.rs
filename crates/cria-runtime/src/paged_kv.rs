@@ -2,7 +2,7 @@
 //! and selectable KV storage precision (`F32Exact`, `Fp16`, `Fp8E4m3`, `Int8`).
 
 use crate::RuntimeError;
-use crate::math::{rmsnorm, rope_neox_inplace, softmax_inplace};
+use crate::math::{rmsnorm, softmax_inplace};
 use cria_ocp::{e4m3_to_f32, f32_to_e4m3_rne};
 use cria_recipes::AttentionConfig;
 use half::f16;
@@ -89,7 +89,14 @@ impl KvPlane {
         }
     }
 
-    fn read_head(&self, slot: usize, head: usize, num_heads: usize, head_dim: usize, out: &mut [f32]) {
+    fn read_head(
+        &self,
+        slot: usize,
+        head: usize,
+        num_heads: usize,
+        head_dim: usize,
+        out: &mut [f32],
+    ) {
         let base = (slot * num_heads + head) * head_dim;
         match self {
             Self::F32(v) => out.copy_from_slice(&v[base..base + head_dim]),
@@ -169,8 +176,18 @@ impl PagedKvPool {
 
     pub fn alloc_page(&mut self) -> Result<PageId, RuntimeError> {
         let page = KvPage {
-            k: KvPlane::new(self.format, self.page_size, self.num_kv_heads, self.head_dim),
-            v: KvPlane::new(self.format, self.page_size, self.num_kv_heads, self.head_dim),
+            k: KvPlane::new(
+                self.format,
+                self.page_size,
+                self.num_kv_heads,
+                self.head_dim,
+            ),
+            v: KvPlane::new(
+                self.format,
+                self.page_size,
+                self.num_kv_heads,
+                self.head_dim,
+            ),
             indexer_k: if self.has_indexer {
                 Some(KvPlane::new(self.format, self.page_size, 1, self.head_dim))
             } else {
@@ -265,8 +282,10 @@ impl PagedKvPool {
         indexer_k: Option<&[f32]>,
     ) {
         let page = self.pages[id as usize].as_mut().expect("valid KV page");
-        page.k.write_heads(slot, self.num_kv_heads, self.head_dim, k);
-        page.v.write_heads(slot, self.num_kv_heads, self.head_dim, v);
+        page.k
+            .write_heads(slot, self.num_kv_heads, self.head_dim, k);
+        page.v
+            .write_heads(slot, self.num_kv_heads, self.head_dim, v);
         if let (Some(ik_plane), Some(ik)) = (&mut page.indexer_k, indexer_k) {
             ik_plane.write_heads(slot, 1, self.head_dim, ik);
         }
@@ -314,7 +333,13 @@ impl PagedKvPool {
     }
 
     pub fn bytes_per_page(&self) -> usize {
-        let mut bytes = 2 * KvPlane::new(self.format, self.page_size, self.num_kv_heads, self.head_dim).byte_len();
+        let mut bytes = 2 * KvPlane::new(
+            self.format,
+            self.page_size,
+            self.num_kv_heads,
+            self.head_dim,
+        )
+        .byte_len();
         if self.has_indexer {
             bytes += KvPlane::new(self.format, self.page_size, 1, self.head_dim).byte_len();
         }
@@ -353,7 +378,7 @@ pub fn paged_qsa_attention_step(
             let tmp = slice.to_vec();
             rmsnorm(&tmp, w, eps, slice);
         }
-        rope_neox_inplace(slice, pos, attn.rope_theta);
+        crate::qwen4::partial_rope(slice, pos, attn);
     }
     for h in 0..nkv {
         let slice = &mut k[h * hd..(h + 1) * hd];
@@ -361,7 +386,7 @@ pub fn paged_qsa_attention_step(
             let tmp = slice.to_vec();
             rmsnorm(&tmp, w, eps, slice);
         }
-        rope_neox_inplace(slice, pos, attn.rope_theta);
+        crate::qwen4::partial_rope(slice, pos, attn);
     }
 
     let page_idx = pos / ps;
@@ -385,6 +410,11 @@ pub fn paged_qsa_attention_step(
     let num_blocks = seq_len.div_ceil(bs);
 
     let selected_tokens: Vec<usize> = match indexer_q {
+        Some(iq) if iq.len() > hd && num_blocks > attn.top_k_blocks.unwrap_or(512) => {
+            crate::qwen4::select_groups(attn, seq_len, iq, eps, |t, buf| {
+                pool.read_indexer_k(layer_pages[t / ps], t % ps, buf)
+            })
+        }
         Some(iq) if num_blocks > top_k_blocks => {
             let mut ik_buf = vec![0.0f32; hd];
             let mut block_scores = Vec::with_capacity(num_blocks);

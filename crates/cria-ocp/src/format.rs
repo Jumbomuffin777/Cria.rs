@@ -89,6 +89,8 @@ pub struct Manifest {
     pub model_recipe: ModelRecipe,
     pub quant_recipe: QuantRecipe,
     pub source: SourceInfo,
+    #[serde(default)]
+    pub integer_metadata: std::collections::BTreeMap<String, Vec<i64>>,
     pub shards: Vec<ShardEntry>,
     pub tensors: Vec<TensorEntry>,
     #[serde(default)]

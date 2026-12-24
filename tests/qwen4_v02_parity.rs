@@ -5,9 +5,9 @@
 //! - Gates: **KL-divergence < 0.05** and **>= 95% top-1 agreement** vs pure-Rust BF16 reference.
 //! - Verifies multi-stage asymmetric split matches single-stage GPU execution.
 
+use cria_ocp::open_source;
 #[cfg(any(feature = "vulkan", feature = "cuda"))]
 use cria_ocp::{OcpBundle, PackOptions, pack_bundle};
-use cria_ocp::open_source;
 use cria_recipes::ModelRecipe;
 #[cfg(any(feature = "vulkan", feature = "cuda"))]
 use cria_recipes::QuantRecipe;
@@ -18,9 +18,7 @@ use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
 fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..")
 }
 
 fn synthetic_values(seed: usize, len: usize) -> Vec<f32> {
@@ -68,7 +66,8 @@ fn write_tiny_qwen4_safetensors(path: &Path, model: &ModelRecipe) {
 #[test]
 fn reference_qwen4_tiny_fixture_runs_and_updates_states() {
     let root = repo_root();
-    let model = ModelRecipe::from_file(root.join("recipes/models/qwen4-tiny-fixture.toml")).unwrap();
+    let model =
+        ModelRecipe::from_file(root.join("recipes/models/qwen4-tiny-fixture.toml")).unwrap();
     let tmp = TempDir::new().unwrap();
     let st_path = tmp.path().join("model.safetensors");
     write_tiny_qwen4_safetensors(&st_path, &model);
@@ -83,14 +82,12 @@ fn reference_qwen4_tiny_fixture_runs_and_updates_states() {
         assert!(logits.iter().all(|v| v.is_finite()));
     }
     assert_eq!(state.pos, 6);
-    assert_eq!(state.recent_tokens.len(), 6);
+    assert_eq!(state.recent_tokens, [19, 3, 88]);
 }
 
 #[cfg(any(feature = "vulkan", feature = "cuda"))]
 fn run_backend_parity_suite(backend_name: &str, client: cubecl::client::Client) {
-    use cria_kernels::{
-        launch_gemv_bf16, launch_gemv_mxfp4, launch_gemv_mxfp8,
-    };
+    use cria_kernels::{launch_gemv_bf16, launch_gemv_mxfp4, launch_gemv_mxfp8};
     use cria_ocp::{dequantize_tensor, quantize_tensor};
     use cria_recipes::QuantFormat;
     use cria_runtime::{GpuEngine, kl_divergence, top1_argmax};
@@ -104,7 +101,11 @@ fn run_backend_parity_suite(backend_name: &str, client: cubecl::client::Client) 
     let x_f32: Vec<f32> = (0..k).map(|i| ((i as f32) * 0.113).cos()).collect();
     let x_h = client.create_from_slice(bytemuck::cast_slice(&x_f32));
 
-    for fmt in [QuantFormat::Mxfp4E2m1, QuantFormat::Mxfp8E4m3, QuantFormat::Bf16] {
+    for fmt in [
+        QuantFormat::Mxfp4E2m1,
+        QuantFormat::Mxfp8E4m3,
+        QuantFormat::Bf16,
+    ] {
         let qt = quantize_tensor(&w_f32, &[m, k], fmt).unwrap();
         let dq = dequantize_tensor(
             &qt.data,
@@ -147,7 +148,8 @@ fn run_backend_parity_suite(backend_name: &str, client: cubecl::client::Client) 
 
     // 2. Full 2-layer Qwen4 parity (prefill 6 tokens + decode 4 steps)
     let root = repo_root();
-    let model = ModelRecipe::from_file(root.join("recipes/models/qwen4-tiny-fixture.toml")).unwrap();
+    let model =
+        ModelRecipe::from_file(root.join("recipes/models/qwen4-tiny-fixture.toml")).unwrap();
     let quant =
         QuantRecipe::from_file(root.join("recipes/quants/mxfp4-moe-mxfp8-attn.toml")).unwrap();
     let tmp = TempDir::new().unwrap();
@@ -156,7 +158,14 @@ fn run_backend_parity_suite(backend_name: &str, client: cubecl::client::Client) 
 
     let bundle_dir = tmp.path().join("qwen4.cria");
     let src = open_source(&st_path).unwrap();
-    pack_bundle(src.as_ref(), &model, &quant, &bundle_dir, PackOptions::default()).unwrap();
+    pack_bundle(
+        src.as_ref(),
+        &model,
+        &quant,
+        &bundle_dir,
+        PackOptions::default(),
+    )
+    .unwrap();
 
     let ref_eng = ReferenceEngine::from_source(model.clone(), src.as_ref()).unwrap();
     let ocp = Arc::new(OcpBundle::open(&bundle_dir).unwrap());
@@ -192,7 +201,9 @@ fn run_backend_parity_suite(backend_name: &str, client: cubecl::client::Client) 
     }
 
     let agree_pct = (agree as f64 / total_steps as f64) * 100.0;
-    eprintln!("[{backend_name}] Qwen4 parity: max_KL={max_kl:.6}, top1={agree}/{total_steps} ({agree_pct:.1}%)");
+    eprintln!(
+        "[{backend_name}] Qwen4 parity: max_KL={max_kl:.6}, top1={agree}/{total_steps} ({agree_pct:.1}%)"
+    );
     assert!(
         max_kl < 0.05,
         "[{backend_name}] KL divergence too high: {max_kl}"

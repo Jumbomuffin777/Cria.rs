@@ -15,11 +15,7 @@ pub fn sigmoid(x: f32) -> f32 {
 
 #[inline]
 pub fn softplus(x: f32) -> f32 {
-    if x > 20.0 {
-        x
-    } else {
-        (1.0 + x.exp()).ln()
-    }
+    if x > 20.0 { x } else { (1.0 + x.exp()).ln() }
 }
 
 pub fn rmsnorm(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
@@ -222,7 +218,11 @@ pub fn gated_deltanet_step(
             *q_i *= scale;
         }
 
-        let decay = (-softplus(a_raw[vh]) * 0.25).exp();
+        let decay = if lin.gate_activation == "sigmoid" {
+            a_raw[vh].exp()
+        } else {
+            (-softplus(a_raw[vh]) * 0.25).exp()
+        };
         let beta = sigmoid(b_raw[vh]);
         let s = &mut state.state[vh * dk * dv..(vh + 1) * dk * dv];
 
@@ -263,7 +263,12 @@ pub fn gated_deltanet_step(
         let z_head = &z[vh * dv..(vh + 1) * dv];
         let dst = &mut out[vh * dv..(vh + 1) * dv];
         for j in 0..dv {
-            dst[j] = o_norm[j] * silu(z_head[j]);
+            dst[j] = o_norm[j]
+                * if lin.gate_activation == "sigmoid" {
+                    sigmoid(z_head[j])
+                } else {
+                    silu(z_head[j])
+                };
         }
     }
 
@@ -297,7 +302,7 @@ pub fn qsa_attention_step(
             let tmp = slice.to_vec();
             rmsnorm(&tmp, w, eps, slice);
         }
-        rope_neox_inplace(slice, pos, attn.rope_theta);
+        crate::qwen4::partial_rope(slice, pos, attn);
     }
     for h in 0..nkv {
         let slice = &mut k[h * hd..(h + 1) * hd];
@@ -305,7 +310,7 @@ pub fn qsa_attention_step(
             let tmp = slice.to_vec();
             rmsnorm(&tmp, w, eps, slice);
         }
-        rope_neox_inplace(slice, pos, attn.rope_theta);
+        crate::qwen4::partial_rope(slice, pos, attn);
     }
 
     state.k_cache.extend_from_slice(&k);
@@ -320,6 +325,11 @@ pub fn qsa_attention_step(
 
     // Sparse block selection via QSA indexer (select all blocks when dense or num_blocks <= top_k_blocks).
     let selected_tokens: Vec<usize> = match indexer_q {
+        Some(iq) if iq.len() > hd && num_blocks > attn.top_k_blocks.unwrap_or(512) => {
+            crate::qwen4::select_groups(attn, seq_len, iq, eps, |t, buf| {
+                buf.copy_from_slice(&state.indexer_k_cache[t * hd..(t + 1) * hd])
+            })
+        }
         Some(iq) if num_blocks > state.top_k_blocks && !state.indexer_k_cache.is_empty() => {
             let mut block_scores = Vec::with_capacity(num_blocks);
             for blk in 0..num_blocks {
@@ -402,4 +412,10 @@ pub fn top1_argmax(logits: &[f32]) -> usize {
         .max_by(|a, b| a.1.total_cmp(b.1))
         .map(|(i, _)| i)
         .unwrap_or(0)
+}
+
+pub fn learned_decay(a: &mut [f32], log: &[f32], bias: &[f32]) {
+    for (i, v) in a.iter_mut().enumerate() {
+        *v = -log[i].exp() * softplus(*v + bias[i]);
+    }
 }

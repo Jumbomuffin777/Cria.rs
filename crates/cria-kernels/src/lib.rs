@@ -8,6 +8,7 @@ pub mod cpu_simd;
 pub mod launch;
 pub mod ops;
 pub mod ple;
+pub mod resident;
 
 pub use collective::*;
 pub use cpu_simd::*;

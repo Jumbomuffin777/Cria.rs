@@ -49,7 +49,12 @@ impl OcpBundle {
 
         let mut tensor_index = HashMap::with_capacity(manifest.tensors.len());
         for (i, t) in manifest.tensors.iter().enumerate() {
-            tensor_index.insert(t.name.clone(), i);
+            if tensor_index.insert(t.name.clone(), i).is_some() {
+                return Err(OcpError::InvalidHeader(format!(
+                    "duplicate tensor {}",
+                    t.name
+                )));
+            }
         }
 
         let mut slice_index = HashMap::with_capacity(manifest.expert_slices.len());
@@ -72,30 +77,26 @@ impl OcpBundle {
             .get(name)
             .ok_or_else(|| OcpError::TensorNotFound(name.to_string()))?;
         let entry = &self.manifest.tensors[idx];
-        let mmap = &self.mmaps[entry.shard as usize];
-        let d_start = entry.data_offset as usize;
-        let d_end = d_start + entry.data_len as usize;
-        let s_start = entry.scale_offset as usize;
-        let s_end = s_start + entry.scale_len as usize;
-        if d_end > mmap.len() || s_end > mmap.len() {
-            return Err(OcpError::InvalidShape(format!(
-                "tensor {name} out of shard bounds"
-            )));
-        }
+        let invalid = || OcpError::InvalidShape(format!("tensor {name} out of shard bounds"));
+        let mmap = self.mmaps.get(entry.shard as usize).ok_or_else(invalid)?;
+        let plane = |start: u64, len: u64| {
+            let end = usize::try_from(start.checked_add(len)?).ok()?;
+            mmap.get(usize::try_from(start).ok()?..end)
+        };
         Ok(TensorView {
             entry,
-            data: &mmap[d_start..d_end],
-            scales: &mmap[s_start..s_end],
+            data: plane(entry.data_offset, entry.data_len).ok_or_else(invalid)?,
+            scales: plane(entry.scale_offset, entry.scale_len).ok_or_else(invalid)?,
         })
     }
 
     pub fn expert_slice(&self, slice_id: &str) -> Option<(&ExpertSliceEntry, &[u8])> {
         let idx = *self.slice_index.get(slice_id)?;
         let entry = &self.manifest.expert_slices[idx];
-        let mmap = &self.mmaps[entry.shard as usize];
+        let mmap = self.mmaps.get(entry.shard as usize)?;
         let start = entry.offset as usize;
-        let end = start + entry.byte_len as usize;
-        Some((entry, &mmap[start..end]))
+        let end = start.checked_add(entry.byte_len as usize)?;
+        Some((entry, mmap.get(start..end)?))
     }
 
     pub fn dequantize(&self, name: &str) -> Result<Vec<f32>, OcpError> {
@@ -115,7 +116,18 @@ impl OcpBundle {
             let mmap = &self.mmaps[i];
             let header = OcpShardHeader::from_bytes(mmap)?;
             let mut hasher = Sha256::new();
-            hasher.update(&mmap[PAGE_ALIGN..]);
+            // Avoid faulting the whole mmap into RSS during post-pack verification.
+            use std::io::{Read, Seek, SeekFrom};
+            let mut file = File::open(self.root.join(&shard.path))?;
+            file.seek(SeekFrom::Start(PAGE_ALIGN as u64))?;
+            let mut buf = vec![0; 1024 * 1024];
+            loop {
+                let n = file.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
             let actual: [u8; 32] = hasher.finalize().into();
             let actual_hex = hex::encode(actual);
             let header_hex = hex::encode(header.payload_sha256);

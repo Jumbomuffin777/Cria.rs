@@ -6,6 +6,7 @@ pub mod expert_cache;
 pub mod gpu_engine;
 pub mod math;
 pub mod paged_kv;
+mod qwen4;
 pub mod radix;
 pub mod reference;
 pub mod slots;

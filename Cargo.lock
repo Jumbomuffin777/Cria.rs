@@ -861,7 +861,7 @@ dependencies = [
 
 [[package]]
 name = "cria-cli"
-version = "0.1.0"
+version = "0.3.5"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -883,7 +883,7 @@ dependencies = [
 
 [[package]]
 name = "cria-kernels"
-version = "0.1.0"
+version = "0.3.5"
 dependencies = [
  "bytemuck",
  "cria-ocp",
@@ -897,7 +897,7 @@ dependencies = [
 
 [[package]]
 name = "cria-ocp"
-version = "0.1.0"
+version = "0.3.5"
 dependencies = [
  "bytemuck",
  "cria-recipes",
@@ -915,11 +915,13 @@ dependencies = [
 
 [[package]]
 name = "cria-planner"
-version = "0.1.0"
+version = "0.3.5"
 dependencies = [
+ "ash",
  "cria-ocp",
  "cria-recipes",
  "cudarc",
+ "objc2-metal",
  "pollster",
  "serde",
  "serde_json",
@@ -931,7 +933,7 @@ dependencies = [
 
 [[package]]
 name = "cria-recipes"
-version = "0.1.0"
+version = "0.3.5"
 dependencies = [
  "globset",
  "serde",
@@ -942,11 +944,12 @@ dependencies = [
 
 [[package]]
 name = "cria-runtime"
-version = "0.1.0"
+version = "0.3.5"
 dependencies = [
  "bytemuck",
  "cria-kernels",
  "cria-ocp",
+ "cria-planner",
  "cria-recipes",
  "cubecl",
  "half",

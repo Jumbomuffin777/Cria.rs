@@ -13,6 +13,9 @@ pack_layout = "row_major"
 match = [
     "*norm*",
     "*gated_residual*",
+    "*hyper_connection*",
+    "*.ple.key_proj.weight",
+    "*.ple.value_proj.weight",
     "*mlp.gate.weight",
     "*shared_expert_gate*",
     "lm_head.weight",

@@ -227,7 +227,11 @@ pub fn f32_to_e3m2_rne(val: f32) -> u8 {
     if val.is_nan() {
         return 0;
     }
-    let sign = if val.is_sign_negative() { 0x20u8 } else { 0x00u8 };
+    let sign = if val.is_sign_negative() {
+        0x20u8
+    } else {
+        0x00u8
+    };
     let a = val.abs();
     let mut best = 0u8;
     let mut best_err = f32::INFINITY;
@@ -263,7 +267,11 @@ pub fn f32_to_e2m3_rne(val: f32) -> u8 {
     if val.is_nan() {
         return 0;
     }
-    let sign = if val.is_sign_negative() { 0x20u8 } else { 0x00u8 };
+    let sign = if val.is_sign_negative() {
+        0x20u8
+    } else {
+        0x00u8
+    };
     let a = val.abs();
     let mut best = 0u8;
     let mut best_err = f32::INFINITY;
@@ -322,6 +330,15 @@ pub fn quantize_tensor(
     shape: &[usize],
     format: QuantFormat,
 ) -> Result<QuantizedTensor, OcpError> {
+    quantize_chunk(values, shape, format, None)
+}
+
+pub(crate) fn quantize_chunk(
+    values: &[f32],
+    shape: &[usize],
+    format: QuantFormat,
+    global_amax: Option<f32>,
+) -> Result<QuantizedTensor, OcpError> {
     let expected: usize = shape.iter().product();
     if values.len() != expected {
         return Err(OcpError::InvalidShape(format!(
@@ -376,7 +393,9 @@ pub fn quantize_tensor(
             }
         }
         QuantFormat::Fp8E4m3 => {
-            let amax = if use_par {
+            let amax = if let Some(max) = global_amax {
+                max
+            } else if use_par {
                 values
                     .par_iter()
                     .fold(|| 0.0f32, |m, &v| m.max(v.abs()))
@@ -398,7 +417,9 @@ pub fn quantize_tensor(
             tensor_scale = Some(t_scale);
         }
         QuantFormat::Fp8E5m2 => {
-            let amax = if use_par {
+            let amax = if let Some(max) = global_amax {
+                max
+            } else if use_par {
                 values
                     .par_iter()
                     .fold(|| 0.0f32, |m, &v| m.max(v.abs()))
@@ -467,7 +488,9 @@ pub fn quantize_tensor(
         }
         QuantFormat::Nvfp4E2m1 => {
             // Two-level scale: global f32 tensor_scale normalizes block scales into E4M3FN range.
-            let amax = if use_par {
+            let amax = if let Some(max) = global_amax {
+                max
+            } else if use_par {
                 values
                     .par_iter()
                     .fold(|| 0.0f32, |m, &v| m.max(v.abs()))
@@ -563,9 +586,8 @@ pub fn quantize_tensor(
                         };
                     }
                     let out_base = b * 24;
-                    let out_arr: &mut [u8; 24] = (&mut row_data[out_base..out_base + 24])
-                        .try_into()
-                        .unwrap();
+                    let out_arr: &mut [u8; 24] =
+                        (&mut row_data[out_base..out_base + 24]).try_into().unwrap();
                     pack_fp6_block32(&codes, out_arr);
                 }
             };

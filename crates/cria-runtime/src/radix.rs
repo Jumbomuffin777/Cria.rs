@@ -43,6 +43,7 @@ pub struct RadixPrefixCache {
     pub checkpoint_stride_pages: usize,
     nodes: Vec<Option<RadixNode>>,
     tick: u64,
+    vacant: Vec<usize>,
 }
 
 impl RadixPrefixCache {
@@ -62,6 +63,7 @@ impl RadixPrefixCache {
             checkpoint_stride_pages: checkpoint_stride_pages.max(1),
             nodes: vec![Some(root)],
             tick: 0,
+            vacant: Vec::new(),
         }
     }
 
@@ -95,8 +97,6 @@ impl RadixPrefixCache {
             (0..self.num_attn_layers).map(|_| Vec::new()).collect();
         let mut best_node = 0usize;
         let mut best_blocks = 0usize;
-        let mut best_pages = collected_pages.clone();
-        let mut best_checkpoint: Option<RadixCheckpoint> = None;
 
         for blk_idx in 0..max_blocks {
             let start = blk_idx * self.page_size;
@@ -116,15 +116,19 @@ impl RadixPrefixCache {
             if node.checkpoint.is_some() {
                 best_node = cur;
                 best_blocks = blk_idx + 1;
-                best_pages = collected_pages.clone();
-                best_checkpoint = node.checkpoint.clone();
             }
         }
 
-        match best_checkpoint {
+        for pages in &mut collected_pages {
+            pages.truncate(best_blocks);
+        }
+        match self.nodes[best_node]
+            .as_ref()
+            .and_then(|n| n.checkpoint.clone())
+        {
             Some(cp) => PrefixMatch {
                 matched_tokens: best_blocks * self.page_size,
-                layer_kv_pages: best_pages,
+                layer_kv_pages: collected_pages,
                 deltanet_states: cp.deltanet_states,
                 recent_tokens: cp.recent_tokens,
                 matched_node_id: best_node,
@@ -137,6 +141,33 @@ impl RadixPrefixCache {
                 matched_node_id: 0,
             },
         }
+    }
+
+    pub fn checkpoint_count(&self) -> usize {
+        self.nodes
+            .iter()
+            .flatten()
+            .filter(|n| n.checkpoint.is_some())
+            .count()
+    }
+
+    // Live slots own state copies. A snapshot can be dropped even on a pinned path.
+    pub(crate) fn reserve_checkpoint(&mut self, capacity: usize) -> bool {
+        if capacity == 0 {
+            return false;
+        }
+        if capacity != usize::MAX
+            && self.checkpoint_count() >= capacity
+            && let Some(n) = self
+                .nodes
+                .iter_mut()
+                .flatten()
+                .filter(|n| n.checkpoint.is_some())
+                .min_by_key(|n| n.last_access)
+        {
+            n.checkpoint = None;
+        }
+        true
     }
 
     /// Increment pin count along the path from `node_id` up to root.
@@ -197,7 +228,7 @@ impl RadixPrefixCache {
         for &pid in &layer_page_ids {
             pool.inc_ref(pid);
         }
-        let new_id = self.nodes.len();
+        let new_id = self.vacant.pop().unwrap_or(self.nodes.len());
         let node = RadixNode {
             parent: Some(parent_node),
             token_block: block.to_vec(),
@@ -207,7 +238,11 @@ impl RadixPrefixCache {
             pin_count: 0,
             last_access: self.tick,
         };
-        self.nodes.push(Some(node));
+        if new_id == self.nodes.len() {
+            self.nodes.push(Some(node));
+        } else {
+            self.nodes[new_id] = Some(node);
+        }
         if let Some(Some(parent)) = self.nodes.get_mut(parent_node) {
             parent.children.insert(block.to_vec(), new_id);
         }
@@ -237,6 +272,7 @@ impl RadixPrefixCache {
                 break;
             };
             let node = self.nodes[victim_id].take().unwrap();
+            self.vacant.push(victim_id);
             if let Some(parent_id) = node.parent
                 && let Some(Some(parent)) = self.nodes.get_mut(parent_id)
             {
@@ -244,7 +280,7 @@ impl RadixPrefixCache {
             }
             for pid in node.kv_pages {
                 pool.dec_ref(pid);
-                freed += 1;
+                freed += usize::from(pool.ref_count(pid) == 0);
             }
         }
         freed
@@ -261,6 +297,8 @@ impl RadixPrefixCache {
         }
         if let Some(Some(root)) = self.nodes.get_mut(0) {
             root.children.clear();
+            self.nodes.truncate(1);
+            self.vacant.clear();
         }
     }
 }

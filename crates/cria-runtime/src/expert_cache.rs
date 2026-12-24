@@ -8,6 +8,65 @@
 
 use crate::RuntimeError;
 use cria_kernels::{
+    NvMatrix, cpu_moe_expert_ffn_nvfp4, launch_grouped_moe_down_reduce_nvfp4,
+    launch_grouped_moe_gate_up_swiglu_nvfp4,
+};
+use cria_recipes::QuantFormat;
+
+pub fn validate_experts(bundle: &OcpBundle) -> Result<(), RuntimeError> {
+    let model = &bundle.manifest.model_recipe;
+    let Some(moe) = &model.moe else { return Ok(()) };
+    let h = model.dimensions.hidden_size;
+    let m = moe.moe_intermediate_size;
+    for l in 0..model.dimensions.num_layers {
+        if model.layer_pattern.kind_at(l) == cria_recipes::LayerKind::GqaDense {
+            continue;
+        }
+        let mut format = None;
+        for e in 0..moe.num_routed_experts {
+            for (key, rows, cols) in [("gate", m, h), ("up", m, h), ("down", h, m)] {
+                let name = format!("model.layers.{l}.mlp.experts.{e}.{key}_proj.weight");
+                let v = bundle.tensor_view(&name)?;
+                let f = v.entry.format;
+                let valid = match f {
+                    QuantFormat::Mxfp4E2m1 => v.entry.tensor_scale.is_none(),
+                    QuantFormat::Nvfp4E2m1 => v
+                        .entry
+                        .tensor_scale
+                        .is_some_and(|s| s.is_finite() && s > 0.0),
+                    _ => false,
+                };
+                if !valid
+                    || format.replace(f).is_some_and(|old| old != f)
+                    || v.entry.logical_shape != [rows, cols]
+                    || v.entry.padded_shape != [rows, cols]
+                    || v.entry.block_size != f.block_size()
+                    || v.entry.scale_dtype != f.scale_dtype()
+                    || !cols.is_multiple_of(f.block_size())
+                    || rows == 0
+                    || cols == 0
+                    || rows.checked_mul(cols) != v.data.len().checked_mul(2)
+                    || v.scales.len() != rows * cols / f.block_size()
+                    || !v.scales.len().is_multiple_of(4)
+                {
+                    return Err(RuntimeError::Model(format!(
+                        "unsupported or inconsistent expert format/shape {f:?} for {name}"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn append_scales(out: &mut Vec<u8>, tensor: Option<f32>, scales: &[u8]) {
+    if let Some(t) = tensor {
+        out.extend_from_slice(&t.to_le_bytes());
+    }
+    out.extend_from_slice(scales);
+}
+
+use cria_kernels::{
     cpu_moe_expert_ffn_mxfp4, launch_grouped_moe_down_reduce_mxfp4,
     launch_grouped_moe_gate_up_swiglu_mxfp4,
 };
@@ -106,6 +165,7 @@ impl ExpertCacheTelemetry {
 
 /// Contiguous host-RAM buffer holding one `(layer, expert)` MXFP4 slice (`gate`, `up`, `down`).
 pub struct RamExpertPayload {
+    tensor_scales: [Option<f32>; 3],
     buf: Vec<u8>,
     gate_data: Range<usize>,
     gate_scales: Range<usize>,
@@ -177,6 +237,11 @@ impl RamExpertPayload {
                     s..s + len as usize
                 };
                 return Ok(Self {
+                    tensor_scales: [
+                        gv.entry.tensor_scale,
+                        uv.entry.tensor_scale,
+                        dv.entry.tensor_scale,
+                    ],
                     buf,
                     gate_data: rel(gv.entry.data_offset, gv.entry.data_len),
                     gate_scales: rel(gv.entry.scale_offset, gv.entry.scale_len),
@@ -212,6 +277,11 @@ impl RamExpertPayload {
         let down_data = push(dv.data);
         let down_scales = push(dv.scales);
         Ok(Self {
+            tensor_scales: [
+                gv.entry.tensor_scale,
+                uv.entry.tensor_scale,
+                dv.entry.tensor_scale,
+            ],
             buf,
             gate_data,
             gate_scales,
@@ -326,6 +396,7 @@ impl Drop for NvmeExpertPrefetcher {
 
 #[derive(Clone)]
 struct GpuResidentExpert {
+    nv: bool,
     gate_data: Handle,
     gate_scales: Handle,
     up_data: Handle,
@@ -336,13 +407,19 @@ struct GpuResidentExpert {
 
 impl GpuResidentExpert {
     fn upload(client: &Client, payload: &RamExpertPayload) -> Self {
+        let scale_plane = |idx: usize, scales: &[u8]| {
+            let mut out = Vec::new();
+            append_scales(&mut out, payload.tensor_scales[idx], scales);
+            upload_padded_u32(client, &out)
+        };
         Self {
+            nv: payload.tensor_scales[0].is_some(),
             gate_data: upload_padded_u32(client, payload.gate_data()),
-            gate_scales: upload_padded_u32(client, payload.gate_scales()),
+            gate_scales: scale_plane(0, payload.gate_scales()),
             up_data: upload_padded_u32(client, payload.up_data()),
-            up_scales: upload_padded_u32(client, payload.up_scales()),
+            up_scales: scale_plane(1, payload.up_scales()),
             down_data: upload_padded_u32(client, payload.down_data()),
-            down_scales: upload_padded_u32(client, payload.down_scales()),
+            down_scales: scale_plane(2, payload.down_scales()),
         }
     }
 }
@@ -352,6 +429,7 @@ pub struct GpuExpertStack {
     pub num_experts: usize,
     pub hidden: usize,
     pub moe_inter: usize,
+    nv: bool,
     gate_data: Handle,
     gate_scales: Handle,
     up_data: Handle,
@@ -387,14 +465,21 @@ impl GpuExpertStack {
                 "model.layers.{layer}.mlp.experts.{e}.down_proj.weight"
             ))?;
             g_data.extend_from_slice(gv.data);
-            g_scales.extend_from_slice(gv.scales);
+            append_scales(&mut g_scales, gv.entry.tensor_scale, gv.scales);
             u_data.extend_from_slice(uv.data);
-            u_scales.extend_from_slice(uv.scales);
+            append_scales(&mut u_scales, uv.entry.tensor_scale, uv.scales);
             d_data.extend_from_slice(dv.data);
-            d_scales.extend_from_slice(dv.scales);
+            append_scales(&mut d_scales, dv.entry.tensor_scale, dv.scales);
         }
 
         Ok(Self {
+            nv: bundle
+                .tensor_view(&format!(
+                    "model.layers.{layer}.mlp.experts.0.gate_proj.weight"
+                ))?
+                .entry
+                .format
+                == QuantFormat::Nvfp4E2m1,
             num_experts,
             hidden,
             moe_inter,
@@ -418,10 +503,28 @@ impl GpuExpertStack {
         let x_h = client.create_from_slice(bytemuck::cast_slice(x));
         let ids_h = client.create_from_slice(bytemuck::cast_slice(expert_ids));
         let wts_h = client.create_from_slice(bytemuck::cast_slice(expert_weights));
+        read_f32_handle(
+            client,
+            self.forward_device(client, x_h, ids_h, wts_h, top_k),
+        )
+    }
+
+    pub(crate) fn forward_device(
+        &self,
+        client: &Client,
+        x_h: Handle,
+        ids_h: Handle,
+        wts_h: Handle,
+        top_k: usize,
+    ) -> Handle {
         let act_h = client.empty(top_k * self.moe_inter * 4);
         let out_h = client.empty(self.hidden * 4);
 
-        launch_grouped_moe_gate_up_swiglu_mxfp4(
+        (if self.nv {
+            launch_grouped_moe_gate_up_swiglu_nvfp4
+        } else {
+            launch_grouped_moe_gate_up_swiglu_mxfp4
+        })(
             client,
             x_h,
             ids_h.clone(),
@@ -435,7 +538,11 @@ impl GpuExpertStack {
             self.hidden,
             top_k,
         );
-        launch_grouped_moe_down_reduce_mxfp4(
+        (if self.nv {
+            launch_grouped_moe_down_reduce_nvfp4
+        } else {
+            launch_grouped_moe_down_reduce_mxfp4
+        })(
             client,
             act_h,
             ids_h,
@@ -448,7 +555,7 @@ impl GpuExpertStack {
             self.moe_inter,
             top_k,
         );
-        read_f32_handle(client, out_h)
+        out_h
     }
 }
 
@@ -500,8 +607,14 @@ impl TieredLayerExperts {
             .max_vram_experts_per_layer
             .is_none_or(|cap| cap >= num_experts);
         if use_all_vram {
-            let stack =
-                GpuExpertStack::upload_layer(client, bundle, layer, num_experts, hidden, moe_inter)?;
+            let stack = GpuExpertStack::upload_layer(
+                client,
+                bundle,
+                layer,
+                num_experts,
+                hidden,
+                moe_inter,
+            )?;
             telemetry
                 .vram_resident_experts
                 .fetch_add(num_experts as u64, Ordering::Relaxed);
@@ -535,7 +648,9 @@ impl TieredLayerExperts {
             .iter()
             .enumerate()
             .filter(|(e, meta)| {
-                meta.freq > 0 && !state.vram_slots.contains_key(e) && !state.ram_slots.contains_key(e)
+                meta.freq > 0
+                    && !state.vram_slots.contains_key(e)
+                    && !state.ram_slots.contains_key(e)
             })
             .map(|(e, meta)| (e, meta.score()))
             .collect();
@@ -645,7 +760,11 @@ impl TieredLayerExperts {
                         let wt_h = client.create_from_slice(bytemuck::cast_slice(&[*ew]));
                         let act_h = client.empty(moe_inter * 4);
                         let out_h = client.empty(hidden * 4);
-                        launch_grouped_moe_gate_up_swiglu_mxfp4(
+                        (if gpu_exp.nv {
+                            launch_grouped_moe_gate_up_swiglu_nvfp4
+                        } else {
+                            launch_grouped_moe_gate_up_swiglu_mxfp4
+                        })(
                             client,
                             x_h.clone(),
                             zero_id_h.clone(),
@@ -659,7 +778,11 @@ impl TieredLayerExperts {
                             hidden,
                             1,
                         );
-                        launch_grouped_moe_down_reduce_mxfp4(
+                        (if gpu_exp.nv {
+                            launch_grouped_moe_down_reduce_nvfp4
+                        } else {
+                            launch_grouped_moe_down_reduce_mxfp4
+                        })(
                             client,
                             act_h,
                             zero_id_h.clone(),
@@ -679,6 +802,32 @@ impl TieredLayerExperts {
                 // 2. Concurrently execute Tier-2/Tier-3 experts via native CPU SIMD overflow!
                 let mut ffn_delta = vec![0.0f32; hidden];
                 for (_, ew, payload) in &cpu_work {
+                    if let [Some(g), Some(u), Some(d)] = payload.tensor_scales {
+                        cpu_moe_expert_ffn_nvfp4(
+                            x,
+                            [
+                                NvMatrix {
+                                    data: payload.gate_data(),
+                                    scales: payload.gate_scales(),
+                                    tensor_scale: g,
+                                },
+                                NvMatrix {
+                                    data: payload.up_data(),
+                                    scales: payload.up_scales(),
+                                    tensor_scale: u,
+                                },
+                                NvMatrix {
+                                    data: payload.down_data(),
+                                    scales: payload.down_scales(),
+                                    tensor_scale: d,
+                                },
+                            ],
+                            moe_inter,
+                            *ew,
+                            &mut ffn_delta,
+                        );
+                        continue;
+                    }
                     cpu_moe_expert_ffn_mxfp4(
                         x,
                         payload.gate_data(),

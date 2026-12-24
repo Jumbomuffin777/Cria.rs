@@ -61,28 +61,31 @@ pub fn bf16_u16_to_f32_cube(bits: u32) -> f32 {
 /// Uses `exp(z) = 2^(k + f)` with IEEE-754 exponent construction and degree-4 polynomial (~1e-5 accuracy).
 #[cube]
 pub fn silu_f32_cube(x: f32) -> f32 {
+    x / (1.0f32 + exp_neg_cube(x))
+}
+
+#[cube]
+pub fn exp_neg_cube(x: f32) -> f32 {
     // Clamp input so exponent never overflows/underflows f32.
-    let xc = select(x < -20.0f32, -20.0f32, select(x > 20.0f32, 20.0f32, x));
+    let xc = select(x < -80.0f32, -80.0f32, select(x > 80.0f32, 80.0f32, x));
     let t = -xc * core::f32::consts::LOG2_E;
     let k = f32::floor(t);
     let f = t - k; // in [0, 1)
     let exp_bits = ((k as i32) + 127i32) << 23i32;
     let p2 = f32::reinterpret(exp_bits as u32);
-    // Degree-4 minimax approximation of 2^f on [0, 1)
+    // Degree-7 Taylor approximation of 2^f on [0, 1)
     let poly = 1.0f32
         + f * (core::f32::consts::LN_2
-            + f * (0.2402265f32 + f * (0.0555041f32 + f * 0.0096181f32)));
-    let exp_neg = p2 * poly;
-    x / (1.0f32 + exp_neg)
+            + f * (0.2402265f32
+                + f * (0.0555041f32
+                    + f * (0.009618129f32
+                        + f * (0.0013333558f32 + f * (0.0001540353f32 + f * 0.00001525273f32))))));
+    p2 * poly
 }
 
 /// Fused dot product of 8 `E2M1` nibbles packed in `w_word` against 8 activations (`x0`, `x1`).
 #[cube]
-pub fn dot_mxfp4_word(
-    w_word: u32,
-    x0: Vector<f32, Const<4>>,
-    x1: Vector<f32, Const<4>>,
-) -> f32 {
+pub fn dot_mxfp4_word(w_word: u32, x0: Vector<f32, Const<4>>, x1: Vector<f32, Const<4>>) -> f32 {
     let mut acc = 0.0f32;
     acc += e2m1_nibble_to_f32_cube(w_word) * x0.extract(0usize);
     acc += e2m1_nibble_to_f32_cube(w_word >> 4u32) * x0.extract(1usize);

@@ -29,12 +29,23 @@ pub struct SourceTensorInfo {
     pub byte_len: u64,
 }
 
-/// Abstract read-only source of checkpoint tensors backed by `mmap`.
+/// Read-only checkpoint source. Packing uses bounded element ranges.
 pub trait TensorSource: Send + Sync {
     fn format_name(&self) -> &'static str;
     fn source_path(&self) -> &str;
     fn tensors(&self) -> &[SourceTensorInfo];
-    fn read_f32(&self, name: &str) -> Result<Vec<f32>, OcpError>;
+    fn read_range(&self, name: &str, start: usize, len: usize) -> Result<Vec<f32>, OcpError>;
+    fn read_f32(&self, name: &str) -> Result<Vec<f32>, OcpError> {
+        let tensor = self
+            .tensors()
+            .iter()
+            .find(|t| t.name == name)
+            .ok_or_else(|| OcpError::TensorNotFound(name.into()))?;
+        self.read_range(name, 0, tensor.shape.iter().product())
+    }
+    fn integer_metadata(&self) -> std::collections::BTreeMap<String, Vec<i64>> {
+        Default::default()
+    }
 }
 
 /// Auto-detect and open a Safetensors file/directory or a GGUF file.

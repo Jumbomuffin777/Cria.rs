@@ -62,6 +62,8 @@ pub const fn align_up(value: usize, align: usize) -> usize {
     }
 }
 
+pub const DEFAULT_CHECKPOINT_BYTES: usize = 256 * 1024 * 1024;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -125,8 +127,10 @@ mod tests {
 
     #[test]
     fn qwen4_35b_a3b_core_and_ple_param_counts_and_rules() {
-        let model = ModelRecipe::from_file(recipes_root().join("models/qwen4-35b-a3b.toml")).unwrap();
-        let quant = QuantRecipe::from_file(recipes_root().join("quants/mxfp4-moe-mxfp8-attn.toml")).unwrap();
+        let model =
+            ModelRecipe::from_file(recipes_root().join("models/qwen4-35b-a3b.toml")).unwrap();
+        let quant = QuantRecipe::from_file(recipes_root().join("quants/mxfp4-moe-mxfp8-attn.toml"))
+            .unwrap();
         let matcher = quant.compile().unwrap();
 
         let specs = model.expected_tensor_specs();
@@ -159,31 +163,45 @@ mod tests {
 
         // Spot-check rule priority
         assert_eq!(
-            matcher.resolve("model.layers.0.gated_residual.proj_down.weight").format,
+            matcher
+                .resolve("model.layers.0.gated_residual.proj_down.weight")
+                .format,
             QuantFormat::Bf16
         );
         assert_eq!(
-            matcher.resolve("model.layers.2.ple.ngram_table.weight").tier_hint,
+            matcher
+                .resolve("model.layers.2.ple.ngram_table.weight")
+                .tier_hint,
             TierHint::RamOrNvme
         );
         assert_eq!(
-            matcher.resolve("model.layers.0.mlp.experts.7.gate_proj.weight").format,
+            matcher
+                .resolve("model.layers.0.mlp.experts.7.gate_proj.weight")
+                .format,
             QuantFormat::Mxfp4E2m1
         );
         assert_eq!(
-            matcher.resolve("model.layers.0.mlp.experts.7.gate_proj.weight").pack_layout,
+            matcher
+                .resolve("model.layers.0.mlp.experts.7.gate_proj.weight")
+                .pack_layout,
             PackLayout::ExpertGrouped
         );
         assert_eq!(
-            matcher.resolve("model.layers.3.self_attn.q_proj.weight").format,
+            matcher
+                .resolve("model.layers.3.self_attn.q_proj.weight")
+                .format,
             QuantFormat::Mxfp8E4m3
         );
         assert_eq!(
-            matcher.resolve("model.layers.0.linear_attn.in_proj_qkv.weight").format,
+            matcher
+                .resolve("model.layers.0.linear_attn.in_proj_qkv.weight")
+                .format,
             QuantFormat::Mxfp8E4m3
         );
         assert_eq!(
-            matcher.resolve("model.layers.0.linear_attn.conv1d.weight").format,
+            matcher
+                .resolve("model.layers.0.linear_attn.conv1d.weight")
+                .format,
             QuantFormat::Bf16
         );
     }

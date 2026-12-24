@@ -74,7 +74,10 @@ pub fn probe_system(bench_io: bool) -> SystemProbe {
         let wg_norm = wg.name.to_ascii_lowercase();
         if let Some(existing) = gpus.iter_mut().find(|g| {
             let g_norm = g.name.to_ascii_lowercase();
-            g.vendor_id == wg.vendor_id && (g_norm == wg_norm || g_norm.contains(&wg_norm) || wg_norm.contains(&g_norm))
+            !g.supports_vulkan
+                && g.supports_cuda
+                && g.vendor_id == wg.vendor_id
+                && (g_norm == wg_norm || g_norm.contains(&wg_norm) || wg_norm.contains(&g_norm))
         }) {
             existing.supports_vulkan |= wg.supports_vulkan;
             existing.supports_metal |= wg.supports_metal;
@@ -164,7 +167,9 @@ fn probe_cuda_devices() -> Vec<GpuDeviceInfo> {
     let mut out = Vec::new();
     // SAFETY: Dynamically calls CUDA driver API; gracefully returns empty vec if unavailable.
     unsafe {
-        if cuInit(0) != cudarc::driver::sys::cudaError_enum::CUDA_SUCCESS {
+        if !cudarc::driver::sys::is_culib_present()
+            || cuInit(0) != cudarc::driver::sys::cudaError_enum::CUDA_SUCCESS
+        {
             return out;
         }
         let mut count: i32 = 0;
@@ -322,7 +327,7 @@ fn probe_wgpu_devices() -> Vec<GpuDeviceInfo> {
             name: info.name,
             vendor,
             vendor_id: info.vendor,
-            total_vram_bytes: 0, // Vulkan doesn't expose exact VRAM via wgpu AdapterInfo alone
+            total_vram_bytes: adapter_memory(&adapter),
             compute_capability: None,
             sm_count: None,
             warp_size: None,
@@ -424,7 +429,10 @@ fn bench_temp_io() -> (Option<std::path::PathBuf>, Option<f64>, Option<f64>) {
     let t1 = Instant::now();
     let mut rand_bytes = 0usize;
     for i in 0..1024u64 {
-        let idx = (i.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)) % num_pages;
+        let idx = (i
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407))
+            % num_pages;
         if f.seek(SeekFrom::Start(idx * 4096)).is_ok()
             && let Ok(n) = f.read(&mut page)
         {
@@ -435,4 +443,42 @@ fn bench_temp_io() -> (Option<std::path::PathBuf>, Option<f64>, Option<f64>) {
     let rand_mb_s = (rand_bytes as f64 / (1024.0 * 1024.0)) / rand_secs;
 
     (canon_dir, Some(seq_mb_s), Some(rand_mb_s))
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a Vulkan or Metal GPU"]
+fn native_adapter_reports_memory_without_cuda() {
+    let adapters = probe_wgpu_devices();
+    assert!(!adapters.is_empty());
+    for device in adapters {
+        eprintln!("{} reports {} bytes", device.name, device.total_vram_bytes);
+        assert!(device.total_vram_bytes > 0);
+    }
+}
+
+fn adapter_memory(adapter: &wgpu::Adapter) -> u64 {
+    // SAFETY: read-only query while the adapter guard keeps the instance/device alive.
+    #[cfg(not(target_vendor = "apple"))]
+    unsafe {
+        if let Some(vk) = adapter.as_hal::<wgpu::hal::api::Vulkan>() {
+            let mem = vk
+                .shared_instance()
+                .raw_instance()
+                .get_physical_device_memory_properties(vk.raw_physical_device());
+            return mem.memory_heaps[..mem.memory_heap_count as usize]
+                .iter()
+                .filter(|heap| heap.flags.contains(ash::vk::MemoryHeapFlags::DEVICE_LOCAL))
+                .map(|heap| heap.size)
+                .sum();
+        }
+    }
+    #[cfg(target_vendor = "apple")]
+    unsafe {
+        use objc2_metal::MTLDevice;
+        if let Some(metal) = adapter.as_hal::<wgpu::hal::api::Metal>() {
+            return metal.raw_device().recommendedMaxWorkingSetSize();
+        }
+    }
+    0
 }

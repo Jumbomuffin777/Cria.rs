@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 bytemuck = { workspace = true }
+cria-planner = { workspace = true }
 cria-kernels = { workspace = true }
 cria-ocp = { workspace = true }
 cria-recipes = { workspace = true }

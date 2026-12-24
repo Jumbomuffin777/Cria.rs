@@ -8,6 +8,8 @@ use std::path::Path;
 /// Declarative description of a model family's topology and tensor naming.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelRecipe {
+    #[serde(default)]
+    pub qwen4: Option<Qwen4Config>,
     pub schema_version: u32,
     pub meta: ModelMeta,
     pub dimensions: ModelDimensions,
@@ -125,6 +127,8 @@ pub enum AttentionKind {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AttentionConfig {
+    #[serde(default = "full_rope")]
+    pub partial_rotary_factor: f64,
     #[serde(default)]
     pub kind: AttentionKind,
     pub num_heads: usize,
@@ -140,6 +144,21 @@ pub struct AttentionConfig {
     pub indexer_block_size: Option<usize>,
     #[serde(default)]
     pub top_k_blocks: Option<usize>,
+}
+
+fn full_rope() -> f64 {
+    1.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Qwen4Config {
+    pub source_prefix: String,
+    pub indexer_heads: usize,
+    pub indexer_dim: usize,
+    pub ple_shards: usize,
+    pub ple_heads_per_order: usize,
+    pub ple_kernel: usize,
+    pub eos: u32,
 }
 
 fn default_rope_theta() -> f64 {
@@ -296,6 +315,34 @@ impl LogicalTensorSpec {
 }
 
 impl ModelRecipe {
+    /// Both planning and dispatch must agree on the layout and placement of contiguous KV.
+    pub fn uses_device_kv(&self) -> bool {
+        self.residual.kind == ResidualKind::Standard
+            && (0..self.dimensions.num_layers).all(|l| {
+                matches!(
+                    self.layer_pattern.kind_at(l),
+                    LayerKind::GqaDense | LayerKind::GqaMoe
+                )
+            })
+            && !self.ple.enabled
+            && self.dimensions.hidden_size.is_multiple_of(32)
+            && self.attention.as_ref().is_some_and(|a| {
+                a.kind == AttentionKind::Gqa
+                    && a.qk_norm
+                    && a.head_dim.is_multiple_of(32)
+                    && a.head_dim <= 256
+                    && a.partial_rotary_factor == 1.
+            })
+            && self
+                .moe
+                .as_ref()
+                .is_none_or(|m| m.norm_topk_prob && m.num_shared_experts == 0)
+            && self
+                .dimensions
+                .intermediate_size
+                .is_none_or(|n| n.is_multiple_of(32))
+    }
+
     pub fn from_toml_str(s: &str) -> Result<Self, RecipeError> {
         let recipe: Self = toml::from_str(s)?;
         recipe.validate()?;
@@ -343,33 +390,34 @@ impl ModelRecipe {
                 "gated_multi_branch residual requires branches >= 2 and bottleneck_rank > 0".into(),
             ));
         }
-        let needs_linear = self
-            .layer_pattern
-            .repeat
-            .contains(&LayerKind::DeltaNetMoe);
+        let needs_linear = self.layer_pattern.repeat.contains(&LayerKind::DeltaNetMoe);
         if needs_linear && self.linear_attention.is_none() {
             return Err(RecipeError::Validation(
                 "layer_pattern includes deltanet_moe but [linear_attention] is missing".into(),
             ));
         }
-        let needs_attn = self
-            .layer_pattern
-            .repeat
-            .iter()
-            .any(|k| matches!(k, LayerKind::QsaMoe | LayerKind::GqaMoe | LayerKind::GqaDense));
+        let needs_attn = self.layer_pattern.repeat.iter().any(|k| {
+            matches!(
+                k,
+                LayerKind::QsaMoe | LayerKind::GqaMoe | LayerKind::GqaDense
+            )
+        });
         if needs_attn && self.attention.is_none() {
             return Err(RecipeError::Validation(
                 "layer_pattern includes attention layer but [attention] is missing".into(),
             ));
         }
-        let needs_moe = self
-            .layer_pattern
-            .repeat
-            .iter()
-            .any(|k| matches!(k, LayerKind::DeltaNetMoe | LayerKind::QsaMoe | LayerKind::GqaMoe));
+        let needs_moe = self.layer_pattern.repeat.iter().any(|k| {
+            matches!(
+                k,
+                LayerKind::DeltaNetMoe | LayerKind::QsaMoe | LayerKind::GqaMoe
+            )
+        });
         if needs_moe {
             let moe = self.moe.as_ref().ok_or_else(|| {
-                RecipeError::Validation("layer_pattern includes MoE layer but [moe] is missing".into())
+                RecipeError::Validation(
+                    "layer_pattern includes MoE layer but [moe] is missing".into(),
+                )
             })?;
             if moe.num_routed_experts == 0 || moe.num_experts_per_tok == 0 {
                 return Err(RecipeError::Validation(
@@ -381,6 +429,48 @@ impl ModelRecipe {
                     "moe.num_experts_per_tok cannot exceed num_routed_experts".into(),
                 ));
             }
+        }
+        if let Some(q) = &self.qwen4
+            && (q.ple_kernel == 0
+                || q.ple_shards == 0
+                || q.ple_heads_per_order == 0
+                || q.indexer_dim == 0
+                || q.indexer_heads == 0
+                || self.attention.as_ref().is_none_or(|a| {
+                    a.kind != AttentionKind::Qsa
+                        || a.indexer_block_size.unwrap_or(0) == 0
+                        || a.top_k_blocks.unwrap_or(0) == 0
+                        || a.head_dim / 2 != q.indexer_dim
+                        || (a.head_dim as f64 * a.partial_rotary_factor) as usize > q.indexer_dim
+                })
+                || self.residual.kind != ResidualKind::GatedMultiBranch
+                || self.linear_attention.is_none()
+                || self
+                    .moe
+                    .as_ref()
+                    .is_none_or(|m| m.num_shared_experts != 1 || !m.norm_topk_prob)
+                || self.ple.ngram_orders != [2, 3]
+                || !self.ple.table_entries.is_multiple_of(q.ple_shards)
+                || !self
+                    .ple
+                    .embed_dim
+                    .is_multiple_of(q.ple_heads_per_order * self.ple.ngram_orders.len()))
+        {
+            return Err(RecipeError::Validation(
+                "invalid Qwen4 shard or head dimensions".into(),
+            ));
+        }
+        if let Some(a) = &self.attention
+            && (!(0.0..=1.0).contains(&a.partial_rotary_factor)
+                || a.partial_rotary_factor == 0.0
+                || a.head_dim == 0
+                || a.num_heads == 0
+                || a.num_kv_heads == 0
+                || !a.num_heads.is_multiple_of(a.num_kv_heads))
+        {
+            return Err(RecipeError::Validation(
+                "invalid attention dimensions".into(),
+            ));
         }
         if self.ple.enabled {
             if self.ple.inject_layer >= self.dimensions.num_layers {
@@ -398,7 +488,13 @@ impl ModelRecipe {
     }
 
     /// Resolve a tensor name from `[tensor_map]` or fall back to the canonical pattern.
-    pub fn tensor_name(&self, key: &str, default_pattern: &str, layer: Option<usize>, expert: Option<usize>) -> String {
+    pub fn tensor_name(
+        &self,
+        key: &str,
+        default_pattern: &str,
+        layer: Option<usize>,
+        expert: Option<usize>,
+    ) -> String {
         let mut pat = self
             .tensor_map
             .get(key)
@@ -488,8 +584,8 @@ impl ModelRecipe {
             match kind {
                 LayerKind::DeltaNetMoe => {
                     let lin = self.linear_attention.as_ref().expect("validated");
-                    let qkv_dim =
-                        2 * lin.num_k_heads * lin.key_head_dim + lin.num_v_heads * lin.value_head_dim;
+                    let qkv_dim = 2 * lin.num_k_heads * lin.key_head_dim
+                        + lin.num_v_heads * lin.value_head_dim;
                     let v_dim = lin.num_v_heads * lin.value_head_dim;
                     specs.push(LogicalTensorSpec {
                         name: format!("model.layers.{layer}.linear_attn.in_proj_qkv.weight"),
@@ -639,7 +735,10 @@ impl ModelRecipe {
             }
 
             // MoE / FFN sublayer
-            if matches!(kind, LayerKind::DeltaNetMoe | LayerKind::QsaMoe | LayerKind::GqaMoe) {
+            if matches!(
+                kind,
+                LayerKind::DeltaNetMoe | LayerKind::QsaMoe | LayerKind::GqaMoe
+            ) {
                 let moe = self.moe.as_ref().expect("validated");
                 specs.push(LogicalTensorSpec {
                     name: self.tensor_name(
@@ -815,6 +914,138 @@ impl ModelRecipe {
             });
         }
 
+        if let Some(q) = &self.qwen4 {
+            self.qwen4_specs(q, &mut specs);
+        }
         specs
+    }
+
+    fn qwen4_specs(&self, q: &Qwen4Config, specs: &mut Vec<LogicalTensorSpec>) {
+        use TensorCategory::*;
+        let h = self.dimensions.hidden_size;
+        let b = self.residual.branches;
+        let rank = self.residual.bottleneck_rank;
+        let width = b * h;
+        specs.retain(|t| {
+            !matches!(t.category, Residual | Ple)
+                && !t.name.ends_with("layernorm.weight")
+                && !t.name.contains("self_attn.indexer_")
+                && t.name != "model.norm.weight"
+        });
+        for spec in specs.iter_mut() {
+            if spec.name.ends_with(".self_attn.q_proj.weight") {
+                spec.shape[0] *= 2;
+            }
+            if spec.name.ends_with(".conv1d.weight") {
+                spec.shape.insert(1, 1);
+            }
+        }
+        let mut add = |name: String, shape: Vec<usize>, category, layer| {
+            specs.push(LogicalTensorSpec {
+                name,
+                shape,
+                category,
+                layer,
+                expert: None,
+            })
+        };
+        for i in 0..=self.dimensions.num_layers {
+            let last = i == self.dimensions.num_layers;
+            let l = (!last).then_some(i);
+            let names = if last {
+                vec!["model.hyper_connection_mixer".to_string()]
+            } else {
+                vec![
+                    format!("model.layers.{i}.attn_hyper_connection"),
+                    format!("model.layers.{i}.mlp_hyper_connection"),
+                ]
+            };
+            for prefix in names {
+                add(format!("{prefix}.hc_norm.weight"), vec![width], Residual, l);
+                add(
+                    format!("{prefix}.input_mix_weight_down.weight"),
+                    vec![rank, width],
+                    Residual,
+                    l,
+                );
+                add(
+                    format!("{prefix}.input_mix_weight_up.weight"),
+                    vec![width, rank],
+                    Residual,
+                    l,
+                );
+                if !last {
+                    add(
+                        format!("{prefix}.block_inject_weight.weight"),
+                        vec![b, width],
+                        Residual,
+                        l,
+                    );
+                }
+            }
+            if last {
+                break;
+            }
+            if self.layer_pattern.kind_at(i) == LayerKind::DeltaNetMoe {
+                for key in ["A_log", "dt_bias"] {
+                    add(
+                        format!("model.layers.{i}.linear_attn.{key}"),
+                        vec![self.linear_attention.as_ref().unwrap().num_v_heads],
+                        LinearAttention,
+                        l,
+                    );
+                }
+            } else {
+                let base = format!("model.layers.{i}.self_attn.indexer");
+                add(
+                    format!("{base}.index_qk_proj.weight"),
+                    vec![(q.indexer_heads + 1) * q.indexer_dim, h],
+                    Attention,
+                    l,
+                );
+                for name in ["q", "k"] {
+                    add(
+                        format!("{base}.{name}_layernorm.weight"),
+                        vec![q.indexer_dim],
+                        Norm,
+                        l,
+                    );
+                }
+            }
+            if i == self.ple.inject_layer && self.ple.enabled {
+                let base = format!("model.layers.{i}.ple");
+                add(
+                    format!("{base}.conv1d.weight"),
+                    vec![width, 1, q.ple_kernel],
+                    Ple,
+                    l,
+                );
+                for name in ["norm_conv", "norm_key", "norm_query"] {
+                    add(format!("{base}.{name}.weight"), vec![width], Ple, l);
+                }
+                add(
+                    format!("{base}.key_proj.weight"),
+                    vec![width, self.ple.embed_dim],
+                    Ple,
+                    l,
+                );
+                add(
+                    format!("{base}.value_proj.weight"),
+                    vec![h, self.ple.embed_dim],
+                    Ple,
+                    l,
+                );
+                let dim =
+                    self.ple.embed_dim / (q.ple_heads_per_order * self.ple.ngram_orders.len());
+                for n in 0..q.ple_shards {
+                    add(
+                        format!("{base}.ple_embedding.ngram_embedding.shard_{n}.weight"),
+                        vec![self.ple.table_entries / q.ple_shards, dim],
+                        Ple,
+                        l,
+                    );
+                }
+            }
+        }
     }
 }

@@ -3,6 +3,9 @@
 //! paged QSA/GQA KV cache, zero-copy `mmap` embeddings, and zero-copy `mmap` PLE offload (`0 B` in VRAM).
 
 use crate::RuntimeError;
+use crate::qwen4::{Indexer, Lexical, offset_norm};
+use cria_kernels::resident;
+mod hybrid;
 use crate::expert_cache::{
     ExpertCacheSnapshot, ExpertCacheTelemetry, NvmeExpertPrefetcher, TieredExpertConfig,
     TieredLayerExperts, read_f32_handle, upload_padded_u32,
@@ -22,6 +25,7 @@ use cria_recipes::{AttentionKind, LayerKind, ModelRecipe, QuantFormat, ResidualK
 use cubecl::prelude::*;
 use cubecl::server::Handle;
 use half::bf16;
+use hybrid::Hyper;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -69,6 +73,10 @@ impl GpuQuantMatrix {
         } else {
             client.create_from_slice(bytemuck::cast_slice(&x[..self.k_padded]))
         };
+        read_f32_handle(client, self.device(client, x_h)?)
+    }
+
+    fn device(&self, client: &Client, x_h: Handle) -> Result<Handle, RuntimeError> {
         let out_h = client.empty(self.m * 4);
         match self.format {
             QuantFormat::Mxfp4E2m1 => {
@@ -121,11 +129,12 @@ impl GpuQuantMatrix {
                 )));
             }
         }
-        read_f32_handle(client, out_h)
+        Ok(out_h)
     }
 }
 
 struct GpuDeltaNetWeights {
+    decay: Option<(Vec<f32>, Vec<f32>)>,
     in_qkv: GpuQuantMatrix,
     in_z: GpuQuantMatrix,
     in_a: GpuQuantMatrix,
@@ -136,6 +145,7 @@ struct GpuDeltaNetWeights {
 }
 
 struct GpuQsaWeights {
+    fused: Option<(GpuQuantMatrix, Indexer)>,
     q_proj: GpuQuantMatrix,
     k_proj: GpuQuantMatrix,
     v_proj: GpuQuantMatrix,
@@ -171,7 +181,18 @@ enum GpuFfnWeights {
     },
 }
 
+struct DeviceWeights {
+    pre: Handle,
+    post: Handle,
+    qn: Handle,
+    kn: Handle,
+    router: Option<GpuQuantMatrix>,
+}
+
 struct GpuLayerWeights {
+    device: Option<DeviceWeights>,
+    hyper: Option<(Hyper, Hyper)>,
+    routing: Option<(GpuQuantMatrix, GpuQuantMatrix)>,
     in_norm_w: Vec<f32>,
     post_norm_w: Vec<f32>,
     res_down_w: Option<Vec<f32>>,
@@ -198,8 +219,11 @@ pub struct GpuEngine {
     embed_name: String,
     embed_cached: Option<Vec<f32>>,
     final_norm_w: Vec<f32>,
+    device_norm: Option<Handle>,
     lm_head: GpuQuantMatrix,
     ple_table: Option<MmapPleTable>,
+    lexical: Option<Lexical>,
+    final_hyper: Option<Hyper>,
     prefetcher: Option<NvmeExpertPrefetcher>,
     tiered_cfg: TieredExpertConfig,
     telemetry: Arc<ExpertCacheTelemetry>,
@@ -209,6 +233,7 @@ pub struct GpuEngine {
 }
 
 enum MixerCall<'a> {
+    Ple(&'a Lexical, &'a [u32], &'a [f32]),
     DeltaNet {
         lin: &'a cria_recipes::LinearAttentionConfig,
         qkv: &'a [f32],
@@ -238,7 +263,11 @@ impl GpuEngine {
     /// Load `bundle` onto a single GPU `client` with all experts resident in VRAM (v0.2 fast path).
     pub fn load_single(bundle: Arc<OcpBundle>, client: Client) -> Result<Self, RuntimeError> {
         let num_layers = bundle.manifest.model_recipe.dimensions.num_layers;
-        Self::load_stages_with_config(bundle, vec![(client, 0..num_layers)], TieredExpertConfig::default())
+        Self::load_stages_with_config(
+            bundle,
+            vec![(client, 0..num_layers)],
+            TieredExpertConfig::default(),
+        )
     }
 
     /// Load `bundle` onto a single GPU `client` with explicit 3-tier expert cache bounds.
@@ -249,6 +278,64 @@ impl GpuEngine {
     ) -> Result<Self, RuntimeError> {
         let num_layers = bundle.manifest.model_recipe.dimensions.num_layers;
         Self::load_stages_with_config(bundle, vec![(client, 0..num_layers)], tiered_cfg)
+    }
+
+    /// Resolve each nonempty stage on its assigned device. Only pipeline placement is executable.
+    pub fn from_plan(
+        bundle: Arc<OcpBundle>,
+        plan: &cria_planner::ExecutionPlan,
+        mut client_for: impl FnMut(usize) -> Result<Client, RuntimeError>,
+        mut config: TieredExpertConfig,
+    ) -> Result<Self, RuntimeError> {
+        use cria_planner::ParallelismStrategy;
+        if !matches!(
+            plan.parallelism,
+            ParallelismStrategy::SingleGpu | ParallelismStrategy::PipelineParallel
+        ) || plan.model_id != bundle.manifest.model_recipe.meta.id
+            || plan.quant_id != bundle.manifest.quant_recipe.meta.id
+        {
+            return Err(RuntimeError::Model(
+                "incompatible model, quant or parallelism in plan".into(),
+            ));
+        }
+        let mut stages = Vec::new();
+        let mut vram_limits = Vec::new();
+        let mut next = 0;
+        let mut ids = std::collections::HashSet::new();
+        for g in &plan.gpus {
+            let n = g.assigned_layers.len();
+            if n == 0 {
+                continue;
+            }
+            if !ids.insert(g.gpu_index)
+                || g.headroom_bytes < 0
+                || g.assigned_layers.iter().copied().ne(next..next + n)
+            {
+                return Err(RuntimeError::Model(
+                    "invalid or oversubscribed pipeline stage".into(),
+                ));
+            }
+            let cap = (g.hot_experts_resident < g.total_routed_experts_assigned)
+                .then(|| g.hot_experts_resident / n);
+            vram_limits.push(match (cap, config.max_vram_experts_per_layer) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            });
+            stages.push((client_for(g.gpu_index)?, next..next + n));
+            next += n;
+        }
+        if next != bundle.manifest.model_recipe.dimensions.num_layers {
+            return Err(RuntimeError::Model("incomplete pipeline coverage".into()));
+        }
+        if plan.tiers.routed_experts_total_bytes > 0
+            && let Some(moe) = &bundle.manifest.model_recipe.moe
+        {
+            let cap = (plan.tiers.ram_expert_bytes as u128 * moe.num_routed_experts as u128
+                / plan.tiers.routed_experts_total_bytes as u128) as usize;
+            config.max_ram_experts_per_layer =
+                Some(config.max_ram_experts_per_layer.unwrap_or(cap).min(cap));
+        }
+        Self::load_pipeline(bundle, stages, config, vram_limits)
     }
 
     /// Load `bundle` across `N` asymmetric pipeline stages (`(client, layer_range)`).
@@ -265,6 +352,33 @@ impl GpuEngine {
         stage_specs: Vec<(Client, Range<usize>)>,
         tiered_cfg: TieredExpertConfig,
     ) -> Result<Self, RuntimeError> {
+        let limits = vec![tiered_cfg.max_vram_experts_per_layer; stage_specs.len()];
+        Self::load_pipeline(bundle, stage_specs, tiered_cfg, limits)
+    }
+
+    fn load_pipeline(
+        bundle: Arc<OcpBundle>,
+        stage_specs: Vec<(Client, Range<usize>)>,
+        tiered_cfg: TieredExpertConfig,
+        vram_limits: Vec<Option<usize>>,
+    ) -> Result<Self, RuntimeError> {
+        if stage_specs.is_empty()
+            || stage_specs.iter().flat_map(|(_, r)| r.clone()).ne(0..bundle
+                .manifest
+                .model_recipe
+                .dimensions
+                .num_layers)
+        {
+            return Err(RuntimeError::Model(
+                "pipeline must cover every layer exactly once in order".into(),
+            ));
+        }
+        bundle
+            .manifest
+            .model_recipe
+            .validate()
+            .map_err(|e| RuntimeError::Model(e.to_string()))?;
+        crate::validate_experts(&bundle)?;
         let model = bundle.manifest.model_recipe.clone();
         let h = model.dimensions.hidden_size;
         let branches = if model.residual.kind == ResidualKind::GatedMultiBranch {
@@ -281,8 +395,25 @@ impl GpuEngine {
             Some(bundle.dequantize(&embed_name)?)
         };
 
-        let final_norm_w =
-            bundle.dequantize(&model.tensor_name("final_norm", "model.norm.weight", None, None))?;
+        let official = model.qwen4.is_some();
+        let final_hyper = official
+            .then(|| {
+                Hyper::load(
+                    &stage_specs.last().unwrap().0,
+                    &bundle,
+                    "model.hyper_connection_mixer",
+                    true,
+                )
+            })
+            .transpose()?;
+        let lexical = (official && model.ple.enabled)
+            .then(|| Lexical::load(&bundle, &model))
+            .transpose()?;
+        let final_norm_w = if official {
+            vec![]
+        } else {
+            bundle.dequantize(&model.tensor_name("final_norm", "model.norm.weight", None, None))?
+        };
 
         let last_client = &stage_specs.last().expect("at least one stage").0;
         let lm_head_name = if model.dimensions.tie_word_embeddings {
@@ -292,7 +423,7 @@ impl GpuEngine {
         };
         let lm_head = GpuQuantMatrix::upload(last_client, &bundle, &lm_head_name)?;
 
-        let ple_table = if model.ple.enabled {
+        let ple_table = if !official && model.ple.enabled {
             let name = model.tensor_name(
                 "ple_table",
                 "model.layers.{layer}.ple.ngram_table.weight",
@@ -305,7 +436,7 @@ impl GpuEngine {
         };
 
         let telemetry = Arc::new(ExpertCacheTelemetry::default());
-        let needs_prefetcher = tiered_cfg.max_vram_experts_per_layer.is_some();
+        let needs_prefetcher = vram_limits.iter().any(Option::is_some);
         let prefetcher = needs_prefetcher.then(|| NvmeExpertPrefetcher::new(Arc::clone(&bundle)));
 
         let mut layer_deltanet_idx = Vec::with_capacity(model.dimensions.num_layers);
@@ -326,22 +457,51 @@ impl GpuEngine {
 
         let world_size = stage_specs.len();
         let mut stages = Vec::with_capacity(world_size);
-        for (client, range) in stage_specs {
+        let resident = model.uses_device_kv();
+        let device_norm = resident.then(|| upload_norm(last_client, &final_norm_w));
+        for ((client, range), limit) in stage_specs.into_iter().zip(vram_limits) {
+            let stage_config = TieredExpertConfig {
+                max_vram_experts_per_layer: limit,
+                ..tiered_cfg.clone()
+            };
             let mut layers = Vec::with_capacity(range.len());
             for layer in range.clone() {
-                let in_norm_w = bundle.dequantize(&model.tensor_name(
-                    "input_norm",
-                    "model.layers.{layer}.input_layernorm.weight",
-                    Some(layer),
-                    None,
-                ))?;
-                let post_norm_w = bundle.dequantize(&model.tensor_name(
-                    "post_attn_norm",
-                    "model.layers.{layer}.post_attention_layernorm.weight",
-                    Some(layer),
-                    None,
-                ))?;
-                let (res_down_w, res_up_w, res_branch_norm_w) = if branches > 1 {
+                let hyper = if official {
+                    Some((
+                        Hyper::load(
+                            &client,
+                            &bundle,
+                            &format!("model.layers.{layer}.attn_hyper_connection"),
+                            false,
+                        )?,
+                        Hyper::load(
+                            &client,
+                            &bundle,
+                            &format!("model.layers.{layer}.mlp_hyper_connection"),
+                            false,
+                        )?,
+                    ))
+                } else {
+                    None
+                };
+                let (in_norm_w, post_norm_w) = if official {
+                    (vec![], vec![])
+                } else {
+                    let in_norm_w = bundle.dequantize(&model.tensor_name(
+                        "input_norm",
+                        "model.layers.{layer}.input_layernorm.weight",
+                        Some(layer),
+                        None,
+                    ))?;
+                    let post_norm_w = bundle.dequantize(&model.tensor_name(
+                        "post_attn_norm",
+                        "model.layers.{layer}.post_attention_layernorm.weight",
+                        Some(layer),
+                        None,
+                    ))?;
+                    (in_norm_w, post_norm_w)
+                };
+                let (res_down_w, res_up_w, res_branch_norm_w) = if !official && branches > 1 {
                     (
                         Some(bundle.dequantize(&format!(
                             "model.layers.{layer}.gated_residual.proj_down.weight"
@@ -359,42 +519,57 @@ impl GpuEngine {
 
                 let kind = model.layer_pattern.kind_at(layer);
                 let mixer = match kind {
-                    LayerKind::DeltaNetMoe => GpuMixerWeights::DeltaNet(Box::new(GpuDeltaNetWeights {
-                        in_qkv: GpuQuantMatrix::upload(
-                            &client,
-                            &bundle,
-                            &format!("model.layers.{layer}.linear_attn.in_proj_qkv.weight"),
-                        )?,
-                        in_z: GpuQuantMatrix::upload(
-                            &client,
-                            &bundle,
-                            &format!("model.layers.{layer}.linear_attn.in_proj_z.weight"),
-                        )?,
-                        in_a: GpuQuantMatrix::upload(
-                            &client,
-                            &bundle,
-                            &format!("model.layers.{layer}.linear_attn.in_proj_a.weight"),
-                        )?,
-                        in_b: GpuQuantMatrix::upload(
-                            &client,
-                            &bundle,
-                            &format!("model.layers.{layer}.linear_attn.in_proj_b.weight"),
-                        )?,
-                        conv1d_w: bundle.dequantize(&format!(
-                            "model.layers.{layer}.linear_attn.conv1d.weight"
-                        ))?,
-                        norm_w: bundle.dequantize(&format!(
-                            "model.layers.{layer}.linear_attn.norm.weight"
-                        ))?,
-                        out_proj: GpuQuantMatrix::upload(
-                            &client,
-                            &bundle,
-                            &format!("model.layers.{layer}.linear_attn.out_proj.weight"),
-                        )?,
-                    })),
+                    LayerKind::DeltaNetMoe => {
+                        GpuMixerWeights::DeltaNet(Box::new(GpuDeltaNetWeights {
+                            decay: if official {
+                                Some((
+                                    bundle.dequantize(&format!(
+                                        "model.layers.{layer}.linear_attn.A_log"
+                                    ))?,
+                                    bundle.dequantize(&format!(
+                                        "model.layers.{layer}.linear_attn.dt_bias"
+                                    ))?,
+                                ))
+                            } else {
+                                None
+                            },
+                            in_qkv: GpuQuantMatrix::upload(
+                                &client,
+                                &bundle,
+                                &format!("model.layers.{layer}.linear_attn.in_proj_qkv.weight"),
+                            )?,
+                            in_z: GpuQuantMatrix::upload(
+                                &client,
+                                &bundle,
+                                &format!("model.layers.{layer}.linear_attn.in_proj_z.weight"),
+                            )?,
+                            in_a: GpuQuantMatrix::upload(
+                                &client,
+                                &bundle,
+                                &format!("model.layers.{layer}.linear_attn.in_proj_a.weight"),
+                            )?,
+                            in_b: GpuQuantMatrix::upload(
+                                &client,
+                                &bundle,
+                                &format!("model.layers.{layer}.linear_attn.in_proj_b.weight"),
+                            )?,
+                            conv1d_w: bundle.dequantize(&format!(
+                                "model.layers.{layer}.linear_attn.conv1d.weight"
+                            ))?,
+                            norm_w: bundle.dequantize(&format!(
+                                "model.layers.{layer}.linear_attn.norm.weight"
+                            ))?,
+                            out_proj: GpuQuantMatrix::upload(
+                                &client,
+                                &bundle,
+                                &format!("model.layers.{layer}.linear_attn.out_proj.weight"),
+                            )?,
+                        }))
+                    }
                     LayerKind::QsaMoe | LayerKind::GqaMoe | LayerKind::GqaDense => {
                         let attn = model.attention.as_ref().expect("validated");
-                        let (indexer_q, indexer_k) = if attn.kind == AttentionKind::Qsa {
+                        let (indexer_q, indexer_k) = if !official && attn.kind == AttentionKind::Qsa
+                        {
                             (
                                 Some(GpuQuantMatrix::upload(
                                     &client,
@@ -411,6 +586,30 @@ impl GpuEngine {
                             (None, None)
                         };
                         GpuMixerWeights::Qsa(Box::new(GpuQsaWeights {
+                            fused: if official {
+                                let prefix = format!("model.layers.{layer}.self_attn.indexer");
+                                Some((
+                                    GpuQuantMatrix::upload(
+                                        &client,
+                                        &bundle,
+                                        &format!("{prefix}.index_qk_proj.weight"),
+                                    )?,
+                                    Indexer {
+                                        q_norm: offset_norm(
+                                            bundle.dequantize(&format!(
+                                                "{prefix}.q_layernorm.weight"
+                                            ))?,
+                                        ),
+                                        k_norm: offset_norm(
+                                            bundle.dequantize(&format!(
+                                                "{prefix}.k_layernorm.weight"
+                                            ))?,
+                                        ),
+                                    },
+                                ))
+                            } else {
+                                None
+                            },
                             q_proj: GpuQuantMatrix::upload(
                                 &client,
                                 &bundle,
@@ -441,16 +640,18 @@ impl GpuEngine {
                                 .dequantize(&format!("model.layers.{layer}.self_attn.v_proj.bias"))
                                 .ok(),
                             q_norm_w: if attn.qk_norm {
-                                Some(bundle.dequantize(&format!(
+                                let w = bundle.dequantize(&format!(
                                     "model.layers.{layer}.self_attn.q_norm.weight"
-                                ))?)
+                                ))?;
+                                Some(if official { offset_norm(w) } else { w })
                             } else {
                                 None
                             },
                             k_norm_w: if attn.qk_norm {
-                                Some(bundle.dequantize(&format!(
+                                let w = bundle.dequantize(&format!(
                                     "model.layers.{layer}.self_attn.k_norm.weight"
-                                ))?)
+                                ))?;
+                                Some(if official { offset_norm(w) } else { w })
                             } else {
                                 None
                             },
@@ -474,40 +675,36 @@ impl GpuEngine {
                         moe.num_routed_experts,
                         h,
                         moe.moe_intermediate_size,
-                        &tiered_cfg,
+                        &stage_config,
                         &telemetry,
                     )?;
-                    let (shared_gate, shared_up, shared_down, shared_gate_vec) =
-                        if moe.num_shared_experts > 0 {
-                            (
-                                Some(GpuQuantMatrix::upload(
-                                    &client,
-                                    &bundle,
-                                    &format!(
-                                        "model.layers.{layer}.mlp.shared_expert.gate_proj.weight"
-                                    ),
-                                )?),
-                                Some(GpuQuantMatrix::upload(
-                                    &client,
-                                    &bundle,
-                                    &format!(
-                                        "model.layers.{layer}.mlp.shared_expert.up_proj.weight"
-                                    ),
-                                )?),
-                                Some(GpuQuantMatrix::upload(
-                                    &client,
-                                    &bundle,
-                                    &format!(
-                                        "model.layers.{layer}.mlp.shared_expert.down_proj.weight"
-                                    ),
-                                )?),
-                                Some(bundle.dequantize(&format!(
-                                    "model.layers.{layer}.mlp.shared_expert_gate.weight"
-                                ))?),
-                            )
-                        } else {
-                            (None, None, None, None)
-                        };
+                    let (shared_gate, shared_up, shared_down, shared_gate_vec) = if moe
+                        .num_shared_experts
+                        > 0
+                    {
+                        (
+                            Some(GpuQuantMatrix::upload(
+                                &client,
+                                &bundle,
+                                &format!("model.layers.{layer}.mlp.shared_expert.gate_proj.weight"),
+                            )?),
+                            Some(GpuQuantMatrix::upload(
+                                &client,
+                                &bundle,
+                                &format!("model.layers.{layer}.mlp.shared_expert.up_proj.weight"),
+                            )?),
+                            Some(GpuQuantMatrix::upload(
+                                &client,
+                                &bundle,
+                                &format!("model.layers.{layer}.mlp.shared_expert.down_proj.weight"),
+                            )?),
+                            Some(bundle.dequantize(&format!(
+                                "model.layers.{layer}.mlp.shared_expert_gate.weight"
+                            ))?),
+                        )
+                    } else {
+                        (None, None, None, None)
+                    };
                     GpuFfnWeights::Moe {
                         router_w,
                         experts,
@@ -536,18 +733,66 @@ impl GpuEngine {
                     }
                 };
 
-                let ple_proj_w = if model.ple.enabled && model.ple.inject_layer == layer {
-                    Some(bundle.dequantize(&model.tensor_name(
-                        "ple_proj",
-                        "model.layers.{layer}.ple.proj.weight",
-                        Some(layer),
-                        None,
-                    ))?)
+                let ple_proj_w =
+                    if !official && model.ple.enabled && model.ple.inject_layer == layer {
+                        Some(bundle.dequantize(&model.tensor_name(
+                            "ple_proj",
+                            "model.layers.{layer}.ple.proj.weight",
+                            Some(layer),
+                            None,
+                        ))?)
+                    } else {
+                        None
+                    };
+
+                let device = if resident
+                    && let GpuMixerWeights::Qsa(qsa) = &mixer
+                    && qsa.q_bias.is_none()
+                    && qsa.k_bias.is_none()
+                    && qsa.v_bias.is_none()
+                {
+                    Some(DeviceWeights {
+                        pre: upload_norm(&client, &in_norm_w),
+                        post: upload_norm(&client, &post_norm_w),
+                        qn: client.create_from_slice(bytemuck::cast_slice(
+                            qsa.q_norm_w.as_ref().unwrap(),
+                        )),
+                        kn: client.create_from_slice(bytemuck::cast_slice(
+                            qsa.k_norm_w.as_ref().unwrap(),
+                        )),
+                        router: if model.moe.is_some() {
+                            Some(GpuQuantMatrix::upload(
+                                &client,
+                                &bundle,
+                                &format!("model.layers.{layer}.mlp.gate.weight"),
+                            )?)
+                        } else {
+                            None
+                        },
+                    })
                 } else {
                     None
                 };
-
+                let routing = if official {
+                    Some((
+                        GpuQuantMatrix::upload(
+                            &client,
+                            &bundle,
+                            &format!("model.layers.{layer}.mlp.gate.weight"),
+                        )?,
+                        GpuQuantMatrix::upload(
+                            &client,
+                            &bundle,
+                            &format!("model.layers.{layer}.mlp.shared_expert_gate.weight"),
+                        )?,
+                    ))
+                } else {
+                    None
+                };
                 layers.push(GpuLayerWeights {
+                    routing,
+                    device,
+                    hyper,
                     in_norm_w,
                     post_norm_w,
                     res_down_w,
@@ -565,7 +810,14 @@ impl GpuEngine {
             });
         }
 
+        let device_norm = device_norm.filter(|_| {
+            stages
+                .iter()
+                .flat_map(|s| &s.layers)
+                .all(|l| l.device.is_some())
+        });
         Ok(Self {
+            device_norm,
             model,
             bundle,
             stages,
@@ -574,6 +826,8 @@ impl GpuEngine {
             final_norm_w,
             lm_head,
             ple_table,
+            lexical,
+            final_hyper,
             prefetcher,
             tiered_cfg,
             telemetry,
@@ -673,12 +927,31 @@ impl GpuEngine {
         token_id: u32,
         state: &mut Qwen4State,
     ) -> Result<Vec<f32>, RuntimeError> {
-        state.recent_tokens.push(token_id);
+        if state.pos >= self.model.dimensions.max_position_embeddings
+            || token_id as usize >= self.model.dimensions.vocab_size
+        {
+            return Err(RuntimeError::Model(
+                "token or position outside model bounds".into(),
+            ));
+        }
+        crate::state::remember(&mut state.recent_tokens, token_id, &self.model);
+        if let Some(norm) = &self.device_norm {
+            let logits =
+                self.resident_token(token_id, state.pos, DecodeState::Device(state), norm)?;
+            state.pos += 1;
+            return Ok(logits);
+        }
         let logits = self.forward_inner(
             token_id,
             state.pos,
             &state.recent_tokens,
             &mut |layer, call| match call {
+                MixerCall::Ple(ple, tokens, streams) => {
+                    let LayerState::DeltaNet(ls) = &mut state.layers[layer] else {
+                        return Err(RuntimeError::Model("PLE requires recurrent layer".into()));
+                    };
+                    ple.apply(&self.model, tokens, streams, &mut ls.ple_history)
+                }
                 MixerCall::DeltaNet {
                     lin,
                     qkv,
@@ -730,21 +1003,39 @@ impl GpuEngine {
         paged_kv_layers: &mut [Vec<PageId>],
         kv_pool: &mut PagedKvPool,
     ) -> Result<Vec<f32>, RuntimeError> {
-        recent_tokens.push(token_id);
-        self.forward_inner(token_id, pos, recent_tokens, &mut |layer, call| match call {
-            MixerCall::DeltaNet {
-                lin,
-                qkv,
-                z,
-                a,
-                b,
-                conv_w,
-                norm_w,
-                eps,
-            } => {
-                let dn_idx = self.layer_deltanet_idx[layer]
-                    .ok_or_else(|| RuntimeError::Model("deltanet layer index mismatch".into()))?;
-                Ok(gated_deltanet_step(
+        if pos >= self.model.dimensions.max_position_embeddings
+            || token_id as usize >= self.model.dimensions.vocab_size
+        {
+            return Err(RuntimeError::Model(
+                "token or position outside model bounds".into(),
+            ));
+        }
+        crate::state::remember(recent_tokens, token_id, &self.model);
+        if let Some(norm) = &self.device_norm {
+            return self.resident_token(
+                token_id,
+                pos,
+                DecodeState::Paged(paged_kv_layers, kv_pool),
+                norm,
+            );
+        }
+        self.forward_inner(
+            token_id,
+            pos,
+            recent_tokens,
+            &mut |layer, call| match call {
+                MixerCall::Ple(ple, tokens, streams) => {
+                    let idx = self.layer_deltanet_idx[layer].ok_or_else(|| {
+                        RuntimeError::Model("PLE requires recurrent layer".into())
+                    })?;
+                    ple.apply(
+                        &self.model,
+                        tokens,
+                        streams,
+                        &mut deltanet_states[idx].ple_history,
+                    )
+                }
+                MixerCall::DeltaNet {
                     lin,
                     qkv,
                     z,
@@ -753,23 +1044,23 @@ impl GpuEngine {
                     conv_w,
                     norm_w,
                     eps,
-                    &mut deltanet_states[dn_idx],
-                ))
-            }
-            MixerCall::Qsa {
-                attn,
-                q,
-                k,
-                v,
-                q_norm_w,
-                k_norm_w,
-                indexer_q,
-                indexer_k,
-                eps,
-            } => {
-                let attn_idx = self.layer_attn_idx[layer]
-                    .ok_or_else(|| RuntimeError::Model("attention layer index mismatch".into()))?;
-                paged_qsa_attention_step(
+                } => {
+                    let dn_idx = self.layer_deltanet_idx[layer].ok_or_else(|| {
+                        RuntimeError::Model("deltanet layer index mismatch".into())
+                    })?;
+                    Ok(gated_deltanet_step(
+                        lin,
+                        qkv,
+                        z,
+                        a,
+                        b,
+                        conv_w,
+                        norm_w,
+                        eps,
+                        &mut deltanet_states[dn_idx],
+                    ))
+                }
+                MixerCall::Qsa {
                     attn,
                     q,
                     k,
@@ -779,18 +1070,33 @@ impl GpuEngine {
                     indexer_q,
                     indexer_k,
                     eps,
-                    kv_pool,
-                    &mut paged_kv_layers[attn_idx],
-                    pos,
-                )
-            }
-        })
+                } => {
+                    let attn_idx = self.layer_attn_idx[layer].ok_or_else(|| {
+                        RuntimeError::Model("attention layer index mismatch".into())
+                    })?;
+                    paged_qsa_attention_step(
+                        attn,
+                        q,
+                        k,
+                        v,
+                        q_norm_w,
+                        k_norm_w,
+                        indexer_q,
+                        indexer_k,
+                        eps,
+                        kv_pool,
+                        &mut paged_kv_layers[attn_idx],
+                        pos,
+                    )
+                }
+            },
+        )
     }
 
     fn forward_inner(
         &self,
         token_id: u32,
-        _pos: usize,
+        pos: usize,
         recent_tokens: &[u32],
         mixer_fn: &mut MixerFn<'_>,
     ) -> Result<Vec<f32>, RuntimeError> {
@@ -802,6 +1108,9 @@ impl GpuEngine {
             1
         };
 
+        if let Some(final_mix) = &self.final_hyper {
+            return self.hybrid_token(token_id, pos, recent_tokens, mixer_fn, final_mix);
+        }
         let tok_emb = self.embed_row(token_id)?;
         let mut streams = vec![0.0f32; branches * h];
         for b in 0..branches {
@@ -842,7 +1151,6 @@ impl GpuEngine {
 
                 let mut x_norm = vec![0.0f32; h];
                 rmsnorm(&attn_in_raw, &lw.in_norm_w, eps, &mut x_norm);
-
                 let attn_delta = match &lw.mixer {
                     GpuMixerWeights::DeltaNet(dn) => {
                         let lin = self.model.linear_attention.as_ref().expect("validated");
@@ -925,7 +1233,6 @@ impl GpuEngine {
                 // Post-attention norm + FFN (3-tier MoE or dense SwiGLU)
                 let mut moe_in = vec![0.0f32; h];
                 rmsnorm(&streams[..h], &lw.post_norm_w, eps, &mut moe_in);
-
                 let ffn_delta = match &lw.ffn {
                     GpuFfnWeights::Moe {
                         router_w,
@@ -1019,5 +1326,160 @@ impl GpuEngine {
 
         let last_client = &self.stages.last().expect("at least one stage").client;
         self.lm_head.matvec(last_client, &normed)
+    }
+}
+
+enum DecodeState<'a> {
+    Device(&'a mut Qwen4State),
+    Paged(&'a mut [Vec<PageId>], &'a mut PagedKvPool),
+}
+
+fn upload_norm(client: &Client, weights: &[f32]) -> Handle {
+    let w: Vec<_> = weights.iter().copied().map(bf16::from_f32).collect();
+    client.create_from_slice(bytemuck::cast_slice(&w))
+}
+
+impl GpuEngine {
+    pub fn uses_resident_decode(&self) -> bool {
+        self.device_norm.is_some()
+    }
+
+    fn resident_token(
+        &self,
+        token: u32,
+        pos: usize,
+        mut state: DecodeState<'_>,
+        final_norm: &Handle,
+    ) -> Result<Vec<f32>, RuntimeError> {
+        use cria_kernels::{launch_rmsnorm_bf16, launch_silu_mul};
+        let h = self.model.dimensions.hidden_size;
+        let eps = self.model.dimensions.rms_norm_eps as f32;
+        let a = self.model.attention.as_ref().unwrap();
+        let mut rotation = vec![0f32; a.head_dim];
+        for i in 0..a.head_dim / 2 {
+            let freq = 1.0 / a.rope_theta.powf((2 * i) as f64 / a.head_dim as f64);
+            let (sin, cos) = ((pos as f64 * freq) as f32).sin_cos();
+            rotation[i] = cos;
+            rotation[i + a.head_dim / 2] = sin;
+        }
+        let mut x = self.stages[0]
+            .client
+            .create_from_slice(bytemuck::cast_slice(&self.embed_row(token)?));
+        for (idx, stage) in self.stages.iter().enumerate() {
+            let c = &stage.client;
+            if idx > 0 {
+                x = self
+                    .collective
+                    .transfer_f32(&self.stages[idx - 1].client, x, c)?;
+            }
+            let rope = c.create_from_slice(bytemuck::cast_slice(&rotation));
+            let norm = |x: &Handle, w: &Handle| {
+                let y = c.empty(h * 4);
+                launch_rmsnorm_bf16(c, x.clone(), w.clone(), y.clone(), h, eps);
+                y
+            };
+            for (l, w) in stage.layer_range.clone().zip(&stage.layers) {
+                let dev = w.device.as_ref().unwrap();
+                let GpuMixerWeights::Qsa(m) = &w.mixer else {
+                    unreachable!()
+                };
+                let input = norm(&x, &dev.pre);
+                let y = match &mut state {
+                    DecodeState::Device(st) => {
+                        let LayerState::Qsa(ls) = &mut st.layers[l] else {
+                            return Err(RuntimeError::Model("incompatible sequence state".into()));
+                        };
+                        let q = m.q_proj.device(c, input.clone())?;
+                        let k = m.k_proj.device(c, input.clone())?;
+                        let v = m.v_proj.device(c, input)?;
+                        resident::attention(
+                            c,
+                            &mut ls.device,
+                            pos,
+                            q,
+                            k,
+                            v,
+                            dev.qn.clone(),
+                            dev.kn.clone(),
+                            rope.clone(),
+                            a.num_heads,
+                            a.num_kv_heads,
+                            a.head_dim,
+                            eps,
+                        )
+                    }
+                    DecodeState::Paged(pages, pool) => {
+                        let [q, k, v] =
+                            hybrid::project(c, input, [&m.q_proj, &m.k_proj, &m.v_proj])?;
+                        let y = paged_qsa_attention_step(
+                            a,
+                            &q,
+                            &k,
+                            &v,
+                            m.q_norm_w.as_deref(),
+                            m.k_norm_w.as_deref(),
+                            None,
+                            None,
+                            eps,
+                            pool,
+                            &mut pages[l],
+                            pos,
+                        )?;
+                        c.create_from_slice(bytemuck::cast_slice(&y))
+                    }
+                };
+                x = resident::add(c, x, m.o_proj.device(c, y)?, h);
+                self.trigger_prefetch(l);
+                let input = norm(&x, &dev.post);
+                let delta = match &w.ffn {
+                    GpuFfnWeights::Dense {
+                        gate_proj,
+                        up_proj,
+                        down_proj,
+                    } => {
+                        let gate = gate_proj.device(c, input.clone())?;
+                        let up = up_proj.device(c, input)?;
+                        let act = c.empty(gate_proj.m * 4);
+                        launch_silu_mul(c, gate, up, act.clone(), gate_proj.m);
+                        down_proj.device(c, act)?
+                    }
+                    GpuFfnWeights::Moe {
+                        experts: TieredLayerExperts::AllVram(stack),
+                        ..
+                    } => {
+                        let logits = dev.router.as_ref().unwrap().device(c, input.clone())?;
+                        let k = self.model.moe.as_ref().unwrap().num_experts_per_tok;
+                        let (ids, weights) = resident::route(c, logits, stack.num_experts, k);
+                        self.telemetry
+                            .tier1_hits
+                            .fetch_add(k as u64, std::sync::atomic::Ordering::Relaxed);
+                        stack.forward_device(c, input, ids, weights, k)
+                    }
+                    GpuFfnWeights::Moe {
+                        experts, router_w, ..
+                    } => {
+                        let input = read_f32_handle(c, input)?;
+                        let logits = crate::qwen4::linear(router_w, &input);
+                        let moe = self.model.moe.as_ref().unwrap();
+                        let (ids, weights) =
+                            top_k_softmax(&logits, moe.num_experts_per_tok, moe.norm_topk_prob);
+                        let y = experts.forward(
+                            c,
+                            &input,
+                            &ids,
+                            &weights,
+                            self.prefetcher.as_ref(),
+                            &self.telemetry,
+                        )?;
+                        c.create_from_slice(bytemuck::cast_slice(&y))
+                    }
+                };
+                x = resident::add(c, x, delta, h);
+            }
+            if idx + 1 == self.stages.len() {
+                return read_f32_handle(c, self.lm_head.device(c, norm(&x, final_norm))?);
+            }
+        }
+        Err(RuntimeError::Model("empty pipeline".into()))
     }
 }

@@ -45,6 +45,7 @@ pub struct SlotMetrics {
     pub prefill_compute_reduction: f64,
     pub pages_allocated: usize,
     pub pages_shared: usize,
+    pub peak_pages_shared: usize,
 }
 
 struct AgentSlot {
@@ -73,13 +74,19 @@ pub struct SlotManager {
     pub default_context_budget: usize,
     pub kv_pool: PagedKvPool,
     pub radix: RadixPrefixCache,
-    default_deltanet: Vec<DeltaNetLayerState>,
+    linear: Option<cria_recipes::LinearAttentionConfig>,
+    recurrent_layers: usize,
     slots: Vec<Option<AgentSlot>>,
     next_slot_id: usize,
     total_reused: usize,
     total_computed: usize,
     warm_reused: usize,
     warm_total: usize,
+    outputs: Vec<SlotOutput>,
+    vocab_size: usize,
+    checkpoint_capacity: usize,
+    pub checkpoint_size_bytes: usize,
+    peak_shared: usize,
     completed_slots: usize,
     cancelled_slots: usize,
 }
@@ -93,6 +100,26 @@ impl SlotManager {
         kv_format: KvCacheFormat,
         checkpoint_stride_pages: usize,
     ) -> Self {
+        Self::with_budget(
+            engine,
+            max_slots,
+            page_size,
+            max_pages,
+            kv_format,
+            checkpoint_stride_pages,
+            cria_recipes::DEFAULT_CHECKPOINT_BYTES,
+        )
+    }
+
+    pub fn with_budget(
+        engine: &GpuEngine,
+        max_slots: usize,
+        page_size: usize,
+        max_pages: usize,
+        kv_format: KvCacheFormat,
+        checkpoint_stride_pages: usize,
+        budget_bytes: usize,
+    ) -> Self {
         let model = &engine.model;
         let attn = model.attention.as_ref().expect("model requires attention");
         let has_indexer = attn.kind == cria_recipes::AttentionKind::Qsa;
@@ -100,21 +127,30 @@ impl SlotManager {
             .filter(|&l| model.layer_pattern.kind_at(l) != LayerKind::DeltaNetMoe)
             .count();
 
-        let default_deltanet: Vec<DeltaNetLayerState> = (0..model.dimensions.num_layers)
-            .filter(|&l| model.layer_pattern.kind_at(l) == LayerKind::DeltaNetMoe)
-            .map(|_| {
-                let lin = model.linear_attention.as_ref().expect("validated");
-                DeltaNetLayerState::new(
-                    lin.num_k_heads,
-                    lin.num_v_heads,
-                    lin.key_head_dim,
-                    lin.value_head_dim,
-                    lin.conv_kernel,
-                )
-            })
-            .collect();
-
+        let recurrent_layers = model.dimensions.num_layers - num_attn_layers;
+        let state_bytes = model.linear_attention.as_ref().map_or(0, |lin| {
+            let conv_dim =
+                2 * lin.num_k_heads * lin.key_head_dim + lin.num_v_heads * lin.value_head_dim;
+            (lin.num_v_heads * lin.key_head_dim * lin.value_head_dim + conv_dim * lin.conv_kernel)
+                * 4
+                + std::mem::size_of::<DeltaNetLayerState>()
+        });
+        let ple_history = model.qwen4.as_ref().map_or(0, |q| {
+            (q.ple_kernel - 1) * 3 * model.residual.branches * model.dimensions.hidden_size * 4
+        });
+        let checkpoint_size_bytes = ple_history
+            + recurrent_layers * state_bytes
+            + model.ple.ngram_orders.iter().max().copied().unwrap_or(0) * 4;
+        let checkpoint_capacity = budget_bytes
+            .checked_div(checkpoint_size_bytes)
+            .unwrap_or(usize::MAX);
+        let stride = checkpoint_stride_pages.max(1);
         Self {
+            vocab_size: model.dimensions.vocab_size,
+            outputs: Vec::new(),
+            checkpoint_size_bytes,
+            checkpoint_capacity,
+            peak_shared: 0,
             max_slots: max_slots.max(1),
             default_context_budget: model.dimensions.max_position_embeddings,
             kv_pool: PagedKvPool::new(
@@ -125,8 +161,9 @@ impl SlotManager {
                 kv_format,
                 max_pages,
             ),
-            radix: RadixPrefixCache::new(page_size, num_attn_layers, checkpoint_stride_pages),
-            default_deltanet,
+            radix: RadixPrefixCache::new(page_size, num_attn_layers, stride),
+            linear: model.linear_attention.clone(),
+            recurrent_layers,
             slots: Vec::new(),
             next_slot_id: 0,
             total_reused: 0,
@@ -152,12 +189,37 @@ impl SlotManager {
                 self.max_slots
             )));
         }
+        if prompt_tokens.iter().any(|&t| t as usize >= self.vocab_size) {
+            return Err(RuntimeError::Model("token outside vocabulary".into()));
+        }
         if prompt_tokens.is_empty() {
-            return Err(RuntimeError::Model("prompt_tokens must not be empty".into()));
+            return Err(RuntimeError::Model(
+                "prompt_tokens must not be empty".into(),
+            ));
         }
 
         let budget = context_budget.unwrap_or(self.default_context_budget);
-        let pm = self.radix.match_prefix(&prompt_tokens, &self.default_deltanet);
+        if prompt_tokens.len() > budget || budget > self.default_context_budget {
+            return Err(RuntimeError::Model("prompt exceeds context budget".into()));
+        }
+        // Allocate a fresh recurrent state only on misses. Keeping a reference
+        // zero state per scheduler costs another full sequence of DeltaNet buffers.
+        let mut pm = self.radix.match_prefix(&prompt_tokens, &[]);
+        if pm.matched_tokens == 0
+            && let Some(lin) = &self.linear
+        {
+            pm.deltanet_states = (0..self.recurrent_layers)
+                .map(|_| {
+                    DeltaNetLayerState::new(
+                        lin.num_k_heads,
+                        lin.num_v_heads,
+                        lin.key_head_dim,
+                        lin.value_head_dim,
+                        lin.conv_kernel,
+                    )
+                })
+                .collect();
+        }
         for layer_pages in &pm.layer_kv_pages {
             for &pid in layer_pages {
                 self.kv_pool.inc_ref(pid);
@@ -170,7 +232,7 @@ impl SlotManager {
         let id = self.next_slot_id;
         self.next_slot_id += 1;
         let reused = pm.matched_tokens;
-        let remaining = prompt_tokens.len() - reused;
+
         self.total_reused += reused;
         let warm_counted = reused > 0;
         if warm_counted {
@@ -197,7 +259,7 @@ impl SlotManager {
             warm_counted,
             eos_token_ids,
         }));
-        let _ = remaining;
+
         Ok(id)
     }
 
@@ -229,6 +291,7 @@ impl SlotManager {
                 continue;
             }
 
+            reserve_step(&mut self.radix, &mut self.kv_pool, slot.pos)?;
             // Sample FIRST from the current last_logits, record it, then feed it forward.
             let next_tok = top1_argmax(&slot.last_logits) as u32;
             slot.generated_tokens.push(next_tok);
@@ -263,18 +326,23 @@ impl SlotManager {
             .enumerate()
             .filter_map(|(idx, s)| {
                 let slot = s.as_ref()?;
-                (slot.status == SlotStatus::Prefilling)
-                    .then_some((idx, slot.prefill_cursor, slot.id))
+                (slot.status == SlotStatus::Prefilling).then_some((
+                    idx,
+                    slot.prefill_cursor,
+                    slot.id,
+                ))
             })
             .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.2.cmp(&a.2)))
             .map(|(idx, _, _)| idx);
 
         if let Some(idx) = lead_idx {
             let slot = self.slots[idx].as_mut().unwrap();
-            if slot.prefill_cursor.is_multiple_of(ps) {
-                let pm = self
-                    .radix
-                    .match_prefix(&slot.prompt_tokens, &self.default_deltanet);
+            let reusable = slot.prompt_tokens.len().saturating_sub(1) / ps;
+            let stride = stride.max(reusable.div_ceil(self.checkpoint_capacity.max(1)));
+            // Only waiting slots can gain a longer prefix. Rematching the lead
+            // after each page would clone its own recurrent state on every hit.
+            if slot.prefix_tokens_computed == 0 && slot.prefill_cursor.is_multiple_of(ps) {
+                let pm = self.radix.match_prefix(&slot.prompt_tokens, &[]);
                 if pm.matched_tokens > slot.prefill_cursor {
                     for lp in &slot.paged_kv_layers {
                         for &pid in lp {
@@ -318,6 +386,7 @@ impl SlotManager {
                     self.completed_slots += 1;
                     break;
                 }
+                reserve_step(&mut self.radix, &mut self.kv_pool, slot.pos)?;
                 let tok = slot.prompt_tokens[slot.prefill_cursor];
                 let logits = engine.forward_token_paged(
                     tok,
@@ -334,12 +403,16 @@ impl SlotManager {
                 self.total_computed += 1;
                 stepped += 1;
 
-                if slot.prefill_cursor.is_multiple_of(ps) {
+                if self.checkpoint_capacity > 0 && slot.prefill_cursor.is_multiple_of(ps) {
                     let page_idx = slot.prefill_cursor / ps - 1;
                     let block = &slot.prompt_tokens[page_idx * ps..(page_idx + 1) * ps];
                     let layer_pids: Vec<PageId> =
                         slot.paged_kv_layers.iter().map(|lp| lp[page_idx]).collect();
-                    let checkpoint = if (page_idx + 1).is_multiple_of(stride) {
+                    let checkpoint = if (page_idx + 1).is_multiple_of(stride)
+                        && (page_idx < reusable
+                            || self.radix.checkpoint_count() < self.checkpoint_capacity)
+                        && self.radix.reserve_checkpoint(self.checkpoint_capacity)
+                    {
                         Some(RadixCheckpoint {
                             deltanet_states: slot.deltanet_layers.clone(),
                             recent_tokens: slot.recent_tokens.clone(),
@@ -374,28 +447,45 @@ impl SlotManager {
             }
         }
 
-        Ok(stepped)
-    }
-
-    pub fn run_to_completion(&mut self, engine: &GpuEngine) -> Result<Vec<SlotOutput>, RuntimeError> {
-        while self.active_count() > 0 {
-            self.step_all(engine)?;
-        }
-        let mut out = Vec::new();
-        for slot_opt in &self.slots {
-            if let Some(s) = slot_opt.as_ref() {
-                out.push(SlotOutput {
+        self.peak_shared = self.peak_shared.max(self.kv_pool.shared_pages());
+        self.slots.retain_mut(|entry| {
+            if entry
+                .as_ref()
+                .is_some_and(|s| s.status == SlotStatus::Finished)
+            {
+                let s = entry.take().unwrap();
+                for pid in s.paged_kv_layers.into_iter().flatten() {
+                    self.kv_pool.dec_ref(pid);
+                }
+                self.radix.unpin_path(s.radix_node);
+                self.outputs.push(SlotOutput {
                     slot_id: s.id,
-                    prompt_tokens: s.prompt_tokens.clone(),
-                    generated_tokens: s.generated_tokens.clone(),
-                    last_logits: s.last_logits.clone(),
+                    prompt_tokens: s.prompt_tokens,
+                    generated_tokens: s.generated_tokens,
+                    last_logits: s.last_logits,
                     prefix_tokens_reused: s.prefix_tokens_reused,
                     prefix_tokens_computed: s.prefix_tokens_computed,
                     status: s.status,
                 });
             }
+            entry.is_some()
+        });
+        Ok(stepped)
+    }
+
+    pub fn run_to_completion(
+        &mut self,
+        engine: &GpuEngine,
+    ) -> Result<Vec<SlotOutput>, RuntimeError> {
+        while self.active_count() > 0 {
+            self.step_all(engine)?;
         }
-        Ok(out)
+        Ok(self.take_outputs())
+    }
+
+    pub fn take_outputs(&mut self) -> Vec<SlotOutput> {
+        self.outputs.sort_by_key(|s| s.slot_id);
+        std::mem::take(&mut self.outputs)
     }
 
     /// Cancel an active slot and immediately release all of its page references.
@@ -404,7 +494,7 @@ impl SlotManager {
             .slots
             .iter()
             .position(|s| s.as_ref().is_some_and(|x| x.id == slot_id))
-            && let Some(slot) = self.slots[pos].take()
+            && let Some(slot) = self.slots.remove(pos)
         {
             for lp in slot.paged_kv_layers {
                 for pid in lp {
@@ -431,6 +521,7 @@ impl SlotManager {
             self.cancel_slot(id);
         }
         self.slots.clear();
+        self.outputs.clear();
     }
 
     /// Release all slots AND clear the radix prefix cache (for leak verification).
@@ -468,6 +559,26 @@ impl SlotManager {
             prefill_compute_reduction,
             pages_allocated: self.kv_pool.allocated_pages(),
             pages_shared: self.kv_pool.shared_pages(),
+            peak_pages_shared: self.peak_shared,
         }
     }
+}
+
+// Reserve a full layer set before mutating any recurrent state.
+fn reserve_step(
+    radix: &mut RadixPrefixCache,
+    pool: &mut PagedKvPool,
+    pos: usize,
+) -> Result<(), RuntimeError> {
+    if pos.is_multiple_of(pool.page_size) {
+        let need = radix
+            .num_attn_layers
+            .saturating_sub(pool.max_pages - pool.allocated_pages());
+        if radix.evict_lru_leaves(pool, need) < need {
+            return Err(RuntimeError::Model(
+                "KV budget exhausted by active requests".into(),
+            ));
+        }
+    }
+    Ok(())
 }

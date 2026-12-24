@@ -2,9 +2,7 @@
 
 use crate::{PlannerError, SystemProbe};
 use cria_ocp::Manifest;
-use cria_recipes::{
-    HardwareRecipe, LayerKind, ModelRecipe, QuantFormat, QuantRecipe, TierHint,
-};
+use cria_recipes::{HardwareRecipe, LayerKind, ModelRecipe, QuantFormat, QuantRecipe, TierHint};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone)]
@@ -55,7 +53,10 @@ impl MemoryTopology {
             .enumerate()
             .map(|(i, &bytes)| TopologyGpu {
                 index: i,
-                name: format!("Simulated GPU {i} ({:.1} GiB)", bytes as f64 / (1024.0 * 1024.0 * 1024.0)),
+                name: format!(
+                    "Simulated GPU {i} ({:.1} GiB)",
+                    bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+                ),
                 vendor: "simulated".into(),
                 total_vram_bytes: bytes,
                 supports_cuda: true,
@@ -75,7 +76,10 @@ impl MemoryTopology {
 pub struct PlanRequest {
     pub context_len: usize,
     pub slots: usize,
+    /// None is the runtime default, exact F32.
     pub kv_cache_dtype: Option<QuantFormat>,
+    pub int8_kv: bool,
+    pub checkpoint_budget_bytes: usize,
     pub vram_budget_override: Option<u64>,
     pub ram_budget_override: Option<u64>,
 }
@@ -86,6 +90,8 @@ impl Default for PlanRequest {
             context_len: 32768,
             slots: 4,
             kv_cache_dtype: None,
+            int8_kv: false,
+            checkpoint_budget_bytes: cria_recipes::DEFAULT_CHECKPOINT_BYTES,
             vram_budget_override: None,
             ram_budget_override: None,
         }
@@ -128,12 +134,20 @@ pub struct TierSummary {
     pub core_gpu_weights_bytes: u64,
     pub routed_experts_total_bytes: u64,
     pub kv_and_deltanet_state_bytes: u64,
+    pub checkpoint_budget_bytes: u64,
+    pub device_kv_bytes: u64,
+    pub auxiliary_bytes: u64,
+    pub ram_expert_bytes: u64,
     pub total_model_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExecutionPlan {
     pub model_id: String,
+    pub context_len: usize,
+    pub slots: usize,
+    pub kv_format: String,
+    pub checkpoint_limit: usize,
     pub quant_id: String,
     pub parallelism: ParallelismStrategy,
     pub collective_transport: String,
@@ -156,16 +170,42 @@ pub fn build_plan(
         return Err(PlannerError::NoDevices);
     }
 
+    if req.slots == 0
+        || req.context_len == 0
+        || req.context_len > model.dimensions.max_position_embeddings
+    {
+        return Err(PlannerError::InvalidRequest(
+            "invalid slots or context length".into(),
+        ));
+    }
+    if let Some(m) = manifest
+        && (m.model_recipe.meta.id != model.meta.id || m.quant_recipe.meta.id != quant.meta.id)
+    {
+        return Err(PlannerError::InvalidRequest(
+            "bundle and recipes disagree".into(),
+        ));
+    }
     let num_layers = model.dimensions.num_layers;
     let mut per_layer_core = vec![0u64; num_layers];
     let mut per_layer_experts = vec![0u64; num_layers];
     let mut shared_non_layer_bytes = 0u64;
     let mut ple_bytes = 0u64;
+    let mut auxiliary_bytes = 0;
+    let embed = model.tensor_name("embed", "model.embed_tokens.weight", None, None);
+    let mapped_only = |name: &str| {
+        name.starts_with("model.visual.")
+            || name.starts_with("mtp.")
+            || (!model.dimensions.tie_word_embeddings && name == embed)
+    };
     let mut ple_tier_hint = TierHint::RamOrNvme;
 
     if let Some(m) = manifest {
         for t in &m.tensors {
             let bytes = t.data_len + t.scale_len;
+            if mapped_only(&t.name) {
+                auxiliary_bytes += bytes;
+                continue;
+            }
             match t.tier_hint {
                 TierHint::RamOrNvme | TierHint::Nvme => {
                     ple_bytes += bytes;
@@ -193,6 +233,10 @@ pub fn build_plan(
             let rule = matcher.resolve(&spec.name);
             let packed = rule.format.packed_sizes(spec.rows(), spec.cols());
             let bytes = (packed.data_bytes + packed.scale_bytes) as u64;
+            if mapped_only(&spec.name) {
+                auxiliary_bytes += bytes;
+                continue;
+            }
             match rule.tier_hint {
                 TierHint::RamOrNvme | TierHint::Nvme => {
                     ple_bytes += bytes;
@@ -213,46 +257,78 @@ pub fn build_plan(
         }
     }
 
-    let core_non_expert_bytes: u64 =
-        shared_non_layer_bytes + per_layer_core.iter().sum::<u64>();
+    let core_non_expert_bytes: u64 = shared_non_layer_bytes + per_layer_core.iter().sum::<u64>();
     let routed_experts_total_bytes: u64 = per_layer_experts.iter().sum();
     let core_gpu_weights_bytes = core_non_expert_bytes + routed_experts_total_bytes;
 
     // KV cache (QSA/GQA) + Gated DeltaNet O(1) recurrent state per layer
-    let kv_dtype = req.kv_cache_dtype.unwrap_or(hw.memory.kv_cache_dtype);
-    let kv_elem_bytes = kv_dtype.bits_per_param() / 8.0;
-    let mut per_layer_kv = vec![0u64; num_layers];
-    for (l, slot) in per_layer_kv.iter_mut().enumerate() {
-        match model.layer_pattern.kind_at(l) {
-            LayerKind::DeltaNetMoe => {
-                if let Some(lin) = &model.linear_attention {
-                    // Fixed O(1) recurrent matrix per slot + conv buffer
-                    let state_bytes = (lin.num_v_heads
-                        * lin.key_head_dim
-                        * lin.value_head_dim
-                        * 2
-                        * req.slots) as f64;
-                    let conv_dim = 2 * lin.num_k_heads * lin.key_head_dim
-                        + lin.num_v_heads * lin.value_head_dim;
-                    let conv_bytes = (conv_dim * lin.conv_kernel * 2 * req.slots) as f64;
-                    *slot = (state_bytes + conv_bytes).ceil() as u64;
-                }
-            }
-            LayerKind::QsaMoe | LayerKind::GqaMoe | LayerKind::GqaDense => {
-                if let Some(attn) = &model.attention {
-                    let effective_ctx = match (attn.indexer_block_size, attn.top_k_blocks) {
-                        (Some(bs), Some(topk)) => req.context_len.min(bs * topk),
-                        _ => req.context_len,
-                    };
-                    let bytes =
-                        2.0 * (attn.num_kv_heads * attn.head_dim * effective_ctx * req.slots) as f64
-                            * kv_elem_bytes;
-                    *slot = bytes.ceil() as u64;
-                }
-            }
+    let element_bytes = match req.kv_cache_dtype {
+        _ if req.int8_kv => 1,
+        None => 4,
+        Some(QuantFormat::Fp16) => 2,
+        Some(QuantFormat::Fp8E4m3) => 1,
+        _ => {
+            return Err(PlannerError::InvalidRequest(
+                "unsupported KV precision".into(),
+            ));
         }
+    };
+    let device_cache =
+        req.slots == 1 && !req.int8_kv && req.kv_cache_dtype.is_none() && model.uses_device_kv();
+    let retained = if device_cache {
+        req.context_len.max(16).next_power_of_two()
+    } else {
+        req.context_len.next_multiple_of(16)
+    };
+    let mut per_layer_kv = vec![0u64; num_layers];
+    let mut recurrent = 0u64;
+    for (l, bytes) in per_layer_kv.iter_mut().enumerate() {
+        if model.layer_pattern.kind_at(l) == LayerKind::DeltaNetMoe {
+            let lin = model.linear_attention.as_ref().expect("validated");
+            let conv =
+                2 * lin.num_k_heads * lin.key_head_dim + lin.num_v_heads * lin.value_head_dim;
+            *bytes = ((lin.num_v_heads * lin.key_head_dim * lin.value_head_dim
+                + conv * lin.conv_kernel)
+                * 4) as u64;
+            recurrent += *bytes;
+        } else {
+            let attn = model.attention.as_ref().expect("validated");
+            let heads =
+                2 * attn.num_kv_heads + usize::from(attn.kind == cria_recipes::AttentionKind::Qsa);
+            // Sparse selection limits computation, not the retained history.
+            *bytes =
+                (retained * heads * (attn.head_dim * element_bytes + usize::from(req.int8_kv) * 4))
+                    as u64;
+        }
+        *bytes = bytes
+            .checked_mul(req.slots as u64)
+            .ok_or_else(|| PlannerError::InvalidRequest("state size overflow".into()))?;
+    }
+    if let Some(q) = &model.qwen4
+        && model.ple.enabled
+    {
+        let history =
+            ((q.ple_kernel - 1) * 3 * model.residual.branches * model.dimensions.hidden_size * 4)
+                as u64;
+        recurrent += history;
+        per_layer_kv[model.ple.inject_layer] += history * req.slots as u64;
     }
     let kv_and_deltanet_state_bytes: u64 = per_layer_kv.iter().sum();
+    let device_kv_bytes = if device_cache {
+        kv_and_deltanet_state_bytes
+    } else {
+        0
+    };
+    let checkpoint_budget_bytes = if req.slots == 1 && req.kv_cache_dtype.is_none() && !req.int8_kv
+    {
+        0
+    } else {
+        (req.checkpoint_budget_bytes as u64).min(
+            recurrent
+                .saturating_mul((req.context_len / 16) as u64)
+                .saturating_mul(req.slots as u64),
+        )
+    };
 
     // Compute usable VRAM per GPU (respecting reserve & optional override)
     let reserve = hw.memory.vram_reserve_mb * 1024 * 1024;
@@ -273,37 +349,19 @@ pub fn build_plan(
         .collect();
 
     // Determine parallelism strategy
-    let is_asymmetric = topo.gpus.len() > 1
-        && usable_per_gpu.iter().max().unwrap_or(&0)
-            > &((usable_per_gpu.iter().min().unwrap_or(&0) * 115) / 100);
     let parallelism = if topo.gpus.len() == 1 {
         ParallelismStrategy::SingleGpu
-    } else if hw.multi_gpu.parallelism_policy == "tp"
-        || (hw.multi_gpu.parallelism_policy == "auto"
-            && !is_asymmetric
-            && topo.interconnect_gbps >= hw.multi_gpu.tp_min_interconnect_gbps)
-    {
+    } else if hw.multi_gpu.parallelism_policy == "tp" {
         ParallelismStrategy::TensorParallel
-    } else if model.moe.is_some() {
-        ParallelismStrategy::PipelineAndExpertParallel
     } else {
         ParallelismStrategy::PipelineParallel
     };
-
-    // Collective transport selection (NCCL only on Linux homogeneous CUDA)
-    let all_nvidia_cuda = topo.gpus.iter().all(|g| g.supports_cuda && g.vendor == "nvidia");
-    let collective_transport = match hw.multi_gpu.collective_transport.as_str() {
-        "auto" => {
-            if topo.gpus.len() == 1 {
-                "none".to_string()
-            } else if cfg!(target_os = "linux") && all_nvidia_cuda && topo.has_p2p {
-                "nccl".to_string()
-            } else {
-                "pinned_host_ring".to_string()
-            }
-        }
-        other => other.to_string(),
-    };
+    let collective_transport = if topo.gpus.len() == 1 {
+        "none"
+    } else {
+        "pinned_host_ring"
+    }
+    .to_string();
 
     // Proportional layer assignment across asymmetric GPUs
     let n_gpus = topo.gpus.len();
@@ -344,28 +402,34 @@ pub fn build_plan(
     for (i, g) in topo.gpus.iter().enumerate() {
         let layers = &assigned_layers[i];
         let mut core_bytes: u64 = layers.iter().map(|&l| per_layer_core[l]).sum();
-        if i == 0 || i == n_gpus - 1 {
-            core_bytes += shared_non_layer_bytes / (if n_gpus == 1 { 1 } else { 2 });
+        // Embedding rows come from mmap. The output matrix and final mixer live on the last stage.
+        if layers.last() == Some(&(num_layers - 1)) {
+            core_bytes += shared_non_layer_bytes;
         }
         let kv_bytes: u64 = layers.iter().map(|&l| per_layer_kv[l]).sum();
         let assigned_exp_bytes: u64 = layers.iter().map(|&l| per_layer_experts[l]).sum();
         let assigned_exp_count = layers.len() * num_experts_per_layer;
 
         let usable = usable_per_gpu[i];
-        let remaining_for_experts = usable.saturating_sub(core_bytes + kv_bytes);
-        let hot_bytes = assigned_exp_bytes.min(remaining_for_experts);
-        total_hot_expert_vram += hot_bytes;
-
-        let hot_experts_resident = if assigned_exp_bytes > 0 {
-            ((hot_bytes as f64 / assigned_exp_bytes as f64) * assigned_exp_count as f64).floor()
-                as usize
-        } else {
+        let device_state = if device_cache { kv_bytes } else { 0 };
+        let remaining_for_experts = usable.saturating_sub(core_bytes + device_state);
+        // Runtime caps are whole experts per layer. Round down here so RAM and
+        // disk account for everything that cannot be placed on this stage.
+        let per_layer_cap = if assigned_exp_bytes == 0 {
             0
+        } else {
+            ((assigned_exp_bytes.min(remaining_for_experts) as u128
+                * num_experts_per_layer as u128)
+                / assigned_exp_bytes as u128) as usize
         };
-        let headroom = usable as i64 - (core_bytes + kv_bytes + hot_bytes) as i64;
+        let hot_experts_resident = per_layer_cap * layers.len();
+        let hot_bytes = ((assigned_exp_bytes as u128 * per_layer_cap as u128)
+            / num_experts_per_layer.max(1) as u128) as u64;
+        total_hot_expert_vram += hot_bytes;
+        let headroom = usable as i64 - (core_bytes + device_state + hot_bytes) as i64;
         if headroom < 0 {
             warnings.push(format!(
-                "GPU {} ({}) is oversubscribed by {:.2} GiB for core weights + KV/state",
+                "GPU {} ({}) is oversubscribed by {:.2} GiB for core weights",
                 g.index,
                 g.name,
                 (-headroom) as f64 / (1024.0 * 1024.0 * 1024.0)
@@ -393,6 +457,11 @@ pub fn build_plan(
         .ram_budget_override
         .unwrap_or((topo.total_ram_bytes as f64 * hw.host_tiers.ram_budget_fraction) as u64);
 
+    let state = kv_and_deltanet_state_bytes - device_kv_bytes + checkpoint_budget_bytes;
+    if state > ram_budget {
+        warnings.push("Host KV, recurrent and snapshot memory exceed the RAM budget".into());
+    }
+    let ram_budget = ram_budget.saturating_sub(state);
     // Place PLE table first in RAM (zero-copy mmap offload) when budget allows; else NVMe.
     let (ple_tier, ple_in_ram, ple_in_nvme) = if ple_bytes == 0 {
         (ple_tier_hint, 0u64, 0u64)
@@ -406,14 +475,25 @@ pub fn build_plan(
     let experts_in_ram = overflow_experts.min(ram_after_ple);
     let experts_in_nvme = overflow_experts.saturating_sub(experts_in_ram);
 
-    let tier1_vram_bytes = core_non_expert_bytes + total_hot_expert_vram + kv_and_deltanet_state_bytes;
-    let tier2_ram_bytes = ple_in_ram + experts_in_ram;
-    let tier3_nvme_bytes = ple_in_nvme + experts_in_nvme;
+    let tier1_vram_bytes = core_non_expert_bytes + total_hot_expert_vram + device_kv_bytes;
+    let tier2_ram_bytes = state + ple_in_ram + experts_in_ram;
+    let tier3_nvme_bytes = ple_in_nvme + experts_in_nvme + auxiliary_bytes;
 
-    let fits_core_in_vram = core_gpu_weights_bytes + kv_and_deltanet_state_bytes <= total_usable_vram;
+    let fits_core_in_vram =
+        overflow_experts == 0 && gpu_allocs.iter().all(|g| g.headroom_bytes >= 0);
 
     Ok(ExecutionPlan {
         model_id: model.meta.id.clone(),
+        slots: req.slots,
+        context_len: req.context_len,
+        checkpoint_limit: req.checkpoint_budget_bytes,
+        kv_format: match req.kv_cache_dtype {
+            _ if req.int8_kv => "int8",
+            Some(QuantFormat::Fp16) => "fp16",
+            Some(_) => "fp8",
+            None => "f32",
+        }
+        .into(),
         quant_id: quant.meta.id.clone(),
         parallelism,
         collective_transport,
@@ -427,7 +507,11 @@ pub fn build_plan(
             core_gpu_weights_bytes,
             routed_experts_total_bytes,
             kv_and_deltanet_state_bytes,
-            total_model_bytes: core_gpu_weights_bytes + ple_bytes,
+            checkpoint_budget_bytes,
+            total_model_bytes: core_gpu_weights_bytes + ple_bytes + auxiliary_bytes,
+            device_kv_bytes,
+            auxiliary_bytes,
+            ram_expert_bytes: experts_in_ram,
         },
         fits_core_in_vram,
         warnings,
@@ -444,4 +528,50 @@ fn parse_layer_only(name: &str) -> Option<usize> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn state_uses_physical_storage_and_real_history() {
+        let hw = HardwareRecipe::from_file(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../recipes/hardware/nvidia-sm89-ada.toml"
+        ))
+        .unwrap();
+        let quant = QuantRecipe::from_toml_str(include_str!(
+            "../../../recipes/quants/mxfp4-moe-mxfp8-attn.toml"
+        ))
+        .unwrap();
+        let topo = MemoryTopology::from_simulated_vram(&[24 << 30], 64 << 30, 16.);
+        let m = ModelRecipe::from_toml_str(include_str!(
+            "../../../recipes/models/qwen4-tiny-fixture.toml"
+        ))
+        .unwrap();
+        let mut req = PlanRequest {
+            context_len: 65,
+            slots: 2,
+            checkpoint_budget_bytes: 1024,
+            ..Default::default()
+        };
+        let calc = |req: &PlanRequest| build_plan(&m, &quant, &hw, &topo, req, None).unwrap().tiers;
+        let recurrent = 2 * (4 * 32 * 32 + 256 * 4) * 4;
+        assert_eq!(
+            calc(&req).kv_and_deltanet_state_bytes,
+            recurrent + 2 * 80 * 5 * 32 * 4
+        );
+        req.int8_kv = true;
+        let t = calc(&req);
+        assert_eq!(
+            t.kv_and_deltanet_state_bytes,
+            recurrent + 2 * 80 * 5 * (32 + 4)
+        );
+        assert_eq!(t.checkpoint_budget_bytes, 1024);
+        assert_eq!(t.device_kv_bytes, 0);
+        assert_eq!(
+            t.tier2_ram_bytes,
+            t.kv_and_deltanet_state_bytes + 1024 + t.ple_bytes
+        );
+    }
 }
