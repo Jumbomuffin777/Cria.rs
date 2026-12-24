@@ -16,7 +16,9 @@ use cria_ocp::dequantize_tensor;
 use cria_ocp::{OcpBundle, PackOptions, open_source, pack_bundle, quantize_tensor};
 use cria_planner::{MemoryTopology, PlanRequest, build_plan, probe_system};
 use cria_recipes::{HardwareRecipe, ModelRecipe, QuantFormat, QuantRecipe};
-use cria_runtime::{ChatMessage, CriaTokenizer, Qwen4State, ReferenceEngine, top1_argmax};
+use cria_runtime::{
+    ChatMessage, CriaTokenizer, Qwen4State, ReasoningEffort, ReferenceEngine, top1_argmax,
+};
 #[cfg(any(feature = "vulkan", feature = "cuda"))]
 use cria_runtime::{GpuEngine, KvCacheFormat, SlotManager, TieredExpertConfig, kl_divergence};
 use std::path::PathBuf;
@@ -113,6 +115,9 @@ enum Commands {
         /// Skip chat template formatting and tokenize `--prompt` verbatim.
         #[arg(long, default_value_t = false)]
         raw_prompt: bool,
+        /// Qwen4 thinking level for `--prompt`: `off`, `low`, `high` or `xhigh`.
+        #[arg(long, default_value_t = ReasoningEffort::Off)]
+        reasoning_effort: ReasoningEffort,
         /// Path to `tokenizer.json` (or directory containing it).
         #[arg(long)]
         tokenizer: Option<PathBuf>,
@@ -261,12 +266,19 @@ fn main() -> Result<()> {
             };
             let report = pack_bundle(source.as_ref(), &model_recipe, &quant_recipe, &output, opts)?;
             if !no_copy_tokenizer && input.is_dir() {
-                for fname in [
-                    "tokenizer.json",
-                    "tokenizer_config.json",
-                    "generation_config.json",
+                // Qwen4 keeps the Hugging Face tokenizer files in a subdirectory.
+                let compat = input.join("tokenizer-compat");
+                let tokenizer_dir = if input.join("tokenizer.json").exists() {
+                    &input
+                } else {
+                    &compat
+                };
+                for (dir, fname) in [
+                    (tokenizer_dir, "tokenizer.json"),
+                    (tokenizer_dir, "tokenizer_config.json"),
+                    (&input, "generation_config.json"),
                 ] {
-                    let src_f = input.join(fname);
+                    let src_f = dir.join(fname);
                     if src_f.exists() {
                         std::fs::copy(&src_f, output.join(fname))?;
                     }
@@ -446,6 +458,7 @@ fn main() -> Result<()> {
             prompt,
             system,
             raw_prompt,
+            reasoning_effort,
             tokenizer,
             prompt_tokens,
             max_tokens,
@@ -472,6 +485,8 @@ fn main() -> Result<()> {
                 None
             };
 
+            let ocp = Arc::new(OcpBundle::open(&bundle)?);
+            let model = ocp.manifest.model_recipe.clone();
             let prompt_ids: Vec<u32> = if let Some(ref text) = prompt {
                 let tok = tok_opt.as_ref().ok_or_else(|| {
                     anyhow::anyhow!(
@@ -479,23 +494,23 @@ fn main() -> Result<()> {
                         bundle.display()
                     )
                 })?;
-                let formatted = if raw_prompt {
-                    text.clone()
+                let msgs: Vec<_> = [("system", system.as_ref()), ("user", Some(text))]
+                    .into_iter()
+                    .filter_map(|(role, content)| {
+                        Some(ChatMessage {
+                            role: role.into(),
+                            content: content?.clone(),
+                            ..Default::default()
+                        })
+                    })
+                    .collect();
+                if raw_prompt {
+                    tok.encode(text)?
+                } else if model.qwen4.is_some() {
+                    tok.encode_qwen4_chat(&msgs, reasoning_effort, true)?
                 } else {
-                    let mut msgs = Vec::new();
-                    if let Some(ref sys) = system {
-                        msgs.push(ChatMessage {
-                            role: "system".into(),
-                            content: sys.clone(),
-                        });
-                    }
-                    msgs.push(ChatMessage {
-                        role: "user".into(),
-                        content: text.clone(),
-                    });
-                    tok.apply_chat_template(&msgs, true, false)
-                };
-                tok.encode(&formatted)?
+                    tok.encode(&tok.apply_chat_template(&msgs, true, false))?
+                }
             } else {
                 prompt_tokens
                     .split(',')
@@ -508,8 +523,6 @@ fn main() -> Result<()> {
                 .map(CriaTokenizer::eos_token_ids)
                 .unwrap_or_default();
 
-            let ocp = Arc::new(OcpBundle::open(&bundle)?);
-            let model = ocp.manifest.model_recipe.clone();
             if slots == 0 || extra_tokens.len() >= slots || prompt_ids.is_empty() {
                 bail!("require one nonempty prompt and enough slots");
             }
@@ -627,6 +640,10 @@ fn main() -> Result<()> {
                         mgr.submit_prompt(ids, max_tokens, None, eos_ids.clone())?;
                     }
                     let t0 = Instant::now();
+                    while mgr.is_prefilling() {
+                        mgr.step_all(&eng)?;
+                    }
+                    let prefill_s = t0.elapsed().as_secs_f64().max(1e-9);
                     let outs = mgr.run_to_completion(&eng)?;
                     let elapsed = t0.elapsed().as_secs_f64().max(1e-9);
                     let m = mgr.metrics();
@@ -638,6 +655,15 @@ fn main() -> Result<()> {
                         m.prefill_compute_reduction,
                         m.pages_allocated,
                         m.peak_pages_shared
+                    );
+                    // Slots that finish their prompt early already decode during the prefill phase.
+                    let computed = m.prefix_tokens_computed;
+                    let generated: usize = outs.iter().map(|o| o.generated_tokens.len()).sum();
+                    let decode_s = (elapsed - prefill_s).max(1e-9);
+                    println!(
+                        "Timing: prefill={:.1} tok/s ({computed} tok in {prefill_s:.2}s) | decode={:.2} tok/s ({generated} tok in {decode_s:.2}s)",
+                        computed as f64 / prefill_s,
+                        generated as f64 / decode_s,
                     );
                     for out in outs {
                         if let Some(tok) = &tok_opt {

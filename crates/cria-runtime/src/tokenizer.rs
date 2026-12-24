@@ -8,10 +8,13 @@ use std::path::Path;
 use tokenizers::{DecodeOptions, EncodeOptions, Tokenizer};
 
 /// Chat message passed to [`CriaTokenizer::apply_chat_template`].
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub role: String,
     pub content: String,
+    /// Reasoning that preceded an assistant reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
 }
 
 /// Optional Hugging Face `tokenizer_config.json` subset.
@@ -116,9 +119,21 @@ impl CriaTokenizer {
 
     /// Encode text into token IDs using `tokenizers = "1.0"`.
     pub fn encode(&self, text: &str) -> Result<Vec<u32>, RuntimeError> {
+        self.encode_with(text, &EncodeOptions::default())
+    }
+
+    /// Encode untrusted text. Special-token strings are split like any other text.
+    pub fn encode_text(&self, text: &str) -> Result<Vec<u32>, RuntimeError> {
+        self.encode_with(
+            text,
+            &EncodeOptions::no_specials().with_encode_special_tokens(true),
+        )
+    }
+
+    fn encode_with(&self, text: &str, options: &EncodeOptions) -> Result<Vec<u32>, RuntimeError> {
         let encodings = self
             .inner
-            .encode(text, &EncodeOptions::default())
+            .encode(text, options)
             .wait()
             .map_err(|e| RuntimeError::Model(format!("tokenize encode failed: {e}")))?;
         Ok(encodings
