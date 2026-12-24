@@ -66,7 +66,7 @@ pub struct ServeArgs {
     /// new device or driver measures them.
     #[arg(long, default_value = "auto")]
     tuning: Tuning,
-    /// VRAM to use (for example `20G`) instead of what is free now.
+    /// Most VRAM to use, for example `20G`. By default the engine may use all that is free.
     #[arg(long)]
     vram_budget: Option<String>,
 }

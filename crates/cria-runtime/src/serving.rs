@@ -63,7 +63,7 @@ pub struct ServingOptions {
     pub drafter: DrafterChoice,
     /// Memory for prefix snapshots.
     pub snapshot_bytes: usize,
-    /// VRAM to use, instead of what is free now.
+    /// Most VRAM to use. It never takes more than what is free.
     pub vram_budget: Option<u64>,
     pub config: SlotConfig,
     pub tuning: Tuning,

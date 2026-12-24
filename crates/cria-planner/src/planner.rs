@@ -103,6 +103,7 @@ pub struct PlanRequest {
     pub draft_layer: bool,
     /// Tokens that all slots share in batched mode. Every slot can fill its context by default.
     pub kv_tokens: Option<usize>,
+    /// Most VRAM to use per device. It never takes more than what is free.
     pub vram_budget_override: Option<u64>,
     pub ram_budget_override: Option<u64>,
 }
@@ -452,14 +453,24 @@ pub fn build_plan(
             let free = g.free_vram_bytes.unwrap_or(g.total_vram_bytes);
             let available = free.min(g.total_vram_bytes);
             let wanted = req.vram_budget_override.unwrap_or(available);
+            let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+            if wanted > available {
+                // More than that would push other programs' memory, or this one's, out of the card.
+                warnings.push(format!(
+                    "{:.1} GiB of VRAM are free on {}, so the budget of {:.1} GiB is lowered",
+                    gib(available),
+                    g.name,
+                    gib(wanted)
+                ));
+            }
+            let wanted = wanted.min(available);
             if wanted > backed {
                 warnings.push(format!(
                     "Windows can only back {:.1} GiB more memory, which limits the use of VRAM. Close programs or enlarge the page file",
-                    commit as f64 / (1u64 << 30) as f64
+                    gib(commit)
                 ));
             }
-            // An explicit budget is the user's decision.
-            let budget = req.vram_budget_override.unwrap_or(available.min(backed));
+            let budget = wanted.min(backed);
             backed = backed.saturating_sub(budget);
             budget.saturating_sub(reserve)
         })
@@ -572,7 +583,7 @@ pub fn build_plan(
         gpu_allocs.push(GpuAllocation {
             gpu_index: g.index,
             name: g.name.clone(),
-            total_vram_bytes: req.vram_budget_override.unwrap_or(g.total_vram_bytes),
+            total_vram_bytes: g.total_vram_bytes,
             free_vram_bytes: g.free_vram_bytes,
             usable_vram_bytes: usable,
             weight_share_ratio: shares[i],
@@ -834,6 +845,25 @@ mod tests {
         assert!(gpu.layer_expert_caps[..20].iter().all(|&cap| cap == 256));
         assert!(gpu.layer_expert_caps.iter().all(|&cap| cap >= 128));
         assert!(tight.tiers.ram_expert_bytes > 0);
+
+        // A budget lowers the limit, but it cannot make more memory free.
+        let budget = |gib: u64| {
+            let req = PlanRequest {
+                vram_budget_override: Some(gib << 30),
+                ..req.clone()
+            };
+            build_plan(&model, &quant, &hw, &topo, &req, None).unwrap()
+        };
+        let (less, more) = (budget(14), budget(22));
+        assert_eq!(more.gpus[0].usable_vram_bytes, gpu.usable_vram_bytes);
+        assert!(
+            more.warnings
+                .iter()
+                .any(|w| w.contains("20.0 GiB of VRAM are free"))
+        );
+        let reserve = hw.memory.vram_reserve_mb << 20;
+        assert_eq!(less.gpus[0].usable_vram_bytes, (14 << 30) - reserve);
+        assert!(!less.warnings.iter().any(|w| w.contains("are free")));
 
         // The exact format is chosen while it fits.
         let auto = |topo: &MemoryTopology, kv_tokens| {

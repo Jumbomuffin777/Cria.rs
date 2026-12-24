@@ -122,7 +122,7 @@ enum Commands {
         /// Drafted tokens per slot and step.
         #[arg(long, default_value_t = 0)]
         drafts: usize,
-        /// VRAM to use (for example `20G`) instead of what is free now.
+        /// Most VRAM to use, for example `20G`. By default the engine may use all that is free.
         #[arg(long)]
         vram_budget: Option<String>,
         #[arg(long)]
@@ -185,7 +185,7 @@ enum Commands {
         /// Most guesses per slot and step.
         #[arg(long, default_value_t = DRAFTS)]
         drafts: usize,
-        /// VRAM to use (for example `20G`) instead of what is free now.
+        /// Most VRAM to use, for example `20G`. By default the engine may use all that is free.
         #[arg(long)]
         vram_budget: Option<String>,
         /// Execution backend: `vulkan`, `cuda`, or `reference`.
@@ -1105,7 +1105,7 @@ fn print_batch_plan(plan: &ExecutionPlan) {
     );
     if let Some(free) = gpu.free_vram_bytes {
         println!(
-            "  {:.0} of {:.0} MiB were free, and {:.0} MiB stay in reserve",
+            "  {:.0} of {:.0} MiB were free, and {:.0} MiB stay free",
             mb(free),
             mb(gpu.total_vram_bytes),
             mb(free
