@@ -376,7 +376,27 @@ fn sparse_attention_matches_host(c: &Client, s: QsaShape, steps: usize, checks: 
     }
 }
 
+/// Expert ids are ordered by logit, and equal logits by index.
+fn routing_matches_host(c: &Client) {
+    for (seed, n, k) in [(1, 256, 8), (2, 256, 8), (3, 60, 4), (4, 300, 6), (5, 8, 8)] {
+        let mut logits = values(seed, n, 6.0);
+        // Ties among the best experts, and across the selection boundary.
+        let best = logits.iter().copied().fold(f32::MIN, f32::max);
+        logits[n - 1] = best;
+        logits[2] = best;
+        if seed == 2 {
+            logits.fill(-1.25);
+        }
+        let (ids, weights) = cria_kernels::resident::route(c, upload(c, &logits), n, k);
+        let ids: Vec<u32> = bytemuck::cast_slice(&c.read_one(ids).unwrap()).to_vec();
+        let (expected_ids, expected) = cria_runtime::top_k_softmax(&logits, k, true);
+        assert_eq!(ids, expected_ids, "experts for case {seed}");
+        assert_close(&download(c, weights), &expected, "expert weights");
+    }
+}
+
 fn run(c: Client) {
+    routing_matches_host(&c);
     deltanet_does_not_drift(&c);
     exponential_is_accurate(&c);
     deltanet_matches_host(&c);

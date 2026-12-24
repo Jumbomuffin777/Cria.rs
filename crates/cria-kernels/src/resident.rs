@@ -253,50 +253,62 @@ pub fn attention(
     out
 }
 
+/// Every unit ranks one expert. Experts ranked below `k` store their id and unnormalized weight.
+/// Ties go to the lower index, so ranks are unique.
 #[cube(launch_unchecked)]
-fn select_experts(logits: &[f32], ids: &mut [u32], weights: &mut [f32], n: u32, k: u32) {
-    let mut sum = 0.0f32;
-    let mut max = logits[0usize];
-    for i in 0..k {
-        let mut best = logits[0usize] - 3.4e38f32;
-        let mut id = 0u32;
-        for j in 0..n {
-            let mut used = false;
-            for prev in 0..i {
-                if ids[prev as usize] == j {
-                    used = true;
-                }
-            }
-            if !used && logits[j as usize] > best {
-                best = logits[j as usize];
-                id = j;
-            }
+fn rank_experts(logits: &[f32], ids: &mut [u32], weights: &mut [f32], n: u32, k: u32) {
+    let id = ABSOLUTE_POS as u32;
+    if id < n {
+        let own = logits[id as usize];
+        let mut rank = 0u32;
+        let mut high = own;
+        for other in 0..n {
+            let logit = logits[other as usize];
+            let better = logit > own || (logit == own && other < id);
+            rank += select(better, 1u32, 0u32);
+            high = select(logit > high, logit, high);
         }
-        if i == 0u32 {
-            max = best;
+        if rank < k {
+            ids[rank as usize] = id;
+            weights[rank as usize] = crate::ops::dequant::exp_neg_cube(high - own);
         }
-        let w = crate::ops::dequant::exp_neg_cube(max - best);
-        ids[i as usize] = id;
-        weights[i as usize] = w;
-        sum += w;
-    }
-    for i in 0..k {
-        weights[i as usize] /= sum;
     }
 }
 
+#[cube(launch_unchecked)]
+fn normalize_weights(raw: &[f32], weights: &mut [f32], k: u32) {
+    let slot = ABSOLUTE_POS as u32;
+    if slot < k {
+        let mut sum = 0.0f32;
+        for i in 0..k {
+            sum += raw[i as usize];
+        }
+        weights[slot as usize] = raw[slot as usize] / sum;
+    }
+}
+
+/// Ids and softmax weights of the `k` best experts, best first.
 pub fn route(client: &Client, logits: Handle, n: usize, k: usize) -> (Handle, Handle) {
     let ids = client.empty(k * 4);
+    let raw = client.empty(k * 4);
     let weights = client.empty(k * 4);
     unsafe {
-        select_experts::launch_unchecked(
+        rank_experts::launch_unchecked(
             client,
-            CubeCount::Static(1, 1, 1),
-            CubeDim::new_1d(1),
+            CubeCount::Static(n.div_ceil(64) as u32, 1, 1),
+            CubeDim::new_1d(64),
             BufferArg::from_raw_parts(logits, n),
             BufferArg::from_raw_parts(ids.clone(), k),
-            BufferArg::from_raw_parts(weights.clone(), k),
+            BufferArg::from_raw_parts(raw.clone(), k),
             n as u32,
+            k as u32,
+        );
+        normalize_weights::launch_unchecked(
+            client,
+            CubeCount::Static(k.div_ceil(32) as u32, 1, 1),
+            CubeDim::new_1d(32),
+            BufferArg::from_raw_parts(raw, k),
+            BufferArg::from_raw_parts(weights.clone(), k),
             k as u32,
         );
     }
