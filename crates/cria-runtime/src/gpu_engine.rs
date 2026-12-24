@@ -3,6 +3,7 @@
 //! paged QSA/GQA KV cache, zero-copy `mmap` embeddings, and zero-copy `mmap` PLE offload (`0 B` in VRAM).
 
 use crate::RuntimeError;
+use crate::executor::DeviceMemory;
 use crate::qwen4::{Indexer, Lexical, offset_norm};
 use cria_kernels::recurrent::DeltaNetWeights;
 use cria_kernels::resident;
@@ -276,6 +277,15 @@ struct GpuLayerWeights {
     mixer: GpuMixerWeights,
     ffn: GpuFfnWeights,
     ple_proj_w: Option<Vec<f32>>,
+}
+
+/// What the pools of all streams of a device hold.
+fn device_memory(client: &Client) -> DeviceMemory {
+    let usage = client.memory_report(cubecl::MemoryScope::Device).usage();
+    DeviceMemory {
+        used: usage.bytes_in_use,
+        reserved: usage.bytes_reserved,
+    }
 }
 
 /// One pipeline stage bound to a single CubeCL `Client` over `layer_range`.
@@ -996,12 +1006,21 @@ impl GpuEngine {
             .unwrap_or(0)
     }
 
-    /// Number of active pipeline stages.
     /// See [`OcpBundle::release_pages`].
     pub fn release_pages(&self) {
         self.bundle.release_pages();
     }
 
+    /// Device memory of all stages.
+    pub fn memory(&self) -> DeviceMemory {
+        let stages = self.stages.iter().map(|s| device_memory(&s.client));
+        stages.fold(DeviceMemory::default(), |a, b| DeviceMemory {
+            used: a.used + b.used,
+            reserved: a.reserved + b.reserved,
+        })
+    }
+
+    /// Number of active pipeline stages.
     pub fn stage_count(&self) -> usize {
         self.stages.len()
     }

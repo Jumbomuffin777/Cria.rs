@@ -4,7 +4,7 @@ use super::draft::DraftLayer;
 use super::hybrid::Hyper;
 use super::tune::Tuned;
 use super::*;
-use crate::executor::{Output, StepTimes};
+use crate::executor::{DeviceMemory, Output, StepTimes};
 use crate::expert_cache::host_expert;
 use cria_kernels::batch::attention::{
     AttentionBuffers, AttentionStep, PAGE, PageFormat, PageLayout, TAIL, attention_columns,
@@ -636,6 +636,11 @@ impl BatchEngine {
 
     pub fn config(&self) -> &BatchConfig {
         &self.config
+    }
+
+    /// Device memory of the model and all buffers.
+    pub fn memory(&self) -> DeviceMemory {
+        device_memory(&self.client)
     }
 
     /// Host time by kind of work since the engine started.

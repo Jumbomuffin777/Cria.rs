@@ -4,9 +4,7 @@
 //! token by token, so scheduling, prefix reuse and speculation work the same for all of them.
 
 use crate::RuntimeError;
-use crate::gpu_engine::{
-    BatchEngine, DraftSegment, GpuEngine, Outputs, Prediction, Segment,
-};
+use crate::gpu_engine::{BatchEngine, DraftSegment, GpuEngine, Outputs, Prediction, Segment};
 use crate::math::top1_argmax;
 use crate::paged_kv::{KvCacheFormat, PageId, PagedKvPool};
 use crate::state::DeltaNetLayerState;
@@ -63,6 +61,14 @@ pub struct StepTimes {
     pub drafts: f64,
 }
 
+/// Device memory of an engine, in bytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DeviceMemory {
+    pub used: u64,
+    /// What the engine took from the device, which includes free room in its pools.
+    pub reserved: u64,
+}
+
 /// Runs the tokens that a scheduler puts together.
 ///
 /// Slots, pages and snapshots are plain numbers below the [`Limits`]. The scheduler decides which
@@ -106,6 +112,11 @@ pub trait Executor {
     /// Time spent so far, if the executor measures it.
     fn times(&self) -> StepTimes {
         StepTimes::default()
+    }
+
+    /// Device memory in use, if the executor knows it.
+    fn memory(&self) -> Option<DeviceMemory> {
+        None
     }
 }
 
@@ -165,6 +176,10 @@ impl Executor for BatchEngine {
 
     fn times(&self) -> StepTimes {
         BatchEngine::times(self)
+    }
+
+    fn memory(&self) -> Option<DeviceMemory> {
+        Some(BatchEngine::memory(self))
     }
 }
 
@@ -228,6 +243,10 @@ impl SequentialExecutor {
 impl Executor for SequentialExecutor {
     fn limits(&self) -> Limits {
         self.limits
+    }
+
+    fn memory(&self) -> Option<DeviceMemory> {
+        Some(self.engine.memory())
     }
 
     fn snapshot_bytes(&self) -> usize {

@@ -223,6 +223,11 @@ impl CriaTokenizer {
         Ok(out)
     }
 
+    pub(crate) fn template_has(&self, text: &str) -> bool {
+        let template = self.config.chat_template.as_ref();
+        template.is_some_and(|t| t.contains(text))
+    }
+
     /// The token that stands for all of `text`, such as `<think>`.
     pub fn control_token(&self, text: &str) -> Option<u32> {
         match self.encode(text).ok()?[..] {

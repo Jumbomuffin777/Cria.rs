@@ -6,6 +6,7 @@ members = [
     "crates/cria-planner",
     "crates/cria-kernels",
     "crates/cria-runtime",
+    "crates/cria-server",
     "crates/cria-cli",
 ]
 
@@ -22,6 +23,7 @@ cria-ocp = { path = "crates/cria-ocp" }
 cria-planner = { path = "crates/cria-planner" }
 cria-kernels = { path = "crates/cria-kernels" }
 cria-runtime = { path = "crates/cria-runtime" }
+cria-server = { path = "crates/cria-server" }
 
 # Pinned CubeCL & CubeK (no runtime features enabled in workspace default)
 cubecl = { version = "=0.11.4", default-features = false }
@@ -30,8 +32,9 @@ cubek = { version = "=0.3.1", default-features = false }
 
 # Core utilities (aligned with cubecl 0.11.4 transitive versions where shared)
 anyhow = "1.0"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 bytemuck = { version = "1.25", features = ["derive"] }
-clap = { version = "4.6", features = ["derive"] }
+clap = { version = "4.6", features = ["derive", "env"] }
 cudarc = { version = "0.19", default-features = false, features = [
     "std",
     "driver",
@@ -39,6 +42,7 @@ cudarc = { version = "0.19", default-features = false, features = [
     "cuda-version-from-build-system",
     "fallback-latest",
 ] }
+futures-util = { version = "0.3", default-features = false }
 globset = "0.4"
 half = { version = "2.7", features = ["bytemuck", "serde"] }
 hex = "0.4"
@@ -58,6 +62,7 @@ sysinfo = "0.40"
 tempfile = "3.27"
 thiserror = "2"
 tokenizers = { version = "1.0", features = ["regex"] }
+tokio = { version = "1", features = ["net", "rt-multi-thread", "sync", "time"] }
 toml = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

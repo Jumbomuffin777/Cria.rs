@@ -269,6 +269,33 @@ impl CriaTokenizer {
         self.encode(&self.apply_chat_template(messages, tools, true, thinking)?)
     }
 
+    /// Tokens that start a call of the function `name`, or of whichever one the model picks.
+    pub fn call_start(
+        &self,
+        model: &ModelRecipe,
+        name: Option<&str>,
+    ) -> Result<Vec<u32>, RuntimeError> {
+        let mark = self.control_token("<tool_call>");
+        let mark =
+            mark.ok_or_else(|| RuntimeError::Model("this model has no tool calls".into()))?;
+        // The first token of a name often includes the character before it, so the model writes both.
+        let start = match (
+            model.qwen4.is_some() || self.template_has("<function="),
+            name,
+        ) {
+            (true, Some(name)) => format!("<function={name}>\n"),
+            (true, None) => "<function".into(),
+            (false, Some(name)) => format!("{{\"name\": \"{name}\", \"arguments\":"),
+            (false, None) => "{\"name\":".into(),
+        };
+        let tokens = [
+            vec![mark],
+            self.encode_text("\n")?,
+            self.encode_text(&start)?,
+        ];
+        Ok(tokens.concat())
+    }
+
     /// Token IDs of a Qwen4 conversation, optionally opening the next assistant turn.
     pub fn encode_qwen4_chat(
         &self,

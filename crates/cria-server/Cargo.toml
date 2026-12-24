@@ -1,0 +1,21 @@
+[package]
+name = "cria-server"
+description = "Local HTTP server with the chat APIs of OpenAI and Anthropic: streaming, tool calls, reasoning effort and live telemetry."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+axum = { workspace = true }
+cria-recipes = { workspace = true }
+cria-runtime = { workspace = true }
+futures-util = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }

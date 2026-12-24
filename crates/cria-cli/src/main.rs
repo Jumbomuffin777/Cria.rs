@@ -1,4 +1,7 @@
-//! `cria` CLI entrypoint (`probe`, `pack`, `inspect`, `plan`, `bench`, `run`).
+//! `cria` CLI entrypoint (`probe`, `pack`, `inspect`, `plan`, `bench`, `run`, `serve`).
+
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
+mod serve;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -192,6 +195,9 @@ enum Commands {
         #[arg(long)]
         verify_parity: Option<PathBuf>,
     },
+    /// Serve a bundle over HTTP with the chat APIs of OpenAI and Anthropic.
+    #[cfg(any(feature = "vulkan", feature = "cuda"))]
+    Serve(serve::ServeArgs),
     /// Measure how a long prompt slows down other slots that are decoding.
     BenchServing {
         #[arg(long)]
@@ -270,8 +276,10 @@ enum Commands {
 }
 
 fn main() -> Result<()> {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env();
+    let usual = "error,cria_runtime=warn,cria_server=info";
     tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_env_filter(filter.unwrap_or_else(|_| usual.into()))
         .with_target(false)
         .init();
 
@@ -924,6 +932,8 @@ fn main() -> Result<()> {
             };
             bench_drafts(&bundle, &backend, &options, max_tokens, rounds, temperature)?;
         }
+        #[cfg(any(feature = "vulkan", feature = "cuda"))]
+        Commands::Serve(args) => serve::run(args)?,
         #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
         Commands::BenchDrafts { .. } => {
             bail!("rebuild cria-cli with `--features vulkan` or `--features cuda`");

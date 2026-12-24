@@ -1,7 +1,9 @@
 //! Token sampling. A request with a fixed seed gets the same tokens under any load, because logits
 //! do not depend on what else runs in the same step.
 
+use crate::RuntimeError;
 use crate::math::top1_argmax;
+use std::path::Path;
 
 /// How tokens are drawn. The default is greedy.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -27,6 +29,33 @@ impl Default for Sampling {
 }
 
 impl Sampling {
+    /// The settings that a model was published with, from `generation_config.json` in `dir`. Without
+    /// that file, tokens are drawn just as likely as the model says.
+    pub fn from_dir(dir: &Path) -> Result<Self, RuntimeError> {
+        #[derive(Default, serde::Deserialize)]
+        struct File {
+            do_sample: Option<bool>,
+            temperature: Option<f32>,
+            top_k: Option<usize>,
+            top_p: Option<f32>,
+        }
+        let path = dir.join("generation_config.json");
+        let file: File = match std::fs::read(&path) {
+            Ok(json) => serde_json::from_slice(&json)
+                .map_err(|e| RuntimeError::Model(format!("{}: {e}", path.display())))?,
+            Err(_) => File::default(),
+        };
+        if file.do_sample == Some(false) {
+            return Ok(Self::default());
+        }
+        Ok(Self {
+            temperature: file.temperature.unwrap_or(1.0),
+            top_k: file.top_k.unwrap_or(0),
+            top_p: file.top_p.unwrap_or(1.0),
+            seed: 0,
+        })
+    }
+
     pub fn is_greedy(&self) -> bool {
         self.temperature <= 0.0 || self.top_k == 1
     }
@@ -170,6 +199,28 @@ mod tests {
         (0..3000)
             .map(|_| (dice.roll() * 400.0).floor() / 40.0)
             .collect()
+    }
+
+    #[test]
+    fn published_settings_are_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let read = |json: &str| {
+            std::fs::write(dir.path().join("generation_config.json"), json).unwrap();
+            Sampling::from_dir(dir.path())
+        };
+        let likely = Sampling {
+            temperature: 1.0,
+            ..Default::default()
+        };
+        assert_eq!(Sampling::from_dir(dir.path()).unwrap(), likely);
+        let s = read(r#"{"do_sample": true, "temperature": 0.6, "top_k": 20, "top_p": 0.95}"#);
+        assert_eq!((s.unwrap().temperature, likely.top_k), (0.6, 0));
+        assert!(
+            read(r#"{"do_sample": false, "top_k": 20}"#)
+                .unwrap()
+                .is_greedy()
+        );
+        assert!(read("{").is_err());
     }
 
     #[test]
