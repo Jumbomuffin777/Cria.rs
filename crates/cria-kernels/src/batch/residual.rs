@@ -1,6 +1,7 @@
 //! Residual streams: block outputs are gated into every stream, and gated streams form the next
 //! block's input.
 
+use super::moe::ABSENT;
 use super::{OUTPUTS, PLANES, ROWS, Step, UNITS, arg, cube_sum};
 use crate::ops::dequant::{bf16_u16_to_f32_cube, exp_neg_cube};
 use cubecl::{prelude::*, server::Handle};
@@ -17,17 +18,38 @@ fn updated(
     old: f32,
     delta: &[f32],
     shared: &[f32],
-    at: u32,
+    present: &Array<u32>,
+    overflow: &[f32],
+    row: u32,
+    h: u32,
+    i: u32,
     gate: f32,
     share: f32,
     #[comptime] source: u32,
+    #[comptime] picks: usize,
+    #[comptime] holes: bool,
+    #[comptime] extra: bool,
 ) -> f32 {
+    let at = row * h + i;
     if comptime!(source == EMBEDDING) {
         delta[at as usize]
     } else if comptime!(source == BLOCK) {
         old + delta[at as usize] * gate
     } else if comptime!(source == EXPERTS) {
-        old + (delta[at as usize] + shared[at as usize] * share) * gate
+        let mut routed = 0.0f32;
+        #[unroll]
+        for p in 0..picks {
+            let pick = delta[((row * picks as u32 + p as u32) * h + i) as usize];
+            routed += if holes {
+                select(present[p] == 1u32, pick, 0.0f32)
+            } else {
+                pick
+            };
+        }
+        if extra {
+            routed += overflow[at as usize];
+        }
+        old + (routed + shared[at as usize] * share) * gate
     } else {
         old
     }
@@ -42,6 +64,8 @@ fn update_streams(
     outputs: &[u32],
     delta: &[f32],
     shared: &[f32],
+    slots: &[u32],
+    overflow: &[f32],
     gates: &[f32],
     router: &[f32],
     w: &[f32],
@@ -53,6 +77,9 @@ fn update_streams(
     router_width: u32,
     eps: f32,
     #[comptime] source: u32,
+    #[comptime] picks: usize,
+    #[comptime] holes: bool,
+    #[comptime] extra: bool,
     #[comptime] norm: bool,
     #[comptime] gather: bool,
 ) {
@@ -83,11 +110,23 @@ fn update_streams(
         let raw = router[((row + 1u32) * router_width - 1u32) as usize];
         share = 1.0f32 / (1.0f32 + exp_neg_cube(raw));
     }
+    let mut present = Array::<u32>::new(picks);
+    #[unroll]
+    for p in 0..picks {
+        present[p] = 1u32;
+        if holes {
+            let slot = slots[(row * picks as u32 + p as u32) as usize];
+            present[p] = select(slot == ABSENT, 0u32, 1u32);
+        }
+    }
     let mut sum = 0.0f32;
     let mut i = UNIT_POS;
     while i < h {
         let old = x[(stream + i) as usize];
-        let v = updated(old, delta, shared, row * h + i, gate, share, source);
+        let v = updated(
+            old, delta, shared, &present, overflow, row, h, i, gate, share, source, picks, holes,
+            extra,
+        );
         if comptime!(source != KEEP && !gather) {
             x[(stream + i) as usize] = v;
         }
@@ -101,7 +140,10 @@ fn update_streams(
         while i < h {
             let old = x[(stream + i) as usize];
             let v = if gather {
-                updated(old, delta, shared, row * h + i, gate, share, source)
+                updated(
+                    old, delta, shared, &present, overflow, row, h, i, gate, share, source, picks,
+                    holes, extra,
+                )
             } else {
                 old
             };
@@ -195,9 +237,15 @@ pub enum Update<'a> {
         delta: &'a Handle,
         gates: &'a Handle,
     },
-    /// Like `Block`, with the shared expert gated by the last router column.
+    /// Like `Block`, for the sum of `count` routed experts per row and the shared expert, which is
+    /// gated by the last router column.
     Experts {
-        routed: &'a Handle,
+        picked: &'a Handle,
+        count: usize,
+        /// Device places of the picks, when some experts are not on the device.
+        slots: Option<&'a Handle>,
+        /// Sum of the experts that ran on the host.
+        overflow: Option<&'a Handle>,
         shared: &'a Handle,
         gates: &'a Handle,
         router: &'a Handle,
@@ -236,16 +284,23 @@ impl Streams {
         let rows = s.max_rows;
         let n = rows * self.count * self.hidden;
         let none = &self.unused;
-        let (source, delta, shared, gates, router) = match update {
-            Update::Keep => (KEEP, none, none, none, none),
-            Update::Embedding(e) => (EMBEDDING, e, none, none, none),
-            Update::Block { delta, gates } => (BLOCK, delta, none, gates, none),
+        let (mut slots, mut overflow) = (None, None);
+        let (source, delta, picks, shared, gates, router) = match update {
+            Update::Keep => (KEEP, none, 1, none, none, none),
+            Update::Embedding(e) => (EMBEDDING, e, 1, none, none, none),
+            Update::Block { delta, gates } => (BLOCK, delta, 1, none, gates, none),
             Update::Experts {
-                routed,
+                picked,
+                count,
+                slots: places,
+                overflow: extra,
                 shared,
                 gates,
                 router,
-            } => (EXPERTS, routed, shared, gates, router),
+            } => {
+                (slots, overflow) = (places, extra);
+                (EXPERTS, picked, count, shared, gates, router)
+            }
         };
         unsafe {
             update_streams::launch_unchecked(
@@ -254,8 +309,10 @@ impl Streams {
                 CubeDim::new_2d(32, PLANES as u32),
                 s.header_arg(),
                 s.outputs_arg(),
-                arg(delta, rows * self.hidden),
+                arg(delta, rows * picks * self.hidden),
                 arg(shared, rows * self.hidden),
+                arg(slots.unwrap_or(none), rows * picks),
+                arg(overflow.unwrap_or(none), rows * self.hidden),
                 arg(gates, rows * self.latent_width),
                 arg(router, rows * self.router_width),
                 arg(norm.unwrap_or(none), self.count * self.hidden),
@@ -267,6 +324,9 @@ impl Streams {
                 self.router_width as u32,
                 self.eps,
                 source,
+                picks,
+                slots.is_some(),
+                overflow.is_some(),
                 norm.is_some(),
                 gather,
             );

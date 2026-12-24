@@ -8,7 +8,7 @@
 
 use crate::RuntimeError;
 use cria_kernels::{
-    NvMatrix, cpu_moe_expert_ffn_nvfp4, launch_grouped_moe_down_reduce_nvfp4,
+    CpuExpert, NvMatrix, cpu_moe_expert_ffn_nvfp4, launch_grouped_moe_down_reduce_nvfp4,
     launch_grouped_moe_gate_up_swiglu_nvfp4,
 };
 use cria_recipes::QuantFormat;
@@ -96,6 +96,9 @@ pub struct TieredExpertConfig {
     pub promotion_threshold: u32,
     /// Number of layers ahead to prefetch from Tier-3 NVMe.
     pub prefetch_lookahead: usize,
+    /// Experts per layer in VRAM for batched steps, one entry per layer. The others run on the CPU
+    /// from mapped memory. Overrides the uniform caps above.
+    pub layer_caps: Option<Vec<usize>>,
 }
 
 impl Default for TieredExpertConfig {
@@ -105,6 +108,7 @@ impl Default for TieredExpertConfig {
             max_ram_experts_per_layer: None,
             promotion_threshold: 2,
             prefetch_lookahead: 1,
+            layer_caps: None,
         }
     }
 }
@@ -445,7 +449,7 @@ impl GpuExpertStack {
         client: &Client,
         bundle: &OcpBundle,
         layer: usize,
-        num_experts: usize,
+        experts: std::ops::Range<usize>,
         hidden: usize,
         moe_inter: usize,
     ) -> Result<Self, RuntimeError> {
@@ -453,7 +457,8 @@ impl GpuExpertStack {
         // expert's tensor-wide factor.
         let mut nv = false;
         let mut planes = |key: &str| -> Result<[Handle; 2], RuntimeError> {
-            let views = (0..num_experts)
+            let views = experts
+                .clone()
                 .map(|e| {
                     let name = format!("model.layers.{layer}.mlp.experts.{e}.{key}_proj.weight");
                     bundle.tensor_view(&name)
@@ -477,7 +482,7 @@ impl GpuExpertStack {
         let [down_data, down_scales] = planes("down")?;
         Ok(Self {
             nv,
-            num_experts,
+            num_experts: experts.len(),
             hidden,
             moe_inter,
             gate_data,
@@ -600,6 +605,30 @@ pub(crate) struct TieredLayerState {
 pub(crate) enum TieredLayerExperts {
     AllVram(Box<GpuExpertStack>),
     Tiered(Mutex<TieredLayerState>),
+    /// Room for some experts, managed by the batch engine. It starts with the first ones.
+    Partial(Box<GpuExpertStack>),
+}
+
+/// View an expert in mapped memory. The system's file cache decides whether that is RAM or disk.
+pub(crate) fn host_expert(
+    bundle: &OcpBundle,
+    layer: usize,
+    expert: usize,
+) -> Result<CpuExpert<'_>, RuntimeError> {
+    let mut views = Vec::with_capacity(3);
+    for key in ["gate", "up", "down"] {
+        let name = format!("model.layers.{layer}.mlp.experts.{expert}.{key}_proj.weight");
+        views.push(bundle.tensor_view(&name)?);
+    }
+    Ok(if views[0].entry.tensor_scale.is_some() {
+        CpuExpert::Nvfp4(std::array::from_fn(|i| NvMatrix {
+            data: views[i].data,
+            scales: views[i].scales,
+            tensor_scale: views[i].entry.tensor_scale.unwrap_or(1.0),
+        }))
+    } else {
+        CpuExpert::Mxfp4(std::array::from_fn(|i| (views[i].data, views[i].scales)))
+    })
 }
 
 impl TieredLayerExperts {
@@ -614,15 +643,17 @@ impl TieredLayerExperts {
         cfg: &TieredExpertConfig,
         telemetry: &ExpertCacheTelemetry,
     ) -> Result<Self, RuntimeError> {
-        let use_all_vram = cfg
-            .max_vram_experts_per_layer
+        // A partial stack needs room for at least one expert.
+        let layer_cap = cfg.layer_caps.as_ref().map(|caps| caps[layer].max(1));
+        let use_all_vram = layer_cap
+            .or(cfg.max_vram_experts_per_layer)
             .is_none_or(|cap| cap >= num_experts);
         if use_all_vram {
             let stack = GpuExpertStack::upload_layer(
                 client,
                 bundle,
                 layer,
-                num_experts,
+                0..num_experts,
                 hidden,
                 moe_inter,
             )?;
@@ -630,6 +661,14 @@ impl TieredLayerExperts {
                 .vram_resident_experts
                 .fetch_add(num_experts as u64, Ordering::Relaxed);
             return Ok(Self::AllVram(Box::new(stack)));
+        }
+        if let Some(cap) = layer_cap {
+            let stack =
+                GpuExpertStack::upload_layer(client, bundle, layer, 0..cap, hidden, moe_inter)?;
+            telemetry
+                .vram_resident_experts
+                .fetch_add(cap as u64, Ordering::Relaxed);
+            return Ok(Self::Partial(Box::new(stack)));
         }
 
         let max_vram = cfg.max_vram_experts_per_layer.unwrap_or(0);
@@ -672,14 +711,14 @@ impl TieredLayerExperts {
 
     pub fn vram_count(&self) -> usize {
         match self {
-            Self::AllVram(s) => s.num_experts,
+            Self::AllVram(s) | Self::Partial(s) => s.num_experts,
             Self::Tiered(mu) => mu.lock().vram_slots.len(),
         }
     }
 
     pub fn ram_count(&self) -> usize {
         match self {
-            Self::AllVram(_) => 0,
+            Self::AllVram(_) | Self::Partial(_) => 0,
             Self::Tiered(mu) => mu.lock().ram_slots.len(),
         }
     }
@@ -700,6 +739,9 @@ impl TieredLayerExperts {
                     .fetch_add(expert_ids.len() as u64, Ordering::Relaxed);
                 stack.forward(client, x, expert_ids, expert_weights)
             }
+            Self::Partial(_) => Err(RuntimeError::Model(
+                "this expert placement only supports batched steps".into(),
+            )),
             Self::Tiered(mu) => {
                 let mut state = mu.lock();
                 let hidden = state.hidden;

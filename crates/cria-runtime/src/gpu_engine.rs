@@ -413,6 +413,13 @@ impl GpuEngine {
         if next != bundle.manifest.model_recipe.dimensions.num_layers {
             return Err(RuntimeError::Model("incomplete pipeline coverage".into()));
         }
+        // A batched plan runs on one device and places experts per layer.
+        if let Some(gpu) = plan.gpus.iter().find(|g| !g.layer_expert_caps.is_empty()) {
+            config.layer_caps = Some(gpu.layer_expert_caps.clone());
+        }
+        if plan.batch.is_some() {
+            vram_limits.fill(config.max_vram_experts_per_layer);
+        }
         if plan.tiers.routed_experts_total_bytes > 0
             && let Some(moe) = &bundle.manifest.model_recipe.moe
         {

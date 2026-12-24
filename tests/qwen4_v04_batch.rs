@@ -10,7 +10,9 @@ use cria_kernels::batch::attention::{
 };
 use cria_kernels::batch::{ROW_WORDS, SEGMENT_WORDS, Step};
 use cria_kernels::sparse_attention::QsaShape;
-use cria_runtime::{BatchConfig, BatchEngine, GpuEngine, Outputs, Qwen4State, Segment};
+use cria_runtime::{
+    BatchConfig, BatchEngine, GpuEngine, Outputs, Qwen4State, Segment, TieredExpertConfig,
+};
 use cubecl::client::Client;
 use tempfile::TempDir;
 
@@ -177,13 +179,43 @@ fn pages_round_to_nearest(c: &Client) {
     assert!(exact.iter().any(|x| x.abs() > 1.0) && exact.iter().any(|x| x.abs() < 1e-6));
 }
 
+/// Plans must know the engine's memory to the byte, or a full card would overflow.
+fn plan_matches_allocations(engine: &GpuEngine) {
+    use cria_planner::{BatchShape, KvFormat, batch_memory};
+    for (kv_format, slots, rows, drafts) in [
+        (KvFormat::F32, 1, 1, 0),
+        (KvFormat::Fp16, 3, 20, 2),
+        (KvFormat::Int8, 2, 32, 4),
+        (KvFormat::Fp8, 4, 9, 1),
+    ] {
+        let shape = BatchShape {
+            slots,
+            rows,
+            outputs: slots * (1 + drafts),
+            context: CONTEXT,
+            kv_tokens: 5 * CONTEXT / 2,
+            kv_format,
+            drafts,
+            snapshots: 3,
+        };
+        let planned = batch_memory(&engine.model, &shape).total();
+        let actual = engine.batch(shape.into()).unwrap().device_bytes() as u64;
+        // The planner leaves out a few single-word buffers.
+        assert!(
+            planned <= actual && actual - planned < 64,
+            "{planned} vs {actual}"
+        );
+    }
+}
+
 fn run(client: Client) {
     pages_round_to_nearest(&client);
     for (inject, quant) in [(2, "nvfp4"), (0, "mxfp4")] {
         let tmp = TempDir::new().unwrap();
         let model = common::tiny_qwen4(inject);
         let bundle = common::pack(&tmp, &model, quant);
-        let engine = GpuEngine::load_single(bundle, client.clone()).unwrap();
+        let engine = GpuEngine::load_single(bundle.clone(), client.clone()).unwrap();
+        plan_matches_allocations(&engine);
         let n = 60;
         let prompts: Vec<_> = (0..SLOTS as u64).map(|s| tokens(s + 11, n)).collect();
 
@@ -288,6 +320,33 @@ fn run(client: Client) {
             pos += accept + 1;
             replay = accept;
         }
+
+        // Layers with few experts on the device run the others on the CPU. Rounding differs there,
+        // but not the choice of experts.
+        let tiers = TieredExpertConfig {
+            layer_caps: Some(vec![8, 3, 1, 2]),
+            ..Default::default()
+        };
+        let small =
+            GpuEngine::load_single_with_config(bundle.clone(), client.clone(), tiers).unwrap();
+        let mut spilled = open(&small, config(PageFormat::F32));
+        assert_eq!(spilled.resident_experts(), (14, 32));
+        for (slot, step) in [(0, 1), (1, 3), (2, 20)] {
+            for from in (0..n).step_by(step) {
+                let to = (from + step).min(n);
+                let logits = spilled
+                    .step(&[segment(slot, &prompts[0], from, to)])
+                    .unwrap();
+                for (t, actual) in (from..to).zip(&logits) {
+                    let error = relative_error(actual, &single[t]);
+                    assert!(error < 2e-5, "spilled token {t}: relative error {error}");
+                }
+            }
+        }
+        assert!(
+            spilled.swapped_experts() > 0,
+            "the device never got a popular expert"
+        );
 
         // Compressed caches stay close. A small error can still flip an expert or a group and change
         // one token a lot, so the typical token counts.

@@ -272,8 +272,7 @@ fn run_tiered_expert_test(backend_name: &str, client: cubecl::client::Client) {
         let tiered_cfg = TieredExpertConfig {
             max_vram_experts_per_layer: Some(2),
             max_ram_experts_per_layer: Some(2),
-            promotion_threshold: 2,
-            prefetch_lookahead: 1,
+            ..TieredExpertConfig::default()
         };
         let tiered_eng =
             GpuEngine::load_single_with_config(ocp, client.clone(), tiered_cfg).unwrap();

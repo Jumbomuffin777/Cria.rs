@@ -2,12 +2,15 @@
 
 use super::hybrid::Hyper;
 use super::*;
+use crate::expert_cache::host_expert;
 use cria_kernels::batch::attention::{
     AttentionBuffers, AttentionStep, PAGE, PageFormat, PageLayout, TAIL, attention_columns,
     attention_step, query_columns,
 };
 use cria_kernels::batch::gemm::{Fuse, Geometry, Matrix, gemm};
-use cria_kernels::batch::moe::{ExpertBuffers, ExpertPlanes, experts, route};
+use cria_kernels::batch::moe::{
+    ABSENT, ExpertBuffers, ExpertGeometry, ExpertPlanes, experts, route, tile_words,
+};
 use cria_kernels::batch::recurrent::{
     LexicalBuffers, Place, StateBuffer, delta_columns, delta_matrices, delta_step, delta_windows,
     lexical_step, lexical_window,
@@ -16,9 +19,12 @@ use cria_kernels::batch::residual::{Streams, Update};
 use cria_kernels::batch::{
     HEADER_WORDS, OUTPUTS, ROW_WORDS, ROWS, SEGMENT_WORDS, Step, clear_range, copy_range,
 };
+use cria_kernels::cpu_experts;
 use cria_kernels::recurrent::LexicalWeights;
 use cubecl::bytes::Bytes;
+use cubecl::server::ServerError;
 use rayon::prelude::*;
+use std::future::Future;
 
 /// Sizes of the fixed device buffers. They bound every step and never grow.
 #[derive(Debug, Clone, Copy)]
@@ -37,6 +43,27 @@ pub struct BatchConfig {
     pub drafts: usize,
     /// Sequence states kept for prompt prefixes.
     pub snapshots: usize,
+}
+
+impl From<cria_planner::BatchShape> for BatchConfig {
+    fn from(s: cria_planner::BatchShape) -> Self {
+        use cria_planner::KvFormat;
+        Self {
+            slots: s.slots,
+            rows: s.rows,
+            outputs: s.outputs,
+            context: s.context,
+            pages: s.kv_tokens.div_ceil(PAGE),
+            format: match s.kv_format {
+                KvFormat::F32 => PageFormat::F32,
+                KvFormat::Fp16 => PageFormat::F16,
+                KvFormat::Int8 => PageFormat::Int8,
+                KvFormat::Fp8 => PageFormat::Fp8,
+            },
+            drafts: s.drafts,
+            snapshots: s.snapshots,
+        }
+    }
 }
 
 /// Rows of a segment that return logits.
@@ -104,6 +131,35 @@ struct Layer {
     shared: Matrix,
     shared_down: Matrix,
     experts: ExpertPlanes,
+    partial: Option<Partial>,
+}
+
+/// Books of a layer that keeps only its most used experts on the device. The others run on the CPU
+/// while the device runs the resident ones.
+struct Partial {
+    layer: usize,
+    /// Device copy of `places`.
+    table: Handle,
+    /// Place of every expert in the device stack, or [`ABSENT`].
+    places: Vec<u32>,
+    /// Expert at every place.
+    residents: Vec<usize>,
+    /// Recent picks of every expert, with older ones fading.
+    usage: Vec<f32>,
+    swaps: usize,
+}
+
+impl Partial {
+    /// The most used absent expert, the place of the least used resident, and what a swap gains.
+    fn best_swap(&self) -> Option<(usize, usize, f32)> {
+        let absent = (0..self.places.len()).filter(|&e| self.places[e] == ABSENT);
+        let new = absent.max_by(|&a, &b| self.usage[a].total_cmp(&self.usage[b]))?;
+        let use_at = |p: usize| self.usage[self.residents[p]];
+        let place = (0..self.residents.len()).min_by(|&a, &b| use_at(a).total_cmp(&use_at(b)))?;
+        // A clear margin keeps two similar experts from replacing each other over and over.
+        let gain = self.usage[new] - 1.25 * use_at(place) - 1.0;
+        (gain > 0.0).then_some((new, place, gain))
+    }
 }
 
 /// Row buffers. Layers run one after another, so they share them.
@@ -120,7 +176,8 @@ struct Buffers {
     router: Handle,
     shared_act: Handle,
     shared: Handle,
-    routed: Handle,
+    /// Output of experts that ran on the host.
+    overflow: Handle,
     logits: Handle,
 }
 
@@ -152,6 +209,8 @@ pub struct BatchEngine {
     state: StateBuffer,
     /// Values per slot in the state buffer.
     stride: usize,
+    /// Device memory of all buffers, without weights.
+    bytes: usize,
     snapshots: Handle,
     table: Vec<u32>,
     table_dirty: bool,
@@ -200,7 +259,7 @@ impl GpuEngine {
                 matches!(
                     l.ffn,
                     GpuFfnWeights::Moe {
-                        experts: TieredLayerExperts::AllVram(_),
+                        experts: TieredLayerExperts::AllVram(_) | TieredLayerExperts::Partial(_),
                         ..
                     }
                 )
@@ -240,7 +299,11 @@ impl BatchEngine {
         let layout = PageLayout::new(&shape, config.format);
         let rows = config.rows.next_power_of_two();
         let outputs = config.outputs.next_power_of_two();
-        let floats = |n: usize| c.empty(n * 4);
+        let allocated = std::cell::Cell::new(0);
+        let floats = |n: usize| {
+            allocated.set(allocated.get() + n * 4);
+            c.empty(n * 4)
+        };
 
         // Offsets inside a slot: matrices of all layers, their windows, the lexical window, then
         // the raw index keys of the attention layers.
@@ -321,12 +384,35 @@ impl BatchEngine {
                 }
             };
             let GpuFfnWeights::Moe {
-                experts: TieredLayerExperts::AllVram(stack),
+                experts: store,
                 shared_down: Some(shared_down),
                 ..
             } = &w.ffn
             else {
                 return Err(RuntimeError::Model("Qwen4 requires a shared expert".into()));
+            };
+            let (stack, partial) = match store {
+                TieredLayerExperts::AllVram(stack) => (stack, None),
+                TieredLayerExperts::Partial(stack) => {
+                    let mut places = vec![ABSENT; moe.num_routed_experts];
+                    for (place, slot) in places.iter_mut().take(stack.num_experts).enumerate() {
+                        *slot = place as u32;
+                    }
+                    let partial = Partial {
+                        layer: l,
+                        table: c.create_from_slice(bytemuck::cast_slice(&places)),
+                        residents: (0..stack.num_experts).collect(),
+                        usage: vec![0.0; places.len()],
+                        swaps: 0,
+                        places,
+                    };
+                    (stack, Some(partial))
+                }
+                TieredLayerExperts::Tiered(_) => {
+                    return Err(RuntimeError::Model(
+                        "batched steps need experts in one device stack".into(),
+                    ));
+                }
             };
             let (router, shared) = w.joined.as_ref().ok_or_else(|| {
                 RuntimeError::Model("batched steps need projections with equal formats".into())
@@ -339,6 +425,7 @@ impl BatchEngine {
                 shared: matrix(shared)?,
                 shared_down: matrix(shared_down)?,
                 experts: stack.planes(),
+                partial,
             });
         }
         let lexical = engine
@@ -403,7 +490,7 @@ impl BatchEngine {
             router: floats(rows * router_width),
             shared_act: floats(rows * layers[0].shared.m),
             shared: floats(rows * h),
-            routed: floats(rows * h),
+            overflow: floats(rows * h),
             logits: floats(outputs * lm_head.m),
         };
         let engine = Self {
@@ -430,7 +517,9 @@ impl BatchEngine {
                 ids: floats(rows * k),
                 slots: floats(rows * k),
                 weights: floats(rows * k),
+                tiles: floats(tile_words(rows * k)),
                 act: floats(rows * k * moe.moe_intermediate_size),
+                picked: floats(rows * k * h),
             },
             attention: AttentionBuffers {
                 table: floats(config.slots * table_stride),
@@ -462,6 +551,7 @@ impl BatchEngine {
             layout,
             buffers,
             stride,
+            bytes: allocated.get(),
         };
         for slot in 0..config.slots {
             engine.clear_slot(slot);
@@ -471,6 +561,11 @@ impl BatchEngine {
 
     pub fn config(&self) -> &BatchConfig {
         &self.config
+    }
+
+    /// Device memory of the engine's buffers, without weights.
+    pub fn device_bytes(&self) -> usize {
+        self.bytes
     }
 
     /// Bytes of recurrent state, windows and history per slot or snapshot.
@@ -662,7 +757,8 @@ impl BatchEngine {
     pub fn step(&mut self, segments: &[Segment<'_>]) -> Result<Vec<Vec<f32>>, RuntimeError> {
         self.check(segments)?;
         let (shape, outputs) = self.prepare(segments)?;
-        self.launch(shape);
+        let rows = segments.iter().map(|s| s.tokens.len()).sum();
+        self.launch(shape, rows)?;
         if outputs == 0 {
             return Ok(Vec::new());
         }
@@ -694,143 +790,227 @@ impl BatchEngine {
             .collapse(c, s, at, capacity, &m.up, &b.latent, width, &b.input, tile);
     }
 
-    /// Launch every kernel of a step. All inputs are in place, and nothing here depends on their
-    /// values except `shape`.
-    fn launch(&self, shape: Shape) {
+    /// Launch every kernel of a step with `active` rows. Without partial layers, nothing here waits
+    /// for the device or depends on more than `shape`.
+    fn launch(&mut self, shape: Shape, active: usize) -> Result<(), RuntimeError> {
+        self.start(shape);
+        let k = self.picks();
+        let client = self.client.clone();
+        for l in 0..self.layers.len() {
+            self.mix_tokens(l, shape);
+            if l + 1 == self.layers.len() && shape.outputs == 0 {
+                // Without logits nothing reads the last expert block.
+                break;
+            }
+            self.choose_experts(l, shape);
+            let mut overflow = false;
+            if self.layers[l].partial.is_some() {
+                // Request the picks first, so the CPU works while the device runs its own experts.
+                let reading = client.read_async(self.pick_buffers(active * k));
+                self.run_experts(l, shape);
+                overflow = self.run_absent(l, active, reading)?;
+            } else {
+                self.run_experts(l, shape);
+            }
+            self.add_experts(l, shape, overflow);
+        }
+        if shape.outputs > 0 {
+            self.finish(shape);
+        }
+        self.swap_experts(active);
+        Ok(())
+    }
+
+    /// Experts per token.
+    fn picks(&self) -> usize {
+        let moe = self.model.moe.as_ref().expect("validated");
+        moe.num_experts_per_tok
+    }
+
+    fn product(&self, w: &Matrix, x: &Handle, out: &Handle, fuse: Fuse, rows: usize) {
+        let counted = self.step.count(ROWS, rows);
+        let g = geometry(w, rows);
+        gemm(&self.client, w, x.clone(), out.clone(), &counted, g, fuse);
+    }
+
+    /// Norm of layer `l`'s first mixer. The lexical memory changes the streams, so they are
+    /// normalized after it.
+    fn token_norm(&self, l: usize) -> Option<&Handle> {
+        let lexical = self.lexical.is_some() && l == self.model.ple.inject_layer;
+        (!lexical).then(|| &self.layers[l].attention_mixer.norm)
+    }
+
+    fn start(&self, shape: Shape) {
         let (c, s, b) = (&self.client, &self.step, &self.buffers);
-        let rows = shape.rows;
-        let counted = s.count(ROWS, rows);
-        let product = |w: &Matrix, x: &Handle, out: &Handle, fuse: Fuse| {
-            let g = geometry(w, rows);
-            gemm(c, w, x.clone(), out.clone(), &counted, g, fuse);
-        };
-        let inject = self.model.ple.inject_layer;
-        // The lexical memory changes the streams, so they are normalized after it.
-        let norm = |l: usize| {
-            let lexical = self.lexical.is_some() && l == inject;
-            (!lexical).then(|| &self.layers[l].attention_mixer.norm)
-        };
+        let embedding = Update::Embedding(&b.embedding);
+        let norm = self.token_norm(0);
         self.streams
-            .update(c, s, rows, Update::Embedding(&b.embedding), norm(0), false);
-        for (l, layer) in self.layers.iter().enumerate() {
-            if let Some(lexical) = self.lexical.as_ref().filter(|_| l == inject) {
-                product(&lexical.proj, &b.lexical_rows, &b.lexical_proj, Fuse::None);
-                lexical_step(
+            .update(c, s, shape.rows, embedding, norm, false);
+    }
+
+    /// Run layer `l` up to and including its DeltaNet or attention block.
+    fn mix_tokens(&self, l: usize, shape: Shape) {
+        let (c, s, b) = (&self.client, &self.step, &self.buffers);
+        let (rows, layer) = (shape.rows, &self.layers[l]);
+        let eps = self.streams.eps;
+        let lexical = self.lexical.as_ref();
+        if let Some(lexical) = lexical.filter(|_| l == self.model.ple.inject_layer) {
+            self.product(
+                &lexical.proj,
+                &b.lexical_rows,
+                &b.lexical_proj,
+                Fuse::None,
+                rows,
+            );
+            lexical_step(
+                c,
+                s,
+                rows,
+                shape.segments,
+                &lexical.weights,
+                &b.lexical_proj,
+                &self.streams.x,
+                &b.lexical,
+                &self.state,
+                lexical.place,
+                eps,
+            );
+            let norm = Some(&layer.attention_mixer.norm);
+            self.streams.update(c, s, rows, Update::Keep, norm, false);
+        }
+        self.mix(&layer.attention_mixer, ROWS, rows);
+        let out = match &layer.block {
+            Block::DeltaNet {
+                proj,
+                weights,
+                out,
+                place,
+            } => {
+                self.product(proj, &b.input, &b.proj, Fuse::None, rows);
+                delta_step(
                     c,
                     s,
                     rows,
                     shape.segments,
-                    &lexical.weights,
-                    &b.lexical_proj,
-                    &self.streams.x,
-                    &b.lexical,
-                    &self.state,
-                    lexical.place,
-                    self.streams.eps,
-                );
-                let norm = Some(&layer.attention_mixer.norm);
-                self.streams.update(c, s, rows, Update::Keep, norm, false);
-            }
-            self.mix(&layer.attention_mixer, ROWS, rows);
-            match &layer.block {
-                Block::DeltaNet {
-                    proj,
                     weights,
-                    out,
-                    place,
-                } => {
-                    product(proj, &b.input, &b.proj, Fuse::None);
-                    delta_step(
-                        c,
-                        s,
-                        rows,
-                        shape.segments,
-                        weights,
-                        &b.proj,
-                        &self.state,
-                        *place,
-                        &b.mixed,
-                        self.streams.eps,
-                    );
-                    product(out, &b.mixed, &b.delta, Fuse::None);
-                }
-                Block::Attention {
-                    proj,
+                    &b.proj,
+                    &self.state,
+                    *place,
+                    &b.mixed,
+                    eps,
+                );
+                out
+            }
+            Block::Attention {
+                proj,
+                norms,
+                out,
+                pages,
+                tails,
+            } => {
+                self.product(proj, &b.input, &b.proj, Fuse::None, rows);
+                let a = AttentionStep {
+                    capacity: rows,
+                    max_groups: shape.groups,
+                    stride: self.stride,
+                    tails: *tails,
+                    state_len: self.state.len,
+                    pages_len: self.config.pages * self.layout.words,
+                };
+                attention_step(
+                    c,
+                    s,
+                    &self.shape,
+                    &self.layout,
+                    &a,
+                    &self.attention,
                     norms,
-                    out,
+                    &b.proj,
+                    &self.state.data,
                     pages,
-                    tails,
-                } => {
-                    product(proj, &b.input, &b.proj, Fuse::None);
-                    let a = AttentionStep {
-                        capacity: rows,
-                        max_groups: shape.groups,
-                        stride: self.stride,
-                        tails: *tails,
-                        state_len: self.state.len,
-                        pages_len: self.config.pages * self.layout.words,
-                    };
-                    attention_step(
-                        c,
-                        s,
-                        &self.shape,
-                        &self.layout,
-                        &a,
-                        &self.attention,
-                        norms,
-                        &b.proj,
-                        &self.state.data,
-                        pages,
-                        &b.mixed,
-                    );
-                    product(out, &b.mixed, &b.delta, Fuse::None);
-                }
+                    &b.mixed,
+                );
+                out
             }
-            let added = Update::Block {
-                delta: &b.delta,
-                gates: &b.latent,
-            };
-            let last = l + 1 == self.layers.len();
-            if last && shape.outputs == 0 {
-                // Without logits nothing reads the last expert block.
-                return;
-            }
-            let norm_here = Some(&layer.expert_mixer.norm);
-            self.streams.update(c, s, rows, added, norm_here, false);
-            self.mix(&layer.expert_mixer, ROWS, rows);
-            product(&layer.router, &b.input, &b.router, Fuse::None);
-            let moe = self.model.moe.as_ref().expect("validated");
-            let (n, k) = (moe.num_routed_experts, moe.num_experts_per_tok);
-            let width = layer.router.m;
-            route(c, s, rows, &b.router, width, n, k, None, &self.experts);
-            product(&layer.shared, &b.input, &b.shared_act, Fuse::None);
-            product(&layer.shared_down, &b.shared_act, &b.shared, Fuse::Glu);
-            experts(
-                c,
-                s,
-                rows,
-                &layer.experts,
-                k,
-                &b.input,
-                &self.experts,
-                &b.routed,
-            );
-            let added = Update::Experts {
-                routed: &b.routed,
-                shared: &b.shared,
-                gates: &b.latent,
-                router: &b.router,
-            };
-            if last {
-                let norm = Some(&self.final_mixer.norm);
-                self.streams.update(c, s, shape.outputs, added, norm, true);
-            } else {
-                self.streams.update(c, s, rows, added, norm(l + 1), false);
-            }
+        };
+        self.product(out, &b.mixed, &b.delta, Fuse::None, rows);
+    }
+
+    /// Add the block output of layer `l` and pick experts for every row.
+    fn choose_experts(&self, l: usize, shape: Shape) {
+        let (c, s, b) = (&self.client, &self.step, &self.buffers);
+        let (rows, layer) = (shape.rows, &self.layers[l]);
+        let added = Update::Block {
+            delta: &b.delta,
+            gates: &b.latent,
+        };
+        let norm = Some(&layer.expert_mixer.norm);
+        self.streams.update(c, s, rows, added, norm, false);
+        self.mix(&layer.expert_mixer, ROWS, rows);
+        self.product(&layer.router, &b.input, &b.router, Fuse::None, rows);
+        let moe = self.model.moe.as_ref().expect("validated");
+        let places = layer.partial.as_ref().map(|p| &p.table);
+        route(
+            c,
+            s,
+            rows,
+            &b.router,
+            layer.router.m,
+            moe.num_routed_experts,
+            self.picks(),
+            places,
+            &self.experts,
+        );
+    }
+
+    /// Run the shared expert and all picked experts that are on the device.
+    fn run_experts(&self, l: usize, shape: Shape) {
+        let (c, s, b) = (&self.client, &self.step, &self.buffers);
+        let (rows, layer) = (shape.rows, &self.layers[l]);
+        self.product(&layer.shared, &b.input, &b.shared_act, Fuse::None, rows);
+        self.product(
+            &layer.shared_down,
+            &b.shared_act,
+            &b.shared,
+            Fuse::Glu,
+            rows,
+        );
+        // A few rows share too little to pay for the grouping.
+        let g = ExpertGeometry {
+            grouped: rows >= 8,
+            run: 2,
+        };
+        let k = self.picks();
+        experts(c, s, rows, &layer.experts, k, &b.input, &self.experts, g);
+    }
+
+    /// Add the expert outputs of layer `l`, and prepare the streams for whatever comes next.
+    fn add_experts(&self, l: usize, shape: Shape, overflow: bool) {
+        let (c, s, b) = (&self.client, &self.step, &self.buffers);
+        let partial = self.layers[l].partial.is_some();
+        let added = Update::Experts {
+            picked: &self.experts.picked,
+            count: self.picks(),
+            slots: partial.then_some(&self.experts.slots),
+            overflow: overflow.then_some(&b.overflow),
+            shared: &b.shared,
+            gates: &b.latent,
+            router: &b.router,
+        };
+        if l + 1 == self.layers.len() {
+            let norm = Some(&self.final_mixer.norm);
+            self.streams.update(c, s, shape.outputs, added, norm, true);
+        } else {
+            let norm = self.token_norm(l + 1);
+            self.streams.update(c, s, shape.rows, added, norm, false);
         }
+    }
+
+    fn finish(&self, shape: Shape) {
+        let (s, b) = (&self.step, &self.buffers);
         self.mix(&self.final_mixer, OUTPUTS, shape.outputs);
         gemm(
-            c,
+            &self.client,
             &self.lm_head,
             b.input.clone(),
             b.logits.clone(),
@@ -838,5 +1018,125 @@ impl BatchEngine {
             geometry(&self.lm_head, shape.outputs),
             Fuse::None,
         );
+    }
+
+    /// The experts, weights and inputs of the first `picks` picks.
+    fn pick_buffers(&self, picks: usize) -> Vec<Handle> {
+        let first = |buffer: &Handle, words: usize| {
+            let rest = buffer.size_in_used() - (words * 4) as u64;
+            buffer.clone().offset_end(rest)
+        };
+        let rows = picks / self.picks();
+        vec![
+            first(&self.experts.ids, picks),
+            first(&self.experts.weights, picks),
+            first(&self.buffers.input, rows * self.streams.hidden),
+        ]
+    }
+
+    /// Run the picks of layer `l` that are not on the device. Returns whether there were any.
+    fn run_absent(
+        &mut self,
+        l: usize,
+        active: usize,
+        reading: impl Future<Output = Result<Vec<Bytes>, ServerError>>,
+    ) -> Result<bool, RuntimeError> {
+        let read =
+            pollster::block_on(reading).map_err(|e| RuntimeError::Readback(format!("{e:?}")))?;
+        let ids: &[u32] = bytemuck::cast_slice(&read[0]);
+        let weights: &[f32] = bytemuck::cast_slice(&read[1]);
+        let input: &[f32] = bytemuck::cast_slice(&read[2]);
+        let (k, h) = (self.picks(), self.streams.hidden);
+        let partial = self.layers[l].partial.as_mut().expect("caller checked");
+        let mut absent = Vec::new();
+        for (pick, &id) in ids.iter().enumerate() {
+            partial.usage[id as usize] += 1.0;
+            if partial.places[id as usize] == ABSENT {
+                absent.push(pick);
+            }
+        }
+        if absent.is_empty() {
+            return Ok(false);
+        }
+        let experts = absent
+            .iter()
+            .map(|&p| host_expert(&self.bundle, l, ids[p] as usize))
+            .collect::<Result<Vec<_>, _>>()?;
+        let inputs: Vec<_> = absent.iter().map(|p| &input[p / k * h..][..h]).collect();
+        let scales: Vec<_> = absent.iter().map(|&p| weights[p]).collect();
+        let inner = self.layers[l].experts.inner;
+        let out = cpu_experts(&experts, &inputs, &scales, inner, h);
+        let mut sums = vec![0.0f32; active * h];
+        for (pick, out) in absent.iter().zip(out.chunks_exact(h)) {
+            let row = pick / k;
+            for (sum, v) in sums[row * h..][..h].iter_mut().zip(out) {
+                *sum += v;
+            }
+        }
+        self.refresh(&self.buffers.overflow, &sums);
+        Ok(true)
+    }
+
+    /// Move often used experts to the device, a few per step so that no step takes much longer.
+    fn swap_experts(&mut self, active: usize) {
+        for _ in 0..(active / 8).max(1) {
+            let swaps = self.layers.iter().enumerate().filter_map(|(l, layer)| {
+                let (new, place, gain) = layer.partial.as_ref()?.best_swap()?;
+                Some((l, new, place, gain))
+            });
+            let Some((l, new, place, _)) = swaps.max_by(|a, b| a.3.total_cmp(&b.3)) else {
+                break;
+            };
+            self.swap(l, new, place);
+        }
+        // Half of a pick's weight is gone after 512 tokens.
+        let fade = 0.5f32.powf(active as f32 / 512.0);
+        for partial in self.layers.iter_mut().filter_map(|l| l.partial.as_mut()) {
+            partial.usage.iter_mut().for_each(|u| *u *= fade);
+        }
+    }
+
+    fn swap(&mut self, l: usize, new: usize, place: usize) {
+        let planes = &self.layers[l].experts;
+        for (key, [data, scales]) in [
+            ("gate", &planes.gate),
+            ("up", &planes.up),
+            ("down", &planes.down),
+        ] {
+            let name = format!("model.layers.{l}.mlp.experts.{new}.{key}_proj.weight");
+            let view = self.bundle.tensor_view(&name).expect("checked at load");
+            let factor = view.entry.tensor_scale.map(f32::to_le_bytes);
+            let scale_plane = [factor.as_ref().map_or(&[][..], |f| f), view.scales].concat();
+            for (buffer, bytes) in [(data, view.data.to_vec()), (scales, scale_plane)] {
+                let from = place * bytes.len();
+                let rest = buffer.size_in_used() as usize - from - bytes.len();
+                let target = buffer
+                    .clone()
+                    .offset_start(from as u64)
+                    .offset_end(rest as u64);
+                self.client.write(&target, Bytes::from_bytes_vec(bytes));
+            }
+        }
+        let partial = self.layers[l].partial.as_mut().expect("caller checked");
+        let old = std::mem::replace(&mut partial.residents[place], new);
+        partial.swaps += 1;
+        partial.places[old] = ABSENT;
+        partial.places[new] = place as u32;
+        let partial = self.layers[l].partial.as_ref().expect("caller checked");
+        debug_assert_eq!(partial.layer, l);
+        self.refresh(&partial.table, &partial.places);
+    }
+
+    /// Experts moved to the device since the engine started.
+    pub fn swapped_experts(&self) -> usize {
+        let partial = self.layers.iter().filter_map(|l| l.partial.as_ref());
+        partial.map(|p| p.swaps).sum()
+    }
+
+    /// Experts on the device and in total, over all layers.
+    pub fn resident_experts(&self) -> (usize, usize) {
+        let moe = self.model.moe.as_ref().expect("validated");
+        let resident = self.layers.iter().map(|l| l.experts.count).sum();
+        (resident, self.layers.len() * moe.num_routed_experts)
     }
 }

@@ -324,7 +324,7 @@ impl GpuEngine {
                             .fetch_add(k as u64, std::sync::atomic::Ordering::Relaxed);
                         stack.forward_device(c, input, ids, weights, k)
                     }
-                    TieredLayerExperts::Tiered(_) => {
+                    TieredLayerExperts::Tiered(_) | TieredLayerExperts::Partial(_) => {
                         let x = read_f32_handle(c, input)?;
                         let logits = crate::qwen4::linear(router_w, &x);
                         let (ids, weights) = top_k_softmax(&logits, k, moe.norm_topk_prob);
