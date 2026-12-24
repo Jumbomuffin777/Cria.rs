@@ -245,48 +245,42 @@ class Streamer:
         self.source, self.lock = source, threading.Lock()
         self.barrier, self.seconds = threading.Barrier(prompts), 0.0
 
-    def attach(self, module, prefix, renames=()):
-        names = [name for name, _ in module.named_parameters()]
+    def load(self, module, prefix, renames=()):
+        """Load all weights of a module. `renames` maps starts of its names to published ones."""
+        start = time.time()
+        for name, parameter in list(module.named_parameters()):
+            old = next((old for old in renames if name.startswith(old)), "")
+            key = prefix + (renames[old] + name[len(old) :] if old else name)
+            if name.endswith("experts.gate_up_proj") or name.endswith("experts.down_proj"):
+                base, leaf = key.rsplit(".", 1)
+                count, rows, cols = parameter.shape
+                parts = ("gate", "up") if leaf == "gate_up_proj" else ("down",)
+                value = torch.empty(count, rows, cols, device=self.source.device)
+                step = rows // len(parts)
+                for i, part in enumerate(parts):
+                    for first in range(0, count, 64):
+                        group = range(first, min(first + 64, count))
+                        weights = self.source.load([f"{base}.{e}.{part}_proj.weight" for e in group])
+                        value[first : group.stop, i * step : (i + 1) * step] = weights
+            else:
+                value = self.source.load([key])[0]
+            assert value.shape == parameter.shape, (key, value.shape)
+            assign(module, name, value)
+        for name, _ in list(module.named_buffers()):
+            assign(module, name, self.source.integers(prefix + name).to(self.source.device))
+        self.seconds += time.time() - start
 
-        def published(name):
-            start = next((old for old in renames if name.startswith(old)), "")
-            return prefix + (renames[start] + name[len(start) :] if start else name)
-
-        buffers = [name for name, _ in module.named_buffers()]
-
-        def load():
-            start = time.time()
-            for name in names:
-                key = published(name)
-                if name.endswith("experts.gate_up_proj") or name.endswith("experts.down_proj"):
-                    base, leaf = key.rsplit(".", 1)
-                    count, rows, cols = module.get_parameter(name).shape
-                    parts = ("gate", "up") if leaf == "gate_up_proj" else ("down",)
-                    value = torch.empty(count, rows, cols, device=self.source.device)
-                    step = rows // len(parts)
-                    for i, part in enumerate(parts):
-                        for first in range(0, count, 64):
-                            group = range(first, min(first + 64, count))
-                            weights = self.source.load([f"{base}.{e}.{part}_proj.weight" for e in group])
-                            value[first : group.stop, i * step : (i + 1) * step] = weights
-                else:
-                    value = self.source.load([key])[0]
-                assert value.shape == module.get_parameter(name).shape, (key, value.shape)
-                assign(module, name, value)
-            for name in buffers:
-                assign(module, name, self.source.integers(prefix + name).to(self.source.device))
-            self.seconds += time.time() - start
-
+    def attach(self, module, prefix):
         def enter(*_):
             if self.barrier.wait() == 0:
-                load()
+                self.load(module, prefix)
             self.barrier.wait()
             self.lock.acquire()
 
         def leave(*_):
             self.lock.release()
             if self.barrier.wait() == 0:
-                for name in names:
+                for name, _ in list(module.named_parameters()):
                     assign(module, name, torch.empty_like(module.get_parameter(name), device="meta"))
             self.barrier.wait()
 
@@ -362,23 +356,39 @@ def main():
         streamer.attach(layer, f"model.layers.{i}.")
     streamer.attach(model.model.hyper_connection_mixer, "model.hyper_connection_mixer.")
     streamer.attach(model.lm_head, "lm_head.")
+    streams = {}
     if args.mtp:
-        with torch.device("meta"):
-            mtp = MtpModel(model, 1).eval()
-        streamer.attach(mtp.layers[0], "mtp.", MTP_NAMES)
 
         def keep_streams(_module, _inputs, output):
-            context.streams = output[0] if isinstance(output, tuple) else output
+            value = output[0] if isinstance(output, tuple) else output
+            streams[context.name] = value.cpu()
 
         model.model.layers[-1].register_forward_hook(keep_streams)
 
-    def draft(name, ids):
-        """Logits after token `i + 1` for every kept position `i`, given the streams of `i`."""
-        positions = torch.arange(1, ids.shape[1], device=device)[None]
-        cache = MtpCache(config=model.config.get_mtp_config())
-        hidden = mtp.forward_layer(0, context.streams[:, :-1], positions, cache, input_ids=ids[:, 1:])
-        keep = context.keep[context.keep < ids.shape[1] - 1]
-        result[f"{name}.mtp_logits"] = model.lm_head(hidden[:, keep.to(device)])[0].float().cpu().contiguous()
+    def draft():
+        """Logits after token `i + 1` for every kept position `i`, given the streams of `i`.
+
+        As in generation, only the last row of a pass counts. The official mask lets earlier rows see
+        one entry too many, which does not affect the cache.
+        """
+        with torch.device("meta"):
+            mtp = MtpModel(model, 1).eval()
+        Streamer(source, 1).load(mtp.layers[0], "mtp.", MTP_NAMES)
+        head = source.load(["lm_head.weight"])[0]
+        for prompt in prompts:
+            name, tokens = prompt["name"], torch.tensor([prompt["tokens"]], device=device)
+            hidden = streams.pop(name).to(device)
+            cache = MtpCache(config=model.config.get_mtp_config())
+            logits, start = [], 0
+            for last in result[f"{name}.keep"].tolist():
+                if last + 1 == tokens.shape[1]:
+                    break
+                rows = slice(start, last + 1)
+                positions = torch.arange(start + 1, last + 2, device=device)[None]
+                out = mtp.forward_layer(0, hidden[:, rows], positions, cache, input_ids=tokens[:, start + 1 : last + 2])
+                logits.append((out[0, -1] @ head.T).float().cpu())
+                start = last + 1
+            result[f"{name}.mtp_logits"] = torch.stack(logits)
 
     failures = []
 
@@ -390,8 +400,6 @@ def main():
             with torch.inference_mode():
                 ids = torch.tensor([tokens], device=device)
                 logits = model(input_ids=ids, use_cache=False, logits_to_keep=context.keep.to(device)).logits
-                if args.mtp:
-                    draft(context.name, ids)
             result[f"{context.name}.logits"] = logits[0].float().cpu().contiguous()
             result[f"{context.name}.tokens"] = torch.tensor(tokens, dtype=torch.int64)
             result[f"{context.name}.keep"] = context.keep.to(torch.int64)
@@ -409,6 +417,9 @@ def main():
         thread.join()
     if failures:
         raise failures[0]
+    if args.mtp:
+        with torch.inference_mode():
+            draft()
 
     save_file(result, args.out, metadata={"weights": kind, "dtype": "float32"})
     for prompt in prompts:
