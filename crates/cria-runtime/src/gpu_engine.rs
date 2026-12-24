@@ -4,7 +4,9 @@
 
 use crate::RuntimeError;
 use crate::qwen4::{Indexer, Lexical, offset_norm};
+use cria_kernels::recurrent::DeltaNetWeights;
 use cria_kernels::resident;
+use cria_kernels::sparse_attention::{QsaNorms, QsaShape};
 mod hybrid;
 use crate::expert_cache::{
     ExpertCacheSnapshot, ExpertCacheTelemetry, NvmeExpertPrefetcher, TieredExpertConfig,
@@ -25,11 +27,12 @@ use cria_recipes::{AttentionKind, LayerKind, ModelRecipe, QuantFormat, ResidualK
 use cubecl::prelude::*;
 use cubecl::server::Handle;
 use half::bf16;
-use hybrid::Hyper;
+use hybrid::{Hyper, HybridState};
 use std::ops::Range;
 use std::sync::Arc;
 
-struct GpuQuantMatrix {
+#[derive(Debug, Clone)]
+pub(crate) struct GpuQuantMatrix {
     data: Handle,
     scales: Option<Handle>,
     m: usize,
@@ -38,7 +41,11 @@ struct GpuQuantMatrix {
 }
 
 impl GpuQuantMatrix {
-    fn upload(client: &Client, bundle: &OcpBundle, name: &str) -> Result<Self, RuntimeError> {
+    pub(crate) fn upload(
+        client: &Client,
+        bundle: &OcpBundle,
+        name: &str,
+    ) -> Result<Self, RuntimeError> {
         let view = bundle.tensor_view(name)?;
         let rows = if view.entry.logical_shape.len() <= 1 {
             1
@@ -76,7 +83,7 @@ impl GpuQuantMatrix {
         read_f32_handle(client, self.device(client, x_h)?)
     }
 
-    fn device(&self, client: &Client, x_h: Handle) -> Result<Handle, RuntimeError> {
+    pub(crate) fn device(&self, client: &Client, x_h: Handle) -> Result<Handle, RuntimeError> {
         let out_h = client.empty(self.m * 4);
         match self.format {
             QuantFormat::Mxfp4E2m1 => {
@@ -134,7 +141,8 @@ impl GpuQuantMatrix {
 }
 
 struct GpuDeltaNetWeights {
-    decay: Option<(Vec<f32>, Vec<f32>)>,
+    /// Qwen4 runs the recurrence on the device and leaves the host tensors empty.
+    device: Option<DeltaNetWeights>,
     in_qkv: GpuQuantMatrix,
     in_z: GpuQuantMatrix,
     in_a: GpuQuantMatrix,
@@ -146,6 +154,7 @@ struct GpuDeltaNetWeights {
 
 struct GpuQsaWeights {
     fused: Option<(GpuQuantMatrix, Indexer)>,
+    norms: Option<QsaNorms>,
     q_proj: GpuQuantMatrix,
     k_proj: GpuQuantMatrix,
     v_proj: GpuQuantMatrix,
@@ -223,6 +232,7 @@ pub struct GpuEngine {
     lm_head: GpuQuantMatrix,
     ple_table: Option<MmapPleTable>,
     lexical: Option<Lexical>,
+    qsa: Option<QsaShape>,
     final_hyper: Option<Hyper>,
     prefetcher: Option<NvmeExpertPrefetcher>,
     tiered_cfg: TieredExpertConfig,
@@ -233,7 +243,6 @@ pub struct GpuEngine {
 }
 
 enum MixerCall<'a> {
-    Ple(&'a Lexical, &'a [u32], &'a [f32]),
     DeltaNet {
         lin: &'a cria_recipes::LinearAttentionConfig,
         qkv: &'a [f32],
@@ -258,6 +267,22 @@ enum MixerCall<'a> {
 }
 
 type MixerFn<'a> = dyn FnMut(usize, MixerCall<'_>) -> Result<Vec<f32>, RuntimeError> + 'a;
+
+/// Qwen4 decoder outputs reported by [`GpuEngine::forward_token_traced`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TracePoint {
+    /// Lexical delta added to every residual stream.
+    Ple,
+    /// DeltaNet or attention output after its output projection.
+    Mixer,
+    /// Combined routed and shared expert output.
+    Ffn,
+    /// Residual streams leaving the layer.
+    Layer,
+}
+
+/// Receives `(layer, point, values)`. Every call costs a device readback.
+pub type TraceFn<'a> = dyn FnMut(usize, TracePoint, &[f32]) + 'a;
 
 impl GpuEngine {
     /// Load `bundle` onto a single GPU `client` with all experts resident in VRAM (v0.2 fast path).
@@ -406,9 +431,27 @@ impl GpuEngine {
                 )
             })
             .transpose()?;
-        let lexical = (official && model.ple.enabled)
-            .then(|| Lexical::load(&bundle, &model))
+        let lexical = stage_specs
+            .iter()
+            .find(|(_, layers)| {
+                official && model.ple.enabled && layers.contains(&model.ple.inject_layer)
+            })
+            .map(|(client, _)| Lexical::load(client, &bundle, &model))
             .transpose()?;
+        let qsa = model.qwen4.as_ref().map(|q| {
+            let attn = model.attention.as_ref().expect("validated");
+            QsaShape {
+                heads: attn.num_heads,
+                kv_heads: attn.num_kv_heads,
+                head_dim: attn.head_dim,
+                rotary_dim: (attn.head_dim as f64 * attn.partial_rotary_factor) as usize,
+                index_heads: q.indexer_heads,
+                index_dim: q.indexer_dim,
+                group_budget: attn.top_k_blocks.expect("validated"),
+                theta: attn.rope_theta,
+                eps: model.dimensions.rms_norm_eps as f32,
+            }
+        });
         let final_norm_w = if official {
             vec![]
         } else {
@@ -521,18 +564,9 @@ impl GpuEngine {
                 let mixer = match kind {
                     LayerKind::DeltaNetMoe => {
                         GpuMixerWeights::DeltaNet(Box::new(GpuDeltaNetWeights {
-                            decay: if official {
-                                Some((
-                                    bundle.dequantize(&format!(
-                                        "model.layers.{layer}.linear_attn.A_log"
-                                    ))?,
-                                    bundle.dequantize(&format!(
-                                        "model.layers.{layer}.linear_attn.dt_bias"
-                                    ))?,
-                                ))
-                            } else {
-                                None
-                            },
+                            device: official
+                                .then(|| hybrid::deltanet_weights(&client, &bundle, &model, layer))
+                                .transpose()?,
                             in_qkv: GpuQuantMatrix::upload(
                                 &client,
                                 &bundle,
@@ -553,12 +587,20 @@ impl GpuEngine {
                                 &bundle,
                                 &format!("model.layers.{layer}.linear_attn.in_proj_b.weight"),
                             )?,
-                            conv1d_w: bundle.dequantize(&format!(
-                                "model.layers.{layer}.linear_attn.conv1d.weight"
-                            ))?,
-                            norm_w: bundle.dequantize(&format!(
-                                "model.layers.{layer}.linear_attn.norm.weight"
-                            ))?,
+                            conv1d_w: if official {
+                                vec![]
+                            } else {
+                                bundle.dequantize(&format!(
+                                    "model.layers.{layer}.linear_attn.conv1d.weight"
+                                ))?
+                            },
+                            norm_w: if official {
+                                vec![]
+                            } else {
+                                bundle.dequantize(&format!(
+                                    "model.layers.{layer}.linear_attn.norm.weight"
+                                ))?
+                            },
                             out_proj: GpuQuantMatrix::upload(
                                 &client,
                                 &bundle,
@@ -586,6 +628,9 @@ impl GpuEngine {
                             (None, None)
                         };
                         GpuMixerWeights::Qsa(Box::new(GpuQsaWeights {
+                            norms: official
+                                .then(|| hybrid::qsa_norms(&client, &bundle, layer))
+                                .transpose()?,
                             fused: if official {
                                 let prefix = format!("model.layers.{layer}.self_attn.indexer");
                                 Some((
@@ -827,6 +872,7 @@ impl GpuEngine {
             lm_head,
             ple_table,
             lexical,
+            qsa,
             final_hyper,
             prefetcher,
             tiered_cfg,
@@ -927,6 +973,16 @@ impl GpuEngine {
         token_id: u32,
         state: &mut Qwen4State,
     ) -> Result<Vec<f32>, RuntimeError> {
+        self.forward_token_traced(token_id, state, None)
+    }
+
+    /// Like [`Self::forward_token`], and reports the layer outputs of Qwen4 models to `trace`.
+    pub fn forward_token_traced(
+        &self,
+        token_id: u32,
+        state: &mut Qwen4State,
+        trace: Option<&mut TraceFn<'_>>,
+    ) -> Result<Vec<f32>, RuntimeError> {
         if state.pos >= self.model.dimensions.max_position_embeddings
             || token_id as usize >= self.model.dimensions.vocab_size
         {
@@ -941,17 +997,22 @@ impl GpuEngine {
             state.pos += 1;
             return Ok(logits);
         }
+        if let Some(final_mix) = &self.final_hyper {
+            let logits = self.hybrid_token(
+                token_id,
+                state.pos,
+                &state.recent_tokens,
+                HybridState::Contiguous(&mut state.layers),
+                final_mix,
+                trace,
+            )?;
+            state.pos += 1;
+            return Ok(logits);
+        }
         let logits = self.forward_inner(
             token_id,
-            state.pos,
             &state.recent_tokens,
             &mut |layer, call| match call {
-                MixerCall::Ple(ple, tokens, streams) => {
-                    let LayerState::DeltaNet(ls) = &mut state.layers[layer] else {
-                        return Err(RuntimeError::Model("PLE requires recurrent layer".into()));
-                    };
-                    ple.apply(&self.model, tokens, streams, &mut ls.ple_history)
-                }
                 MixerCall::DeltaNet {
                     lin,
                     qkv,
@@ -1019,22 +1080,24 @@ impl GpuEngine {
                 norm,
             );
         }
+        if let Some(final_mix) = &self.final_hyper {
+            return self.hybrid_token(
+                token_id,
+                pos,
+                recent_tokens,
+                HybridState::Paged {
+                    recurrent: deltanet_states,
+                    pages: paged_kv_layers,
+                    pool: kv_pool,
+                },
+                final_mix,
+                None,
+            );
+        }
         self.forward_inner(
             token_id,
-            pos,
             recent_tokens,
             &mut |layer, call| match call {
-                MixerCall::Ple(ple, tokens, streams) => {
-                    let idx = self.layer_deltanet_idx[layer].ok_or_else(|| {
-                        RuntimeError::Model("PLE requires recurrent layer".into())
-                    })?;
-                    ple.apply(
-                        &self.model,
-                        tokens,
-                        streams,
-                        &mut deltanet_states[idx].ple_history,
-                    )
-                }
                 MixerCall::DeltaNet {
                     lin,
                     qkv,
@@ -1096,7 +1159,6 @@ impl GpuEngine {
     fn forward_inner(
         &self,
         token_id: u32,
-        pos: usize,
         recent_tokens: &[u32],
         mixer_fn: &mut MixerFn<'_>,
     ) -> Result<Vec<f32>, RuntimeError> {
@@ -1108,9 +1170,6 @@ impl GpuEngine {
             1
         };
 
-        if let Some(final_mix) = &self.final_hyper {
-            return self.hybrid_token(token_id, pos, recent_tokens, mixer_fn, final_mix);
-        }
         let tok_emb = self.embed_row(token_id)?;
         let mut streams = vec![0.0f32; branches * h];
         for b in 0..branches {

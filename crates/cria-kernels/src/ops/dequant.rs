@@ -58,22 +58,24 @@ pub fn bf16_u16_to_f32_cube(bits: u32) -> f32 {
 }
 
 /// Pure-arithmetic `silu(x) = x / (1 + exp(-x))` requiring zero `libdevice` / CUDA Toolkit math calls.
-/// Uses `exp(z) = 2^(k + f)` with IEEE-754 exponent construction and degree-4 polynomial (~1e-5 accuracy).
 #[cube]
 pub fn silu_f32_cube(x: f32) -> f32 {
     x / (1.0f32 + exp_neg_cube(x))
 }
 
+/// `exp(-x) = 2^(k + f)` with IEEE-754 exponent construction, accurate to about one unit in the
+/// last place for small `x`. Recurrent decay factors compound, so the error must not be one-sided.
 #[cube]
 pub fn exp_neg_cube(x: f32) -> f32 {
     // Clamp input so exponent never overflows/underflows f32.
     let xc = select(x < -80.0f32, -80.0f32, select(x > 80.0f32, 80.0f32, x));
     let t = -xc * core::f32::consts::LOG2_E;
-    let k = f32::floor(t);
-    let f = t - k; // in [0, 1)
+    // Rounding to the nearest integer keeps |f| <= 1/2, where the series below is exact in f32.
+    let k = f32::floor(t + 0.5f32);
+    let f = t - k;
     let exp_bits = ((k as i32) + 127i32) << 23i32;
     let p2 = f32::reinterpret(exp_bits as u32);
-    // Degree-7 Taylor approximation of 2^f on [0, 1)
+    // Degree-7 Taylor approximation of 2^f
     let poly = 1.0f32
         + f * (core::f32::consts::LN_2
             + f * (0.2402265f32

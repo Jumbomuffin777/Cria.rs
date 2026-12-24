@@ -8,7 +8,9 @@ pub mod cpu_simd;
 pub mod launch;
 pub mod ops;
 pub mod ple;
+pub mod recurrent;
 pub mod resident;
+pub mod sparse_attention;
 
 pub use collective::*;
 pub use cpu_simd::*;

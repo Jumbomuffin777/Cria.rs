@@ -1,25 +1,16 @@
 use crate::RuntimeError;
-use crate::math::{matvec_f32, rmsnorm, rope_neox_inplace, sigmoid, silu};
+use crate::gpu_engine::GpuQuantMatrix;
+use crate::math::{matvec_f32, rmsnorm, rope_neox_inplace};
+use cria_kernels::recurrent::LexicalWeights;
 use cria_kernels::{MmapPleTable, PleLookupOp};
 use cria_ocp::OcpBundle;
 use cria_recipes::{AttentionConfig, ModelRecipe};
+use cubecl::prelude::Client;
 use std::sync::Arc;
 
 pub(crate) fn linear(w: &[f32], x: &[f32]) -> Vec<f32> {
     let mut out = vec![0.; w.len() / x.len()];
     matvec_f32(w, x, out.len(), x.len(), &mut out);
-    out
-}
-
-fn normalize(x: &[f32], w: &[f32], h: usize, eps: f32) -> Vec<f32> {
-    let mut out = vec![0.; x.len()];
-    for ((src, weight), dst) in x
-        .chunks_exact(h)
-        .zip(w.chunks_exact(h))
-        .zip(out.chunks_exact_mut(h))
-    {
-        rmsnorm(src, weight, eps, dst);
-    }
     out
 }
 
@@ -30,20 +21,22 @@ pub(crate) fn offset_norm(mut w: Vec<f32>) -> Vec<f32> {
     w
 }
 
+/// N-gram tables in mapped memory plus the device tensors that gate them into the streams.
 pub(crate) struct Lexical {
     tables: Vec<MmapPleTable>,
     offsets: Vec<i64>,
     sizes: Vec<i64>,
     multipliers: Vec<i64>,
-    key: Vec<f32>,
-    value: Vec<f32>,
-    conv: Vec<f32>,
-    kn: Vec<f32>,
-    qn: Vec<f32>,
-    cn: Vec<f32>,
+    pub key: GpuQuantMatrix,
+    pub value: GpuQuantMatrix,
+    pub weights: LexicalWeights,
 }
 impl Lexical {
-    pub fn load(bundle: &Arc<OcpBundle>, model: &ModelRecipe) -> Result<Self, RuntimeError> {
+    pub fn load(
+        client: &Client,
+        bundle: &Arc<OcpBundle>,
+        model: &ModelRecipe,
+    ) -> Result<Self, RuntimeError> {
         let q = model.qwen4.as_ref().unwrap();
         let prefix = format!("model.layers.{}.ple", model.ple.inject_layer);
         let ints = |name: &str| {
@@ -62,7 +55,6 @@ impl Lexical {
             }
             tables.push(MmapPleTable::from_bundle(bundle.clone(), name)?);
         }
-        let read = |k: &str| bundle.dequantize(&format!("{prefix}.{k}.weight"));
         let sizes = ints("ngram_heads_vocab_sizes")?;
         let offsets = ints("ngram_heads_offsets")?;
         let multipliers = ints("layer_multipliers")?;
@@ -78,29 +70,33 @@ impl Lexical {
         {
             return Err(RuntimeError::Model("invalid PLE integer metadata".into()));
         }
+        let read = |k: &str| bundle.dequantize(&format!("{prefix}.{k}.weight"));
+        let upload = |v: Vec<f32>| client.create_from_slice(bytemuck::cast_slice(&v));
+        let matrix =
+            |k: &str| GpuQuantMatrix::upload(client, bundle, &format!("{prefix}.{k}.weight"));
         Ok(Self {
             tables,
             offsets,
             sizes,
             multipliers,
-            key: read("key_proj")?,
-            value: read("value_proj")?,
-            conv: read("conv1d")?,
-            kn: offset_norm(read("norm_key")?),
-            qn: offset_norm(read("norm_query")?),
-            cn: offset_norm(read("norm_conv")?),
+            key: matrix("key_proj")?,
+            value: matrix("value_proj")?,
+            weights: LexicalWeights {
+                conv: upload(read("conv1d")?),
+                key_norm: upload(offset_norm(read("norm_key")?)),
+                query_norm: upload(offset_norm(read("norm_query")?)),
+                conv_norm: upload(offset_norm(read("norm_conv")?)),
+                streams: model.residual.branches,
+                hidden: model.dimensions.hidden_size,
+                taps: q.ple_kernel,
+                dilation: 3,
+            },
         })
     }
-    pub fn apply(
-        &self,
-        model: &ModelRecipe,
-        tokens: &[u32],
-        streams: &[f32],
-        history: &mut Vec<f32>,
-    ) -> Result<Vec<f32>, RuntimeError> {
+
+    /// Concatenated n-gram rows of the newest token. An earlier EOS ends the visible history.
+    pub fn embedding(&self, model: &ModelRecipe, tokens: &[u32]) -> Result<Vec<f32>, RuntimeError> {
         let q = model.qwen4.as_ref().unwrap();
-        let h = model.dimensions.hidden_size;
-        let eps = model.dimensions.rms_norm_eps as f32;
         let mut window = [q.eos; 3];
         for (i, &token) in tokens.iter().rev().take(3).enumerate() {
             if i > 0 && token == q.eos {
@@ -121,31 +117,7 @@ impl Lexical {
             let idx = (hash.rem_euclid(self.sizes[i]) + self.offsets[i]) as usize;
             self.tables[idx / rows].lookup_rows(&[(idx % rows) as u64], row)?;
         }
-        let k = normalize(&linear(&self.key, &embedding), &self.kn, h, eps);
-        let query = normalize(streams, &self.qn, h, eps);
-        let v = linear(&self.value, &embedding);
-        let mut delta = Vec::with_capacity(streams.len());
-        for (k, x) in k.chunks_exact(h).zip(query.chunks_exact(h)) {
-            let dot = k.iter().zip(x).map(|(a, b)| a * b).sum::<f32>() / (h as f32).sqrt();
-            let gate = sigmoid(if dot == 0. {
-                0.
-            } else {
-                dot.signum() * dot.abs().max(1e-6).sqrt()
-            });
-            delta.extend(v.iter().map(|y| gate * y));
-        }
-        let width = streams.len();
-        history.resize((q.ple_kernel - 1) * 3 * width, 0.);
-        history.extend(normalize(&delta, &self.cn, h, eps));
-        for (i, d) in delta.iter_mut().enumerate() {
-            let mut sum = 0.;
-            for j in 0..q.ple_kernel {
-                sum += history[j * 3 * width + i] * self.conv[i * q.ple_kernel + j];
-            }
-            *d += silu(sum);
-        }
-        history.drain(..width);
-        Ok(delta)
+        Ok(embedding)
     }
 }
 

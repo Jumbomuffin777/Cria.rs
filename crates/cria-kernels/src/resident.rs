@@ -33,6 +33,31 @@ fn copy_cache(src: &[f32], dst: &mut [f32], n: u32) {
     }
 }
 
+/// Copy the first `used` elements into a new buffer of `len` elements.
+pub(crate) fn copy_into(client: &Client, src: &Handle, used: usize, len: usize) -> Handle {
+    let dst = client.empty(len * 4);
+    if used > 0 {
+        // Two axes keep long caches within per-axis work-group limits.
+        let cubes = used.div_ceil(256);
+        let rows = cubes.div_ceil(65535);
+        unsafe {
+            copy_cache::launch_unchecked(
+                client,
+                CubeCount::Static(cubes.div_ceil(rows) as u32, rows as u32, 1),
+                CubeDim::new_1d(256),
+                BufferArg::from_raw_parts(src.clone(), used),
+                BufferArg::from_raw_parts(dst.clone(), len),
+                used as u32,
+            );
+        }
+    }
+    dst
+}
+
+pub(crate) fn copy(client: &Client, src: &Handle, len: usize) -> Handle {
+    copy_into(client, src, len, len)
+}
+
 /// One plane per query/key head. Store the current key and value as a single cache row.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
@@ -158,25 +183,17 @@ pub fn attention(
         .is_none_or(|s| s.capacity < len || std::sync::Arc::strong_count(&s.data) > 1)
     {
         let capacity = len.max(16).next_power_of_two();
-        let next = client.empty(capacity * stride * 4);
-        if let Some(old) = kv.as_ref()
-            && pos > 0
-        {
-            let n = pos * stride;
-            assert!(pos <= old.capacity);
-            unsafe {
-                copy_cache::launch_unchecked(
-                    client,
-                    CubeCount::Static(n.div_ceil(256) as u32, 1, 1),
-                    CubeDim::new_1d(256),
-                    BufferArg::from_raw_parts((*old.data).clone(), n),
-                    BufferArg::from_raw_parts(next.clone(), capacity * stride),
-                    n as u32,
-                );
+        let used = pos * stride;
+        let next = match kv.as_ref() {
+            Some(old) => {
+                assert!(pos <= old.capacity);
+                copy_into(client, &old.data, used, capacity * stride)
             }
-        } else {
-            assert_eq!(pos, 0);
-        }
+            None => {
+                assert_eq!(pos, 0);
+                client.empty(capacity * stride * 4)
+            }
+        };
         *kv = Some(DeviceKv {
             data: std::sync::Arc::new(next),
             capacity,
