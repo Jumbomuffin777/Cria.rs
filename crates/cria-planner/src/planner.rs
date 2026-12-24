@@ -117,6 +117,7 @@ pub struct GpuAllocation {
     pub weight_share_ratio: f64,
     pub assigned_layers: Vec<usize>,
     pub core_weights_bytes: u64,
+    /// Sequence state in this GPU's memory.
     pub kv_and_state_bytes: u64,
     pub hot_expert_cache_bytes: u64,
     pub hot_experts_resident: usize,
@@ -135,6 +136,7 @@ pub struct TierSummary {
     pub routed_experts_total_bytes: u64,
     pub kv_and_deltanet_state_bytes: u64,
     pub checkpoint_budget_bytes: u64,
+    /// Sequence state held in VRAM: attention caches, recurrent state and its snapshots.
     pub device_kv_bytes: u64,
     pub auxiliary_bytes: u64,
     pub ram_expert_bytes: u64,
@@ -273,10 +275,14 @@ pub fn build_plan(
             ));
         }
     };
-    let device_cache =
-        req.slots == 1 && !req.int8_kv && req.kv_cache_dtype.is_none() && model.uses_device_kv();
+    // Qwen4 keeps recurrent state on the device in every mode. Attention caches are there only for
+    // a single exact sequence, because slots share pages in host memory.
+    let device_recurrent = model.qwen4.is_some();
+    let contiguous = req.slots == 1 && !req.int8_kv && req.kv_cache_dtype.is_none();
+    let device_cache = contiguous && (model.uses_device_kv() || device_recurrent);
     let retained = if device_cache {
-        req.context_len.max(16).next_power_of_two()
+        let first = if device_recurrent { 64 } else { 16 };
+        req.context_len.max(first).next_power_of_two()
     } else {
         req.context_len.next_multiple_of(16)
     };
@@ -293,12 +299,17 @@ pub fn build_plan(
             recurrent += *bytes;
         } else {
             let attn = model.attention.as_ref().expect("validated");
-            let heads =
-                2 * attn.num_kv_heads + usize::from(attn.kind == cria_recipes::AttentionKind::Qsa);
             // Sparse selection limits computation, not the retained history.
-            *bytes =
-                (retained * heads * (attn.head_dim * element_bytes + usize::from(req.int8_kv) * 4))
-                    as u64;
+            *bytes = if let Some(q) = model.qwen4.as_ref().filter(|_| device_cache) {
+                let group = attn.indexer_block_size.expect("validated");
+                (retained * 2 * attn.num_kv_heads * attn.head_dim
+                    + retained.div_ceil(group) * q.indexer_dim)
+                    * element_bytes
+            } else {
+                let heads = 2 * attn.num_kv_heads
+                    + usize::from(attn.kind == cria_recipes::AttentionKind::Qsa);
+                retained * heads * (attn.head_dim * element_bytes + usize::from(req.int8_kv) * 4)
+            } as u64;
         }
         *bytes = bytes
             .checked_mul(req.slots as u64)
@@ -307,20 +318,16 @@ pub fn build_plan(
     if let Some(q) = &model.qwen4
         && model.ple.enabled
     {
-        let history =
-            ((q.ple_kernel - 1) * 3 * model.residual.branches * model.dimensions.hidden_size * 4)
-                as u64;
+        // The dilated convolution reads back nine tokens. Its ring also holds the current one.
+        let history = (((q.ple_kernel - 1) * 3 + 1)
+            * model.residual.branches
+            * model.dimensions.hidden_size
+            * 4) as u64;
         recurrent += history;
         per_layer_kv[model.ple.inject_layer] += history * req.slots as u64;
     }
     let kv_and_deltanet_state_bytes: u64 = per_layer_kv.iter().sum();
-    let device_kv_bytes = if device_cache {
-        kv_and_deltanet_state_bytes
-    } else {
-        0
-    };
-    let checkpoint_budget_bytes = if req.slots == 1 && req.kv_cache_dtype.is_none() && !req.int8_kv
-    {
+    let checkpoint_budget_bytes = if contiguous {
         0
     } else {
         (req.checkpoint_budget_bytes as u64).min(
@@ -328,6 +335,27 @@ pub fn build_plan(
                 .saturating_mul((req.context_len / 16) as u64)
                 .saturating_mul(req.slots as u64),
         )
+    };
+
+    // Snapshots copy recurrent state, so they live beside it, in proportion on every stage.
+    let recurrent_layer = |l: usize| model.layer_pattern.kind_at(l) == LayerKind::DeltaNetMoe;
+    let recurrent_bytes: u64 = (0..num_layers)
+        .filter(|&l| recurrent_layer(l))
+        .map(|l| per_layer_kv[l])
+        .sum();
+    let device_state = |layers: &[usize]| -> u64 {
+        let on_device = |l: usize| device_cache || (device_recurrent && recurrent_layer(l));
+        let sum = |keep: &dyn Fn(usize) -> bool| -> u64 {
+            let kept = layers.iter().filter(|&&l| keep(l));
+            kept.map(|&l| per_layer_kv[l]).sum()
+        };
+        let snapshots = if device_recurrent && recurrent_bytes > 0 {
+            (checkpoint_budget_bytes as u128 * sum(&recurrent_layer) as u128
+                / recurrent_bytes as u128) as u64
+        } else {
+            0
+        };
+        sum(&on_device) + snapshots
     };
 
     // Compute usable VRAM per GPU (respecting reserve & optional override)
@@ -397,6 +425,7 @@ pub fn build_plan(
 
     let mut gpu_allocs = Vec::with_capacity(n_gpus);
     let mut total_hot_expert_vram = 0u64;
+    let mut device_kv_bytes = 0u64;
     let mut warnings = Vec::new();
 
     for (i, g) in topo.gpus.iter().enumerate() {
@@ -406,12 +435,12 @@ pub fn build_plan(
         if layers.last() == Some(&(num_layers - 1)) {
             core_bytes += shared_non_layer_bytes;
         }
-        let kv_bytes: u64 = layers.iter().map(|&l| per_layer_kv[l]).sum();
         let assigned_exp_bytes: u64 = layers.iter().map(|&l| per_layer_experts[l]).sum();
         let assigned_exp_count = layers.len() * num_experts_per_layer;
 
         let usable = usable_per_gpu[i];
-        let device_state = if device_cache { kv_bytes } else { 0 };
+        let device_state = device_state(layers);
+        device_kv_bytes += device_state;
         let remaining_for_experts = usable.saturating_sub(core_bytes + device_state);
         // Runtime caps are whole experts per layer. Round down here so RAM and
         // disk account for everything that cannot be placed on this stage.
@@ -444,7 +473,7 @@ pub fn build_plan(
             weight_share_ratio: shares[i],
             assigned_layers: layers.clone(),
             core_weights_bytes: core_bytes,
-            kv_and_state_bytes: kv_bytes,
+            kv_and_state_bytes: device_state,
             hot_expert_cache_bytes: hot_bytes,
             hot_experts_resident,
             total_routed_experts_assigned: assigned_exp_count,
@@ -457,7 +486,7 @@ pub fn build_plan(
         .ram_budget_override
         .unwrap_or((topo.total_ram_bytes as f64 * hw.host_tiers.ram_budget_fraction) as u64);
 
-    let state = kv_and_deltanet_state_bytes - device_kv_bytes + checkpoint_budget_bytes;
+    let state = kv_and_deltanet_state_bytes + checkpoint_budget_bytes - device_kv_bytes;
     if state > ram_budget {
         warnings.push("Host KV, recurrent and snapshot memory exceed the RAM budget".into());
     }
@@ -573,5 +602,46 @@ mod tests {
             t.tier2_ram_bytes,
             t.kv_and_deltanet_state_bytes + 1024 + t.ple_bytes
         );
+    }
+
+    #[test]
+    fn qwen4_state_is_charged_to_vram() {
+        let load = |path: &str| std::fs::read_to_string(format!("../../recipes/{path}")).unwrap();
+        let model = ModelRecipe::from_toml_str(&load("models/qwen4-35b-a3b.toml")).unwrap();
+        let quant = QuantRecipe::from_toml_str(&load("quants/mxfp4-moe-mxfp8-attn.toml")).unwrap();
+        let hw = HardwareRecipe::from_file("../../recipes/hardware/nvidia-sm89-ada.toml").unwrap();
+        let topo = MemoryTopology::from_simulated_vram(&[24 << 30], 64 << 30, 16.);
+        let mut req = PlanRequest {
+            context_len: 4096,
+            slots: 1,
+            ..Default::default()
+        };
+        let plan = |req: &PlanRequest| build_plan(&model, &quant, &hw, &topo, req, None).unwrap();
+        // 30 DeltaNet layers, and ten steps of lexical history for four streams.
+        let recurrent = 30 * (32 * 128 * 128 + 8192 * 4) * 4 + 10 * 4 * 2048 * 4;
+        // Keys and values of two heads per token, and one index key per four tokens.
+        let device_kv = 10 * (4096 * 2 * 2 * 256 + 4096 / 4 * 128) * 4;
+
+        let one = plan(&req);
+        assert_eq!(one.tiers.device_kv_bytes, recurrent + device_kv);
+        assert_eq!(one.tiers.kv_and_deltanet_state_bytes, recurrent + device_kv);
+        assert_eq!(one.tiers.tier2_ram_bytes, one.tiers.ple_bytes);
+        let gpu = &one.gpus[0];
+        assert_eq!(gpu.kv_and_state_bytes, recurrent + device_kv);
+        assert_eq!(
+            gpu.headroom_bytes,
+            gpu.usable_vram_bytes as i64
+                - (gpu.core_weights_bytes + gpu.hot_expert_cache_bytes + recurrent + device_kv)
+                    as i64
+        );
+
+        // Slots share attention pages in host memory. Recurrent state and snapshots stay in VRAM.
+        req.slots = 2;
+        let paged = plan(&req);
+        let host_kv = 2 * 10 * 4096 * 5 * 256 * 4;
+        let snapshots = req.checkpoint_budget_bytes as u64;
+        assert_eq!(paged.tiers.device_kv_bytes, 2 * recurrent + snapshots);
+        assert_eq!(paged.tiers.tier2_ram_bytes, host_kv + paged.tiers.ple_bytes);
+        assert_eq!(paged.gpus[0].kv_and_state_bytes, 2 * recurrent + snapshots);
     }
 }
