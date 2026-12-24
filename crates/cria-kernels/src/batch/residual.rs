@@ -1,10 +1,12 @@
 //! Residual streams: block outputs are gated into every stream, and gated streams form the next
 //! block's input.
 
+use super::gemm::ROW_GROUP;
 use super::moe::ABSENT;
 use super::{OUTPUTS, PLANES, ROWS, Step, UNITS, arg, cube_sum};
 use crate::ops::dequant::{bf16_u16_to_f32_cube, exp_neg_cube};
 use cubecl::{prelude::*, server::Handle};
+use std::cmp::min;
 
 /// What a launch of [`Streams::update`] adds before it normalizes.
 const KEEP: u32 = 0;
@@ -182,46 +184,53 @@ fn collapse_streams(
     for n in 0..streams * tile {
         acc[n] = 0.0f32;
     }
-    let mut xv = Array::<Vector<f32, Const<4>>>::new(tile);
+    let active = header[rows_at] - batch;
+    let mut wv = Array::<f32>::new(streams * 4);
     let mut j = UNIT_POS_X as usize;
     while j < words {
-        #[unroll]
-        for t in 0..tile {
-            xv[t] = latent[(batch as usize + t) * stride + j];
-        }
         #[unroll]
         for b in 0..streams {
             let pair = w[(b * h as usize + i as usize) * words + j];
             let low = pair.extract(0usize);
             let high = pair.extract(1usize);
-            let c0 = bf16_u16_to_f32_cube(low);
-            let c1 = f32::reinterpret(low & 0xFFFF_0000u32);
-            let c2 = bf16_u16_to_f32_cube(high);
-            let c3 = f32::reinterpret(high & 0xFFFF_0000u32);
-            #[unroll]
-            for t in 0..tile {
-                let v = xv[t];
-                let mut sum = acc[b * tile + t];
-                sum += c0 * v.extract(0usize);
-                sum += c1 * v.extract(1usize);
-                sum += c2 * v.extract(2usize);
-                sum += c3 * v.extract(3usize);
-                acc[b * tile + t] = sum;
+            wv[b * 4] = bf16_u16_to_f32_cube(low);
+            wv[b * 4 + 1] = f32::reinterpret(low & 0xFFFF_0000u32);
+            wv[b * 4 + 2] = bf16_u16_to_f32_cube(high);
+            wv[b * 4 + 3] = f32::reinterpret(high & 0xFFFF_0000u32);
+        }
+        #[unroll]
+        for g in 0..tile.div_ceil(ROW_GROUP) {
+            if active > (g * ROW_GROUP) as u32 {
+                #[unroll]
+                for t in g * ROW_GROUP..comptime!(min(tile, (g + 1) * ROW_GROUP)) {
+                    let v = latent[(batch as usize + t) * stride + j];
+                    #[unroll]
+                    for b in 0..streams {
+                        let mut sum = acc[b * tile + t];
+                        sum += wv[b * 4] * v.extract(0usize);
+                        sum += wv[b * 4 + 1] * v.extract(1usize);
+                        sum += wv[b * 4 + 2] * v.extract(2usize);
+                        sum += wv[b * 4 + 3] * v.extract(3usize);
+                        acc[b * tile + t] = sum;
+                    }
+                }
             }
         }
         j += 32usize;
     }
     #[unroll]
     for t in 0..tile {
-        let row = batch as usize + t;
-        let mut sum = 0.0f32;
-        #[unroll]
-        for b in 0..streams {
-            let gate = 1.0f32 + exp_neg_cube(plane_sum(acc[b * tile + t]));
-            sum += normed[(row * streams + b) * h as usize + i as usize] / gate;
-        }
-        if UNIT_POS_X == 0u32 {
-            out[row * h as usize + i as usize] = sum / (streams as f32);
+        if active > t as u32 {
+            let row = batch as usize + t;
+            let mut sum = 0.0f32;
+            #[unroll]
+            for b in 0..streams {
+                let gate = 1.0f32 + exp_neg_cube(plane_sum(acc[b * tile + t]));
+                sum += normed[(row * streams + b) * h as usize + i as usize] / gate;
+            }
+            if UNIT_POS_X == 0u32 {
+                out[row * h as usize + i as usize] = sum / (streams as f32);
+            }
         }
     }
 }

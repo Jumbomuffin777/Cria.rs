@@ -1,7 +1,7 @@
 //! Matrix products of a batched step: `[m, k]` packed weights times `[rows, k]` activations.
 //!
 //! A plane computes `run` weight rows for `tile` batch rows and loads every weight once, so extra
-//! rows cost arithmetic but no weight bandwidth. Neighboring lanes take neighboring groups of four
+//! rows cost arithmetic but no weight bandwidth. Rows of a tile that are not in use cost nothing. Neighboring lanes take neighboring groups of four
 //! columns, which lets a plane read weights and activations as whole cache lines. Matrices with few, wide rows are `split`: all
 //! planes of a cube share the same weight rows and divide their columns.
 //!
@@ -12,9 +12,13 @@ use crate::ops::dequant::{
     bf16_u16_to_f32_cube, e4m3_lane_to_f32_cube, load_ue8m0_scale, silu_f32_cube,
 };
 use cubecl::{prelude::*, server::Handle};
+use std::cmp::min;
 
 /// Planes per cube.
 const PLANES: usize = 8;
+
+/// Batch rows that are skipped together when a tile is not full.
+pub(crate) const ROW_GROUP: usize = 2;
 
 /// Launch geometry of one matrix. It changes speed, and `split` also the order of additions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -149,14 +153,11 @@ fn gemm_bf16(
     for i in 0..run * tile {
         acc[i] = 0.0f32;
     }
-    let mut xv = Array::<Vector<f32, Const<4>>>::new(tile);
+    let active = step[rows_at] - batch;
+    let mut wv = Array::<f32>::new(run * 4);
     let lanes = comptime!(if split { 32 * PLANES } else { 32 });
     let mut j = if split { UNIT_POS } else { UNIT_POS_X } as usize;
     while j < stride {
-        #[unroll]
-        for t in 0..tile {
-            xv[t] = x[(batch as usize + t) * stride + j];
-        }
         #[unroll]
         for i in 0..run {
             let row = first + i as u32;
@@ -164,19 +165,27 @@ fn gemm_bf16(
             let words = w[row as usize * stride + j];
             let low = words.extract(0usize);
             let high = words.extract(1usize);
-            let c0 = bf16_u16_to_f32_cube(low);
-            let c1 = f32::reinterpret(low & 0xFFFF_0000u32);
-            let c2 = bf16_u16_to_f32_cube(high);
-            let c3 = f32::reinterpret(high & 0xFFFF_0000u32);
-            #[unroll]
-            for t in 0..tile {
-                let v = xv[t];
-                let mut sum = acc[i * tile + t];
-                sum += c0 * v.extract(0usize);
-                sum += c1 * v.extract(1usize);
-                sum += c2 * v.extract(2usize);
-                sum += c3 * v.extract(3usize);
-                acc[i * tile + t] = sum;
+            wv[i * 4] = bf16_u16_to_f32_cube(low);
+            wv[i * 4 + 1] = f32::reinterpret(low & 0xFFFF_0000u32);
+            wv[i * 4 + 2] = bf16_u16_to_f32_cube(high);
+            wv[i * 4 + 3] = f32::reinterpret(high & 0xFFFF_0000u32);
+        }
+        #[unroll]
+        for g in 0..tile.div_ceil(ROW_GROUP) {
+            if active > (g * ROW_GROUP) as u32 {
+                #[unroll]
+                for t in g * ROW_GROUP..comptime!(min(tile, (g + 1) * ROW_GROUP)) {
+                    let v = x[(batch as usize + t) * stride + j];
+                    #[unroll]
+                    for i in 0..run {
+                        let mut sum = acc[i * tile + t];
+                        sum += wv[i * 4] * v.extract(0usize);
+                        sum += wv[i * 4 + 1] * v.extract(1usize);
+                        sum += wv[i * 4 + 2] * v.extract(2usize);
+                        sum += wv[i * 4 + 3] * v.extract(3usize);
+                        acc[i * tile + t] = sum;
+                    }
+                }
             }
         }
         j += lanes;
@@ -236,27 +245,12 @@ fn gemm_mxfp8(
     for i in 0..run * tile {
         acc[i] = 0.0f32;
     }
-    let mut xv = Array::<f32>::new(tile * 4);
+    let active = step[rows_at] - batch;
+    let mut wv = Array::<f32>::new(run * 4);
+    let mut xv = Array::<f32>::new(4usize);
     let lanes = comptime!(if split { 32 * PLANES } else { 32 });
     let mut j = if split { UNIT_POS } else { UNIT_POS_X } as usize;
     while j < words {
-        #[unroll]
-        for t in 0..tile {
-            let at = (batch as usize + t) * stride + j;
-            let v = x[at];
-            if glu {
-                let up = x[at + words];
-                #[unroll]
-                for e in 0..4usize {
-                    xv[t * 4 + e] = silu_f32_cube(v.extract(e)) * up.extract(e);
-                }
-            } else {
-                #[unroll]
-                for e in 0..4usize {
-                    xv[t * 4 + e] = v.extract(e);
-                }
-            }
-        }
         #[unroll]
         for i in 0..run {
             let row = first + i as u32;
@@ -264,18 +258,40 @@ fn gemm_mxfp8(
             let word = w[row * words + j];
             // Eight neighboring words share the scale of their block.
             let scale = load_ue8m0_scale(scales, row * (words / 8usize) + j / 8usize);
-            let c0 = e4m3_lane_to_f32_cube(word, 0u32) * scale;
-            let c1 = e4m3_lane_to_f32_cube(word, 1u32) * scale;
-            let c2 = e4m3_lane_to_f32_cube(word, 2u32) * scale;
-            let c3 = e4m3_lane_to_f32_cube(word, 3u32) * scale;
-            #[unroll]
-            for t in 0..tile {
-                let mut sum = acc[i * tile + t];
-                sum += c0 * xv[t * 4];
-                sum += c1 * xv[t * 4 + 1];
-                sum += c2 * xv[t * 4 + 2];
-                sum += c3 * xv[t * 4 + 3];
-                acc[i * tile + t] = sum;
+            wv[i * 4] = e4m3_lane_to_f32_cube(word, 0u32) * scale;
+            wv[i * 4 + 1] = e4m3_lane_to_f32_cube(word, 1u32) * scale;
+            wv[i * 4 + 2] = e4m3_lane_to_f32_cube(word, 2u32) * scale;
+            wv[i * 4 + 3] = e4m3_lane_to_f32_cube(word, 3u32) * scale;
+        }
+        #[unroll]
+        for g in 0..tile.div_ceil(ROW_GROUP) {
+            if active > (g * ROW_GROUP) as u32 {
+                #[unroll]
+                for t in g * ROW_GROUP..comptime!(min(tile, (g + 1) * ROW_GROUP)) {
+                    let at = (batch as usize + t) * stride + j;
+                    let v = x[at];
+                    if glu {
+                        let up = x[at + words];
+                        #[unroll]
+                        for e in 0..4usize {
+                            xv[e] = silu_f32_cube(v.extract(e)) * up.extract(e);
+                        }
+                    } else {
+                        #[unroll]
+                        for e in 0..4usize {
+                            xv[e] = v.extract(e);
+                        }
+                    }
+                    #[unroll]
+                    for i in 0..run {
+                        let mut sum = acc[i * tile + t];
+                        sum += wv[i * 4] * xv[0usize];
+                        sum += wv[i * 4 + 1] * xv[1usize];
+                        sum += wv[i * 4 + 2] * xv[2usize];
+                        sum += wv[i * 4 + 3] * xv[3usize];
+                        acc[i * tile + t] = sum;
+                    }
+                }
             }
         }
         j += lanes;
