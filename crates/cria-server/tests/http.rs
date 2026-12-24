@@ -609,6 +609,8 @@ fn wrong_requests_say_what_is_wrong() {
         ("presence_penalty", json!(0.5)),
         ("response_format", json!({ "type": "json_object" })),
         ("functions", json!([])),
+        ("modalities", json!(["text", "audio"])),
+        ("web_search_options", json!({})),
     ] {
         let error = wrong(CHAT, json!({ name: value }), 400, "not supported");
         assert_eq!(error["param"], name);
@@ -662,6 +664,14 @@ fn wrong_requests_say_what_is_wrong() {
         400,
         "format",
     );
+    // The SDK's tool runner counts on this code when a server does not store conversations.
+    let thread = json!({ "thread": { "type": "continue", "previous_message_id": "msg_1" } });
+    let error = wrong(MESSAGES, thread, 400, "does not store conversations");
+    assert_eq!(error["details"]["error_code"], "thread_unsupported_request");
+    let servers = json!({ "mcp_servers": [{ "type": "url", "url": "x", "name": "x" }] });
+    wrong(MESSAGES, servers, 400, "mcp_servers");
+    let nothing = json!({ "mcp_servers": [], "container": null, "metadata": {}, "new_field": 1 });
+    assert_eq!(server.ask(MESSAGES, "x", nothing).status, 200);
     let long = "a".repeat(70_000);
     let error = wrong(
         CHAT,

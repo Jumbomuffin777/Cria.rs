@@ -18,6 +18,8 @@ pub struct ApiError {
     code: Option<&'static str>,
     /// The setting that is wrong.
     param: Option<&'static str>,
+    /// The exact cause, for the SDKs of Anthropic's API.
+    cause: Option<&'static str>,
     message: String,
 }
 
@@ -28,6 +30,7 @@ impl ApiError {
             kind,
             code: None,
             param: None,
+            cause: None,
             message: message.into(),
         }
     }
@@ -49,6 +52,11 @@ impl ApiError {
         }
     }
 
+    pub fn with_cause(mut self, cause: &'static str) -> Self {
+        self.cause = Some(cause);
+        self
+    }
+
     pub fn not_found(message: impl Into<String>) -> Self {
         Self::new(StatusCode::NOT_FOUND, "not_found_error", message)
     }
@@ -64,15 +72,16 @@ impl ApiError {
     }
 
     pub fn body(&self) -> Value {
-        json!({
-            "type": "error",
-            "error": {
-                "type": self.kind,
-                "message": self.message,
-                "param": self.param,
-                "code": self.code,
-            },
-        })
+        let mut error = json!({
+            "type": self.kind,
+            "message": self.message,
+            "param": self.param,
+            "code": self.code,
+        });
+        if let Some(cause) = self.cause {
+            error["details"] = json!({ "error_code": cause, "unsupported": [self.param] });
+        }
+        json!({ "type": "error", "error": error })
     }
 }
 

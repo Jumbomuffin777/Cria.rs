@@ -24,12 +24,13 @@ use axum::serve::ListenerExt;
 use axum::{Json, Router};
 use cria_recipes::ModelRecipe;
 use cria_runtime::{CriaTokenizer, Sampling};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
+use std::collections::HashSet;
 use std::hash::{BuildHasher, RandomState};
 use std::io;
 use std::net::IpAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
 
@@ -56,6 +57,8 @@ pub struct Server {
     stop: Vec<u32>,
     started: u64,
     ids: Ids,
+    /// Fields of requests that nobody here knows.
+    unknown: Mutex<HashSet<String>>,
 }
 
 /// Numbers that are all different. They are not secret.
@@ -109,6 +112,7 @@ impl Server {
                 state: RandomState::new(),
                 next: AtomicU64::new(0),
             },
+            unknown: Mutex::default(),
         })
     }
 
@@ -153,6 +157,18 @@ impl Server {
                 engine.stop();
             })
             .await
+    }
+
+    /// Say once in the log that a field has no effect here. Clients often send new fields, and most of
+    /// the time they work without them.
+    fn report_unknown(&self, fields: &Map<String, Value>, harmless: &[&str]) {
+        let given = fields.iter().filter(|(_, value)| !value.is_null());
+        for (name, _) in given.filter(|(name, _)| !harmless.contains(&name.as_str())) {
+            let mut unknown = self.unknown.lock().unwrap_or_else(PoisonError::into_inner);
+            if unknown.len() < 100 && unknown.insert(name.clone()) {
+                tracing::warn!("requests contain '{name}', which has no effect here");
+            }
+        }
     }
 
     /// Check who is asking.

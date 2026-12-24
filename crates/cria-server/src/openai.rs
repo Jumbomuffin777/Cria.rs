@@ -43,7 +43,31 @@ pub struct ChatRequest {
     presence_penalty: Option<f32>,
     response_format: Option<Value>,
     functions: Option<Vec<Value>>,
+    modalities: Option<Vec<String>>,
+    web_search_options: Option<Value>,
+
+    #[serde(flatten)]
+    rest: Map<String, Value>,
 }
+
+/// Fields that make no difference here.
+const HARMLESS: [&str; 15] = [
+    "audio",
+    "function_call",
+    "metadata",
+    "model",
+    "prediction",
+    "prompt_cache_key",
+    "prompt_cache_options",
+    "prompt_cache_retention",
+    "safety_identifier",
+    "service_tier",
+    "store",
+    "strict",
+    "top_logprobs",
+    "user",
+    "verbosity",
+];
 
 #[derive(Debug, Default, Deserialize)]
 struct StreamOptions {
@@ -73,12 +97,17 @@ impl ChatRequest {
                 refuse("response_format", "enforcing a format")
             }
             r if r.functions.is_some() => refuse("functions", "the old form of tools"),
+            r if r.web_search_options.is_some() => refuse("web_search_options", "searching"),
+            r if r.modalities.iter().flatten().any(|m| m != "text") => {
+                refuse("modalities", "anything but text")
+            }
             _ => Ok(()),
         }
     }
 
     fn job(self, server: &Server) -> Result<Job, ApiError> {
         self.check()?;
+        server.report_unknown(&self.rest, &HARMLESS);
         let tools = self.tools.unwrap_or_default();
         for tool in &tools {
             if tool["type"] != "function" || !tool["function"]["name"].is_string() {

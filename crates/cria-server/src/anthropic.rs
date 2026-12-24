@@ -13,7 +13,7 @@ use axum::response::sse::Event;
 use axum::response::{IntoResponse, Response};
 use cria_runtime::{ChatMessage, FunctionCall, Piece, ReasoningEffort, ToolCall};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::sync::Arc;
 
 /// Clients send this back with the reasoning. Here it has no meaning, but some of them drop blocks
@@ -36,9 +36,38 @@ pub struct MessagesRequest {
     top_p: Option<f32>,
     top_k: Option<i64>,
     stream: Option<bool>,
-    /// Servers whose tools the API would call.
-    mcp_servers: Option<Vec<Value>>,
+
+    #[serde(flatten)]
+    rest: Map<String, Value>,
 }
+
+/// Features that would change the meaning of a request if they were ignored.
+const MISSING: [&str; 5] = [
+    "compaction",
+    "container",
+    "mcp_servers",
+    "output_format",
+    "resumption",
+];
+
+/// Fields that make no difference here.
+const HARMLESS: [&str; 15] = [
+    "betas",
+    "billing_policy",
+    "cache_control",
+    "context_management",
+    "diagnostics",
+    "fallback_credit_token",
+    "fallbacks",
+    "inference_geo",
+    "metadata",
+    "model",
+    "server_timeout_minutes",
+    "service_tier",
+    "speed",
+    "user_profile_id",
+    "workspace_id",
+];
 
 #[derive(Debug, Deserialize)]
 struct Message {
@@ -145,8 +174,9 @@ fn add_message(out: &mut Vec<ChatMessage>, message: Message, place: &str) -> Res
     }
     next.content = texts.join("\n");
     next.reasoning_content = thoughts.join("\n");
-    // Often there are only results.
-    if !(user && texts.is_empty() && out.len() > results) {
+    // Often there are only results, and a system message may only carry settings.
+    let empty = texts.is_empty() && (out.len() > results || next.role == "system");
+    if assistant || !empty {
         out.push(next);
     }
     Ok(())
@@ -171,10 +201,22 @@ fn function(tool: &Value) -> Result<Value, ApiError> {
 
 impl MessagesRequest {
     fn job(self, server: &Server) -> Result<Job, ApiError> {
-        if self.mcp_servers.is_some_and(|servers| !servers.is_empty()) {
-            let message = "mcp_servers: this server does not call tools itself";
-            return Err(ApiError::unsupported("mcp_servers", message));
+        // An empty list asks for nothing.
+        let given = |name: &str| {
+            let value = self.rest.get(name);
+            value.is_some_and(|v| !v.is_null() && v.as_array().is_none_or(|a| !a.is_empty()))
+        };
+        if given("thread") {
+            // The SDKs know this error, and send whole conversations from then on.
+            let message = "thread: this server does not store conversations";
+            let error = ApiError::unsupported("thread", message);
+            return Err(error.with_cause("thread_unsupported_request"));
         }
+        if let Some(name) = MISSING.into_iter().find(|name| given(name)) {
+            let message = format!("{name}: this feature is not supported");
+            return Err(ApiError::unsupported(name, message));
+        }
+        server.report_unknown(&self.rest, &HARMLESS);
         let mut system = blocks(self.system, "system")?;
         // Claude Code puts a line for Anthropic's servers first. It changes with every request, so the
         // model would have to read the whole prompt again each time.

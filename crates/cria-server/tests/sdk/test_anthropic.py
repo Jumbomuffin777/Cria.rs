@@ -98,9 +98,15 @@ def test_tool_runner(claude, stream):
     runner = claude.beta.messages.tool_runner(
         model="m", max_tokens=1000, messages=[user(f"[[{CALLS}]]")], tools=[add], stream=stream
     )
-    message = runner.until_done()
+    if stream:
+        messages = [turn.get_final_message() for turn in runner]
+    else:
+        messages = list(runner)
     assert called == [(1, 2), (3, 4)]
-    assert message.content[-1].text == "The last sum is 7."
+    assert messages[-1].content[-1].text == "The last sum is 7."
+    # The model has to see the whole conversation again, not only the results.
+    first, last = (m.usage.input_tokens + m.usage.cache_read_input_tokens for m in messages)
+    assert last > first
 
 
 def test_count_tokens(claude):
