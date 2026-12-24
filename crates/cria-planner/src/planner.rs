@@ -625,6 +625,38 @@ pub fn build_plan(
     })
 }
 
+/// Plan with the most exact cache format that keeps every expert in VRAM. If none does, the most
+/// exact one with small pages is used, or INT8 to leave the most room for experts.
+pub fn build_auto_plan(
+    model: &ModelRecipe,
+    quant: &QuantRecipe,
+    hw: &HardwareRecipe,
+    topo: &MemoryTopology,
+    req: &PlanRequest,
+    manifest: Option<&Manifest>,
+) -> Result<ExecutionPlan, PlannerError> {
+    let mut last = None;
+    for (int8_kv, kv_cache_dtype) in [
+        (false, None),
+        (false, Some(QuantFormat::Fp16)),
+        (true, None),
+    ] {
+        let req = PlanRequest {
+            int8_kv,
+            kv_cache_dtype,
+            ..req.clone()
+        };
+        let plan = build_plan(model, quant, hw, topo, &req, manifest)?;
+        // Without batching, exact pages are in host memory or belong to a single sequence.
+        let small = |b: &BatchPlan| b.memory.page_bytes <= 64 << 20;
+        if plan.batch.as_ref().is_none_or(small) || plan.fits_core_in_vram {
+            return Ok(plan);
+        }
+        last = Some(plan);
+    }
+    Ok(last.expect("three formats were tried"))
+}
+
 fn parse_layer_only(name: &str) -> Option<usize> {
     let mut parts = name.split('.');
     while let Some(part) = parts.next() {
@@ -762,5 +794,21 @@ mod tests {
         assert!(gpu.layer_expert_caps[..20].iter().all(|&cap| cap == 256));
         assert!(gpu.layer_expert_caps.iter().all(|&cap| cap >= 128));
         assert!(tight.tiers.ram_expert_bytes > 0);
+
+        // The exact format is chosen while it fits.
+        let auto = |topo: &MemoryTopology, kv_tokens| {
+            let req = PlanRequest {
+                kv_tokens: Some(kv_tokens),
+                int8_kv: false,
+                ..req.clone()
+            };
+            let plan = build_auto_plan(&model, &quant, &hw, topo, &req, None).unwrap();
+            (plan.kv_format, plan.fits_core_in_vram)
+        };
+        topo.gpus[0].free_vram_bytes = Some(24 << 30);
+        assert_eq!(auto(&topo, 32 << 10), ("f32".into(), true));
+        assert_eq!(auto(&topo, 80 << 10), ("fp16".into(), true));
+        assert_eq!(auto(&topo, 160 << 10), ("int8".into(), true));
+        assert_eq!(auto(&topo, 640 << 10), ("int8".into(), false));
     }
 }
