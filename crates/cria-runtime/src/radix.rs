@@ -68,6 +68,8 @@ struct Node {
     block: Vec<u32>,
     page: PageId,
     snapshot: Option<usize>,
+    /// When the snapshot was made or last resumed.
+    kept: u64,
     children: HashMap<Vec<u32>, usize>,
     /// Active slots whose sequence runs through this node.
     pins: u32,
@@ -81,6 +83,9 @@ pub struct PrefixMatch {
     pub pages: Vec<PageId>,
     pub snapshot: Option<usize>,
     pub node: usize,
+    /// Tokens at the start that an earlier prompt had as well. For some of them there may be no state
+    /// to resume from.
+    pub known: usize,
 }
 
 /// Pages and snapshots that an eviction gave back.
@@ -106,6 +111,7 @@ impl RadixPrefixCache {
             block: Vec::new(),
             page: 0,
             snapshot: None,
+            kept: 0,
             children: HashMap::new(),
             pins: 1,
             used: 0,
@@ -163,9 +169,13 @@ impl RadixPrefixCache {
                     pages: Vec::new(),
                     snapshot: node.snapshot,
                     node: at,
+                    known: 0,
                 };
             }
         }
+        best.known = pages.len() * PAGE_TOKENS;
+        let clock = self.clock;
+        self.node_mut(best.node).kept = clock;
         pages.truncate(best.tokens / PAGE_TOKENS);
         best.pages = pages;
         best
@@ -207,6 +217,7 @@ impl RadixPrefixCache {
             block: block.to_vec(),
             page,
             snapshot: None,
+            kept: 0,
             children: HashMap::new(),
             pins: 0,
             used: self.clock,
@@ -226,15 +237,29 @@ impl RadixPrefixCache {
     }
 
     pub fn set_snapshot(&mut self, id: usize, snapshot: usize) {
-        self.node_mut(id).snapshot = Some(snapshot);
+        self.clock += 1;
+        let clock = self.clock;
+        let node = self.node_mut(id);
+        node.snapshot = Some(snapshot);
+        node.kept = clock;
     }
 
-    /// Take back the snapshot that was not used for the longest time. Running slots have their own
+    /// Take back the snapshot that nobody needed for the longest time. Running slots have their own
     /// state, so this never disturbs them.
     pub fn take_oldest_snapshot(&mut self) -> Option<usize> {
         let holders = self.live().filter(|(_, n)| n.snapshot.is_some());
-        let (id, _) = holders.min_by_key(|(_, n)| n.used)?;
+        let (id, _) = holders.min_by_key(|(_, n)| n.kept)?;
         self.node_mut(id).snapshot.take()
+    }
+
+    /// Take back the snapshot of a node if at most one sequence goes on from there. When that one
+    /// has a newer state, the old one is of little use.
+    pub fn take_replaced_snapshot(&mut self, id: usize) -> Option<usize> {
+        let node = self.node_mut(id);
+        match node.children.len() {
+            0 | 1 => node.snapshot.take(),
+            _ => None,
+        }
     }
 
     /// Drop unused leaves, oldest first, until `need` pages are free or nothing is left to drop.

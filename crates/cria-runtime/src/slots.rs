@@ -175,6 +175,10 @@ struct Slot {
     pages: Vec<PageId>,
     /// Deepest prefix-cache node on this sequence.
     node: usize,
+    /// Node whose state the slot started from.
+    origin: usize,
+    /// Where the prompt leaves text that an earlier one had as well.
+    branch: usize,
     /// Whether the slot's state was set up.
     started: bool,
     paused: bool,
@@ -498,6 +502,8 @@ impl SlotManager {
             forced,
             pages: Vec::new(),
             node: 0,
+            origin: 0,
+            branch: 0,
             started: false,
             paused: false,
             waited: 0,
@@ -646,6 +652,8 @@ impl SlotManager {
         slot.started = true;
         slot.pos = found.tokens;
         slot.node = found.node;
+        slot.origin = found.node;
+        slot.branch = found.known;
         slot.reused += found.tokens;
         self.totals.prefix_tokens_reused += found.tokens;
         if found.tokens > 0 {
@@ -698,19 +706,34 @@ impl SlotManager {
         self.queue.push_front(slot);
     }
 
-    /// Next position after `pos` where the state of a prompt of `len` tokens is worth keeping.
-    fn next_snapshot(&self, len: usize, pos: usize) -> Option<usize> {
-        if self.limits.snapshots == 0 || !self.limits.recurrent {
+    /// Pages of a prompt after which its state must be kept, and the distance between further places
+    /// that are used while there is room to spare.
+    ///
+    /// A conversation goes on from the last whole page, and prompts with a common start resume where
+    /// they part. Evenly spread states help prompts that differ somewhere else.
+    fn snapshot_pages(&self, slot: &Slot) -> ([usize; 2], usize) {
+        let last = slot.prompt.saturating_sub(1) / PAGE_TOKENS;
+        let stride = last.div_ceil(self.limits.snapshots.max(1));
+        let stride = stride.max(self.config.snapshot_stride).max(1);
+        ([last, slot.branch / PAGE_TOKENS], stride)
+    }
+
+    fn keeps_snapshots(&self) -> bool {
+        self.limits.snapshots > 0 && self.limits.recurrent
+    }
+
+    /// Next position where the state of a prompt is worth keeping.
+    fn next_snapshot(&self, slot: &Slot) -> Option<usize> {
+        if !self.keeps_snapshots() {
             return None;
         }
-        // Whole pages before the last prompt token. The end is the best place to resume a
-        // conversation, and the others are spread evenly for prompts that differ earlier.
-        let last = len.saturating_sub(1) / PAGE_TOKENS;
-        let stride = last.div_ceil(self.limits.snapshots);
-        let stride = stride.max(self.config.snapshot_stride).max(1);
-        let page = pos / PAGE_TOKENS + 1;
-        let next = page.next_multiple_of(stride).min(last);
-        (page <= last).then_some(next * PAGE_TOKENS)
+        let ([last, branch], stride) = self.snapshot_pages(slot);
+        let page = slot.pos / PAGE_TOKENS + 1;
+        let spare = !self.free_snapshots.is_empty();
+        let spread = spare.then(|| page.next_multiple_of(stride));
+        let places = [Some(last), Some(branch), spread].into_iter().flatten();
+        let ahead = places.filter(|place| (page..=last).contains(place));
+        ahead.min().map(|place| place * PAGE_TOKENS)
     }
 
     /// The prompt to work on next. Short remainders go first, but waiting raises the priority.
@@ -790,7 +813,7 @@ impl SlotManager {
             let slot = self.slots[index].as_ref().expect("waiting");
             let pos = slot.pos;
             let mut rows = slot.left().min(budget);
-            if let Some(stop) = self.next_snapshot(slot.prompt, pos) {
+            if let Some(stop) = self.next_snapshot(slot) {
                 rows = rows.min(stop - pos);
             }
             let rows = self.reserve(index, pos + rows).saturating_sub(pos);
@@ -1058,16 +1081,25 @@ impl SlotManager {
                 .insert(node, block, slot.pages[page], &mut self.pages);
         }
         let old = slot.node;
-        // The step ended here on purpose if the state is worth keeping.
-        let due = self.next_snapshot(slot.prompt, from) == Some(slot.pos);
+        let (page, rest) = (slot.pos / PAGE_TOKENS, slot.pos % PAGE_TOKENS);
+        let (needed, stride) = self.snapshot_pages(slot);
+        let whole = self.keeps_snapshots() && rest == 0 && page <= needed[0];
+        let needed = whole && needed.contains(&page);
+        let useful = whole && page.is_multiple_of(stride);
         if node != old {
             self.cache.pin(node);
             self.cache.unpin(old);
             self.slots[index].as_mut().expect("active slot").node = node;
         }
-        if due && self.cache.snapshot(node).is_none() {
-            let id = self.free_snapshots.pop();
-            if let Some(id) = id.or_else(|| self.cache.take_oldest_snapshot()) {
+        if (needed || useful) && self.cache.snapshot(node).is_none() {
+            let mut id = self.free_snapshots.pop();
+            if needed && id.is_none() {
+                // The state that this conversation started from is out of date now.
+                let origin = self.slots[index].as_ref().expect("active slot").origin;
+                id = self.cache.take_replaced_snapshot(origin);
+                id = id.or_else(|| self.cache.take_oldest_snapshot());
+            }
+            if let Some(id) = id {
                 self.executor.save_snapshot(index, id);
                 self.cache.set_snapshot(node, id);
             }
@@ -1541,6 +1573,40 @@ mod tests {
         }
         let differ = answers(0, 0.0).0 != answers(0, 1.0).0;
         assert!(differ, "sampling had no effect");
+    }
+
+    #[test]
+    fn conversations_keep_their_states() {
+        let limits = Limits {
+            slots: 2,
+            snapshots: 4,
+            pages: 400,
+            ..limits()
+        };
+        let (mut m, _) = manager(limits, SlotConfig::default());
+        let system: Vec<u32> = (0..100).map(|i| i % 11).collect();
+        let mut chats: Vec<_> = (0..3u32)
+            .map(|i| [&system[..], &[20 + i; 30]].concat())
+            .collect();
+        for turn in 0..4 {
+            for (i, chat) in chats.iter_mut().enumerate() {
+                let before = m.metrics().prefix_tokens_computed;
+                m.submit_prompt(chat.clone(), 20, vec![]).unwrap();
+                let out = m.run_to_completion().unwrap().remove(0);
+                check(&out);
+                let computed = m.metrics().prefix_tokens_computed - before;
+                // Only the first two prompts read the common start. The second one leaves a state where
+                // it ends. From then on, a turn costs the last answer and what was added to it.
+                let most = match (turn, i) {
+                    (0, 0 | 1) => 130,
+                    (0, _) => 130 - 96,
+                    _ => 20 + 15 + PAGE_TOKENS,
+                };
+                assert!(computed <= most, "chat {i}, turn {turn}: {computed} tokens");
+                chat.extend(out.generated_tokens);
+                chat.extend([30 + turn as u32; 15]);
+            }
+        }
     }
 
     #[test]
