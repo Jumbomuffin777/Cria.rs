@@ -13,8 +13,8 @@
 *.bin
 *.pt
 *.pth
-models/
-checkpoints/
+/models/
+/checkpoints/
 
 # OS & editor files
 .DS_Store
