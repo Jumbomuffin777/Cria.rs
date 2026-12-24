@@ -37,7 +37,7 @@ impl DeviceState {
 
 /// `ln(1 + exp(x))` without device math libraries. Accurate to about 1e-7.
 #[cube]
-fn softplus_cube(x: f32) -> f32 {
+pub(crate) fn softplus_cube(x: f32) -> f32 {
     let magnitude = select(x < 0.0f32, -x, x);
     let u = exp_neg_cube(magnitude);
     // ln(1 + u) = 2 atanh(u / (2 + u)), and the argument is at most 1/3.

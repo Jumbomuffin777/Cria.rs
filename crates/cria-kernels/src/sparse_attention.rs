@@ -285,7 +285,7 @@ impl QsaShape {
 
     /// Rotation tables of one token, shared by all layers: cosines and sines at `pos`, then at the
     /// first position of its group.
-    pub fn rope(&self, client: &Client, pos: usize) -> Handle {
+    pub fn rope_table(&self, pos: usize) -> Vec<f32> {
         let half = self.rotary_dim / 2;
         let mut table = Vec::with_capacity(4 * half);
         for at in [pos, pos / GROUP * GROUP] {
@@ -298,7 +298,11 @@ impl QsaShape {
             table.extend(angles.iter().map(|a| a.1));
             table.extend(angles.iter().map(|a| a.0));
         }
-        client.create_from_slice(bytemuck::cast_slice(&table))
+        table
+    }
+
+    pub fn rope(&self, client: &Client, pos: usize) -> Handle {
+        client.create_from_slice(bytemuck::cast_slice(&self.rope_table(pos)))
     }
 }
 
