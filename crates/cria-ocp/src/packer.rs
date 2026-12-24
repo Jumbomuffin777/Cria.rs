@@ -12,6 +12,7 @@ use cria_recipes::{
     ModelRecipe, PackLayout, QuantFormat, QuantRecipe, ResolvedQuantRule, SCHEMA_VERSION, TierHint,
 };
 
+use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -142,6 +143,11 @@ pub fn parse_layer_expert(name: &str) -> Option<(usize, usize)> {
     }
 }
 
+type PackItem = (String, Vec<usize>, ResolvedQuantRule, u64);
+
+/// Tensor groups encoded in parallel before they are written in order. Bounds peak memory.
+const ENCODE_BATCH: usize = 32;
+
 /// Pack any [`TensorSource`] into a canonical `.cria` bundle directory.
 pub fn pack_bundle(
     source: &dyn TensorSource,
@@ -161,7 +167,6 @@ pub fn pack_bundle(
     let matcher = quant.compile()?;
     let src_tensors = source.tensors();
 
-    type PackItem = (String, Vec<usize>, ResolvedQuantRule, u64);
     let mut core_items: Vec<PackItem> = Vec::new();
     let mut expert_groups: BTreeMap<(usize, usize), Vec<PackItem>> = BTreeMap::new();
     let mut ple_items: Vec<PackItem> = Vec::new();
@@ -215,7 +220,25 @@ pub fn pack_bundle(
     ] {
         let mut current: Option<ShardWriter> = None;
         let mut local = 0;
-        for (expert, items) in groups {
+        let mut groups = groups.into_iter();
+        let mut batch = std::collections::VecDeque::new();
+        loop {
+            if batch.is_empty() {
+                let next: Vec<_> = groups.by_ref().take(ENCODE_BATCH).collect();
+                let encoded = next
+                    .par_iter()
+                    .map(|(_, items)| {
+                        items
+                            .iter()
+                            .map(|item| encode_small(source, item))
+                            .collect::<Result<Vec<_>, _>>()
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                batch.extend(next.into_iter().zip(encoded));
+            }
+            let Some(((expert, items), encoded)) = batch.pop_front() else {
+                break;
+            };
             let estimate = items
                 .iter()
                 .map(|(_, shape, rule, _)| {
@@ -252,8 +275,9 @@ pub fn pack_bundle(
             let writer = current.as_mut().unwrap();
             let start = writer.pad_to(PAGE_ALIGN)?;
             let id = expert.map(|(l, e)| format!("L{l}.E{e}"));
-            for (name, shape, rule, _) in items {
-                let entry = stream_tensor(writer, source, name, shape, rule, id.clone())?;
+            for (item, planes) in items.into_iter().zip(encoded) {
+                let rule = item.2;
+                let entry = write_tensor(writer, source, item, planes, id.clone())?;
                 *format_counts
                     .entry(rule.format.as_str().into())
                     .or_insert(0) += 1;
@@ -326,49 +350,97 @@ pub fn pack_bundle(
     })
 }
 
-/// One pass for block-local formats, two for a shared tensor scale. Only the
-/// compact scale plane and one 4M-element tile are live at a time.
-fn stream_tensor(
-    writer: &mut ShardWriter,
-    source: &dyn TensorSource,
-    name: String,
-    shape: Vec<usize>,
-    rule: ResolvedQuantRule,
-    expert_slice_id: Option<String>,
-) -> Result<TensorEntry, OcpError> {
-    let cols = *shape
-        .last()
-        .filter(|&&c| c > 0)
-        .ok_or_else(|| OcpError::InvalidShape(name.clone()))?;
+/// Data and scale planes of one tensor, or of one row range of it.
+struct Planes {
+    data: Vec<u8>,
+    scales: Vec<u8>,
+    tensor_scale: Option<f32>,
+    padded_cols: usize,
+}
+
+/// Row ranges of at most 4M elements. Wider rows are processed one at a time.
+fn row_ranges(name: &str, shape: &[usize]) -> Result<(usize, Vec<(usize, usize)>), OcpError> {
+    let invalid = || OcpError::InvalidShape(name.into());
+    let cols = *shape.last().filter(|&&c| c > 0).ok_or_else(invalid)?;
     let count = shape
         .iter()
         .try_fold(1usize, |n, &d| n.checked_mul(d))
         .filter(|&n| n > 0)
-        .ok_or_else(|| OcpError::InvalidShape(name.clone()))?;
+        .ok_or_else(invalid)?;
     let tile = ((4 * 1024 * 1024 / cols) / 256)
         .max(1)
         .min((count / cols).div_ceil(256))
         * 256;
     let step = if cols > 16384 { cols } else { tile * cols };
-    let ranges = || {
-        (0..count)
-            .step_by(step)
-            .map(|start| (start, (count - start).min(step)))
-    };
-    let first = if count <= step {
-        Some(source.read_range(&name, 0, count)?)
-    } else {
-        None
-    };
+    let ranges = (0..count)
+        .step_by(step)
+        .map(|start| (start, (count - start).min(step)))
+        .collect();
+    Ok((cols, ranges))
+}
+
+fn encode(
+    source: &dyn TensorSource,
+    name: &str,
+    cols: usize,
+    (start, len): (usize, usize),
+    format: QuantFormat,
+    amax: Option<f32>,
+) -> Result<Planes, OcpError> {
+    if format == QuantFormat::Fp8E4m3
+        && let Some(scale) = source.fp8_scale(name)
+    {
+        // The source already has this layout. Deriving a new scale would round a second time.
+        return Ok(Planes {
+            data: source.read_fp8(name, start, len)?,
+            scales: Vec::new(),
+            tensor_scale: Some(scale),
+            padded_cols: cols,
+        });
+    }
+    let values = source.read_range(name, start, len)?;
+    let qt = crate::codec::quantize_chunk(&values, &[len / cols, cols], format, amax)?;
+    Ok(Planes {
+        data: qt.data,
+        scales: qt.scales,
+        tensor_scale: qt.tensor_scale,
+        padded_cols: qt.padded_shape[1],
+    })
+}
+
+/// Encode a whole tensor when it fits one range. Larger tensors are streamed by [`write_tensor`].
+fn encode_small(
+    source: &dyn TensorSource,
+    (name, shape, rule, _): &PackItem,
+) -> Result<Option<Planes>, OcpError> {
+    let (cols, ranges) = row_ranges(name, shape)?;
+    match ranges[..] {
+        [range] => encode(source, name, cols, range, rule.format, None).map(Some),
+        _ => Ok(None),
+    }
+}
+
+/// One pass for block-local formats, two for a shared tensor scale. Only the
+/// compact scale plane and one 4M-element tile are live at a time.
+fn write_tensor(
+    writer: &mut ShardWriter,
+    source: &dyn TensorSource,
+    (name, shape, rule, _): PackItem,
+    ready: Option<Planes>,
+    expert_slice_id: Option<String>,
+) -> Result<TensorEntry, OcpError> {
+    let (cols, ranges) = row_ranges(&name, &shape)?;
     let mut amax = None;
-    if first.is_none()
+    if ready.is_none()
+        && ranges.len() > 1
+        && source.fp8_scale(&name).is_none()
         && matches!(
             rule.format,
             QuantFormat::Nvfp4E2m1 | QuantFormat::Fp8E4m3 | QuantFormat::Fp8E5m2
         )
     {
         let mut maximum = 0.0f32;
-        for (offset, len) in ranges() {
+        for &(offset, len) in &ranges {
             for v in source.read_range(&name, offset, len)? {
                 maximum = maximum.max(v.abs());
             }
@@ -376,20 +448,19 @@ fn stream_tensor(
         amax = Some(maximum);
     }
     let data_offset = writer.pad_to(PLANE_ALIGN)?;
-    let mut first = first;
+    let mut ready = ready;
     let mut scales = Vec::new();
     let mut tensor_scale = None;
     let mut padded_shape = shape.clone();
-    for (offset, len) in ranges() {
-        let values = match first.take() {
-            Some(v) => v,
-            None => source.read_range(&name, offset, len)?,
+    for range in ranges {
+        let planes = match ready.take() {
+            Some(planes) => planes,
+            None => encode(source, &name, cols, range, rule.format, amax)?,
         };
-        let qt = crate::codec::quantize_chunk(&values, &[len / cols, cols], rule.format, amax)?;
-        tensor_scale = qt.tensor_scale;
-        *padded_shape.last_mut().unwrap() = qt.padded_shape[1];
-        writer.write_bytes(&qt.data)?;
-        scales.extend_from_slice(&qt.scales);
+        tensor_scale = planes.tensor_scale;
+        *padded_shape.last_mut().unwrap() = planes.padded_cols;
+        writer.write_bytes(&planes.data)?;
+        scales.extend_from_slice(&planes.scales);
     }
     let data_len = writer.cursor - data_offset;
     let scale_offset = writer.pad_to(PLANE_ALIGN)?;

@@ -43,6 +43,14 @@ pub trait TensorSource: Send + Sync {
             .ok_or_else(|| OcpError::TensorNotFound(name.into()))?;
         self.read_range(name, 0, tensor.shape.iter().product())
     }
+    /// Scale of a tensor stored as E4M3 codes with a single tensor-wide scale.
+    fn fp8_scale(&self, _name: &str) -> Option<f32> {
+        None
+    }
+    /// Stored codes of a tensor that has an [`Self::fp8_scale`].
+    fn read_fp8(&self, name: &str, _start: usize, _len: usize) -> Result<Vec<u8>, OcpError> {
+        Err(OcpError::TensorNotFound(name.into()))
+    }
     fn integer_metadata(&self) -> std::collections::BTreeMap<String, Vec<i64>> {
         Default::default()
     }
