@@ -29,6 +29,8 @@ pub(crate) struct Lexical {
     multipliers: Vec<i64>,
     pub key: GpuQuantMatrix,
     pub value: GpuQuantMatrix,
+    /// `[key, value]` as one matrix.
+    pub joined: Option<GpuQuantMatrix>,
     pub weights: LexicalWeights,
 }
 impl Lexical {
@@ -72,15 +74,16 @@ impl Lexical {
         }
         let read = |k: &str| bundle.dequantize(&format!("{prefix}.{k}.weight"));
         let upload = |v: Vec<f32>| client.create_from_slice(bytemuck::cast_slice(&v));
-        let matrix =
-            |k: &str| GpuQuantMatrix::upload(client, bundle, &format!("{prefix}.{k}.weight"));
+        let names = ["key_proj", "value_proj"].map(|k| format!("{prefix}.{k}.weight"));
+        let (joined, [key, value]) = GpuQuantMatrix::upload_group(client, bundle, names)?;
         Ok(Self {
             tables,
             offsets,
             sizes,
             multipliers,
-            key: matrix("key_proj")?,
-            value: matrix("value_proj")?,
+            key,
+            value,
+            joined,
             weights: LexicalWeights {
                 conv: upload(read("conv1d")?),
                 key_norm: upload(offset_norm(read("norm_key")?)),

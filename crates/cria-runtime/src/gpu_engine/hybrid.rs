@@ -62,10 +62,12 @@ pub(super) fn qsa_norms(
 }
 
 pub(super) struct Hyper {
-    norm: Handle,
-    down: GpuQuantMatrix,
-    up: GpuQuantMatrix,
+    pub(super) norm: Handle,
+    pub(super) down: GpuQuantMatrix,
+    pub(super) up: GpuQuantMatrix,
     inject: Option<GpuQuantMatrix>,
+    /// `[down, inject]` as one matrix.
+    pub(super) joined: Option<GpuQuantMatrix>,
 }
 
 impl Hyper {
@@ -75,18 +77,22 @@ impl Hyper {
         prefix: &str,
         last: bool,
     ) -> Result<Self, RuntimeError> {
-        let matrix =
-            |name: &str| GpuQuantMatrix::upload(c, bundle, &format!("{prefix}.{name}.weight"));
-        let norm = offset_norm(bundle.dequantize(&format!("{prefix}.hc_norm.weight"))?);
+        let name = |n: &str| format!("{prefix}.{n}.weight");
+        let norm = offset_norm(bundle.dequantize(&name("hc_norm"))?);
+        let (joined, down, inject) = if last {
+            let down = GpuQuantMatrix::upload(c, bundle, &name("input_mix_weight_down"))?;
+            (None, down, None)
+        } else {
+            let names = ["input_mix_weight_down", "block_inject_weight"].map(name);
+            let (joined, [down, inject]) = GpuQuantMatrix::upload_group(c, bundle, names)?;
+            (joined, down, Some(inject))
+        };
         Ok(Self {
             norm: c.create_from_slice(bytemuck::cast_slice(&norm)),
-            down: matrix("input_mix_weight_down")?,
-            up: matrix("input_mix_weight_up")?,
-            inject: if last {
-                None
-            } else {
-                Some(matrix("block_inject_weight")?)
-            },
+            down,
+            up: GpuQuantMatrix::upload(c, bundle, &name("input_mix_weight_up"))?,
+            inject,
+            joined,
         })
     }
 

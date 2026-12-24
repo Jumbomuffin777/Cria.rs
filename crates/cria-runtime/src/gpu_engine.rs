@@ -7,7 +7,9 @@ use crate::qwen4::{Indexer, Lexical, offset_norm};
 use cria_kernels::recurrent::DeltaNetWeights;
 use cria_kernels::resident;
 use cria_kernels::sparse_attention::{QsaNorms, QsaShape};
+mod batch;
 mod hybrid;
+pub use batch::*;
 use crate::expert_cache::{
     ExpertCacheSnapshot, ExpertCacheTelemetry, NvmeExpertPrefetcher, TieredExpertConfig,
     TieredLayerExperts, read_f32_handle, upload_padded_u32,
@@ -69,6 +71,59 @@ impl GpuQuantMatrix {
             k_padded,
             format: view.entry.format,
         })
+    }
+
+    /// Upload matrices with the same input as one buffer, and return a view of each. Batched steps
+    /// run the joined product in one launch. Matrices of different formats stay separate.
+    pub(crate) fn upload_group<const N: usize>(
+        client: &Client,
+        bundle: &OcpBundle,
+        names: [String; N],
+    ) -> Result<(Option<Self>, [Self; N]), RuntimeError> {
+        let views = names
+            .iter()
+            .map(|name| Ok(bundle.tensor_view(name)?))
+            .collect::<Result<Vec<_>, RuntimeError>>()?;
+        let columns = |v: &cria_ocp::TensorView<'_>| v.entry.padded_shape.last().copied();
+        let (format, k) = (views[0].entry.format, columns(&views[0]).unwrap_or(1));
+        if views
+            .iter()
+            .any(|v| v.entry.format != format || columns(v) != Some(k))
+        {
+            let parts = names
+                .iter()
+                .map(|name| Self::upload(client, bundle, name))
+                .collect::<Result<Vec<_>, _>>()?;
+            return Ok((None, parts.try_into().expect("one matrix per name")));
+        }
+        let data: Vec<_> = views.iter().map(|v| v.data).collect();
+        let scales: Vec<_> = views.iter().map(|v| v.scales).collect();
+        let joined = Self {
+            data: crate::expert_cache::upload_parts(client, &data),
+            scales: (!scales[0].is_empty())
+                .then(|| crate::expert_cache::upload_parts(client, &scales)),
+            m: views.iter().map(|v| v.entry.logical_shape[0]).sum(),
+            k_padded: k,
+            format,
+        };
+        let part = |handle: &Handle, parts: &[&[u8]], i: usize| {
+            let before: usize = parts[..i].iter().map(|p| p.len()).sum();
+            let end = before + parts[i].len();
+            // The allocation itself may be padded.
+            let size = handle.size_in_used() as usize;
+            handle
+                .clone()
+                .offset_start(before as u64)
+                .offset_end((size - end) as u64)
+        };
+        let parts = std::array::from_fn(|i| Self {
+            data: part(&joined.data, &data, i),
+            scales: joined.scales.as_ref().map(|h| part(h, &scales, i)),
+            m: views[i].entry.logical_shape[0],
+            k_padded: k,
+            format,
+        });
+        Ok((Some(joined), parts))
     }
 
     fn matvec(&self, client: &Client, x: &[f32]) -> Result<Vec<f32>, RuntimeError> {
@@ -141,6 +196,8 @@ impl GpuQuantMatrix {
 }
 
 struct GpuDeltaNetWeights {
+    /// `[qkv, a, b, z]` as one matrix.
+    joined: Option<GpuQuantMatrix>,
     /// Qwen4 runs the recurrence on the device and leaves the host tensors empty.
     device: Option<DeltaNetWeights>,
     in_qkv: GpuQuantMatrix,
@@ -153,6 +210,8 @@ struct GpuDeltaNetWeights {
 }
 
 struct GpuQsaWeights {
+    /// `[q, k, v, index]` as one matrix, for Qwen4 only.
+    joined: Option<GpuQuantMatrix>,
     fused: Option<(GpuQuantMatrix, Indexer)>,
     norms: Option<QsaNorms>,
     q_proj: GpuQuantMatrix,
@@ -202,6 +261,8 @@ struct GpuLayerWeights {
     device: Option<DeviceWeights>,
     hyper: Option<(Hyper, Hyper)>,
     routing: Option<(GpuQuantMatrix, GpuQuantMatrix)>,
+    /// `[router, shared expert gate]` and `[shared gate, shared up]` as one matrix each.
+    joined: Option<(GpuQuantMatrix, GpuQuantMatrix)>,
     in_norm_w: Vec<f32>,
     post_norm_w: Vec<f32>,
     res_down_w: Option<Vec<f32>>,
@@ -231,7 +292,7 @@ pub struct GpuEngine {
     device_norm: Option<Handle>,
     lm_head: GpuQuantMatrix,
     ple_table: Option<MmapPleTable>,
-    lexical: Option<Lexical>,
+    lexical: Option<Arc<Lexical>>,
     qsa: Option<QsaShape>,
     final_hyper: Option<Hyper>,
     prefetcher: Option<NvmeExpertPrefetcher>,
@@ -462,7 +523,7 @@ impl GpuEngine {
             .find(|(_, layers)| {
                 official && model.ple.enabled && layers.contains(&model.ple.inject_layer)
             })
-            .map(|(client, _)| Lexical::load(client, &bundle, &model))
+            .map(|(client, _)| Lexical::load(client, &bundle, &model).map(Arc::new))
             .transpose()?;
         let qsa = model.qwen4.as_ref().map(|q| {
             let attn = model.attention.as_ref().expect("validated");
@@ -589,30 +650,20 @@ impl GpuEngine {
                 let kind = model.layer_pattern.kind_at(layer);
                 let mixer = match kind {
                     LayerKind::DeltaNetMoe => {
+                        let names = ["qkv", "a", "b", "z"].map(|n| {
+                            format!("model.layers.{layer}.linear_attn.in_proj_{n}.weight")
+                        });
+                        let (joined, [in_qkv, in_a, in_b, in_z]) =
+                            GpuQuantMatrix::upload_group(&client, &bundle, names)?;
                         GpuMixerWeights::DeltaNet(Box::new(GpuDeltaNetWeights {
                             device: official
                                 .then(|| hybrid::deltanet_weights(&client, &bundle, &model, layer))
                                 .transpose()?,
-                            in_qkv: GpuQuantMatrix::upload(
-                                &client,
-                                &bundle,
-                                &format!("model.layers.{layer}.linear_attn.in_proj_qkv.weight"),
-                            )?,
-                            in_z: GpuQuantMatrix::upload(
-                                &client,
-                                &bundle,
-                                &format!("model.layers.{layer}.linear_attn.in_proj_z.weight"),
-                            )?,
-                            in_a: GpuQuantMatrix::upload(
-                                &client,
-                                &bundle,
-                                &format!("model.layers.{layer}.linear_attn.in_proj_a.weight"),
-                            )?,
-                            in_b: GpuQuantMatrix::upload(
-                                &client,
-                                &bundle,
-                                &format!("model.layers.{layer}.linear_attn.in_proj_b.weight"),
-                            )?,
+                            joined,
+                            in_qkv,
+                            in_z,
+                            in_a,
+                            in_b,
                             conv1d_w: if official {
                                 vec![]
                             } else {
@@ -653,49 +704,43 @@ impl GpuEngine {
                         } else {
                             (None, None)
                         };
+                        let prefix = format!("model.layers.{layer}.self_attn");
+                        let name = |n: &str| format!("{prefix}.{n}.weight");
+                        let heads = ["q_proj", "k_proj", "v_proj"].map(name);
+                        let (joined, q_proj, k_proj, v_proj, index_proj) = if official {
+                            let [q, k, v] = heads;
+                            let names = [q, k, v, name("indexer.index_qk_proj")];
+                            let (joined, [q, k, v, index]) =
+                                GpuQuantMatrix::upload_group(&client, &bundle, names)?;
+                            (joined, q, k, v, Some(index))
+                        } else {
+                            let [q, k, v] =
+                                heads.map(|name| GpuQuantMatrix::upload(&client, &bundle, &name));
+                            (None, q?, k?, v?, None)
+                        };
+                        let fused = match index_proj {
+                            Some(index) => {
+                                let norm = |n: &str| {
+                                    let name = name(&format!("indexer.{n}_layernorm"));
+                                    Ok::<_, RuntimeError>(offset_norm(bundle.dequantize(&name)?))
+                                };
+                                let indexer = Indexer {
+                                    q_norm: norm("q")?,
+                                    k_norm: norm("k")?,
+                                };
+                                Some((index, indexer))
+                            }
+                            None => None,
+                        };
                         GpuMixerWeights::Qsa(Box::new(GpuQsaWeights {
                             norms: official
                                 .then(|| hybrid::qsa_norms(&client, &bundle, layer))
                                 .transpose()?,
-                            fused: if official {
-                                let prefix = format!("model.layers.{layer}.self_attn.indexer");
-                                Some((
-                                    GpuQuantMatrix::upload(
-                                        &client,
-                                        &bundle,
-                                        &format!("{prefix}.index_qk_proj.weight"),
-                                    )?,
-                                    Indexer {
-                                        q_norm: offset_norm(
-                                            bundle.dequantize(&format!(
-                                                "{prefix}.q_layernorm.weight"
-                                            ))?,
-                                        ),
-                                        k_norm: offset_norm(
-                                            bundle.dequantize(&format!(
-                                                "{prefix}.k_layernorm.weight"
-                                            ))?,
-                                        ),
-                                    },
-                                ))
-                            } else {
-                                None
-                            },
-                            q_proj: GpuQuantMatrix::upload(
-                                &client,
-                                &bundle,
-                                &format!("model.layers.{layer}.self_attn.q_proj.weight"),
-                            )?,
-                            k_proj: GpuQuantMatrix::upload(
-                                &client,
-                                &bundle,
-                                &format!("model.layers.{layer}.self_attn.k_proj.weight"),
-                            )?,
-                            v_proj: GpuQuantMatrix::upload(
-                                &client,
-                                &bundle,
-                                &format!("model.layers.{layer}.self_attn.v_proj.weight"),
-                            )?,
+                            joined,
+                            fused,
+                            q_proj,
+                            k_proj,
+                            v_proj,
                             o_proj: GpuQuantMatrix::upload(
                                 &client,
                                 &bundle,
@@ -732,6 +777,7 @@ impl GpuEngine {
                     }
                 };
 
+                let mut shared_group = None;
                 let ffn = if matches!(
                     kind,
                     LayerKind::DeltaNetMoe | LayerKind::QsaMoe | LayerKind::GqaMoe
@@ -753,17 +799,15 @@ impl GpuEngine {
                         .num_shared_experts
                         > 0
                     {
+                        let names = ["gate", "up"].map(|n| {
+                            format!("model.layers.{layer}.mlp.shared_expert.{n}_proj.weight")
+                        });
+                        let (group, [gate, up]) =
+                            GpuQuantMatrix::upload_group(&client, &bundle, names)?;
+                        shared_group = group;
                         (
-                            Some(GpuQuantMatrix::upload(
-                                &client,
-                                &bundle,
-                                &format!("model.layers.{layer}.mlp.shared_expert.gate_proj.weight"),
-                            )?),
-                            Some(GpuQuantMatrix::upload(
-                                &client,
-                                &bundle,
-                                &format!("model.layers.{layer}.mlp.shared_expert.up_proj.weight"),
-                            )?),
+                            Some(gate),
+                            Some(up),
                             Some(GpuQuantMatrix::upload(
                                 &client,
                                 &bundle,
@@ -844,24 +888,18 @@ impl GpuEngine {
                 } else {
                     None
                 };
-                let routing = if official {
-                    Some((
-                        GpuQuantMatrix::upload(
-                            &client,
-                            &bundle,
-                            &format!("model.layers.{layer}.mlp.gate.weight"),
-                        )?,
-                        GpuQuantMatrix::upload(
-                            &client,
-                            &bundle,
-                            &format!("model.layers.{layer}.mlp.shared_expert_gate.weight"),
-                        )?,
-                    ))
+                let (routing, router_group) = if official {
+                    let names = ["gate", "shared_expert_gate"]
+                        .map(|n| format!("model.layers.{layer}.mlp.{n}.weight"));
+                    let (group, [router, gate]) =
+                        GpuQuantMatrix::upload_group(&client, &bundle, names)?;
+                    (Some((router, gate)), group)
                 } else {
-                    None
+                    (None, None)
                 };
                 layers.push(GpuLayerWeights {
                     routing,
+                    joined: router_group.zip(shared_group),
                     device,
                     hyper,
                     in_norm_w,

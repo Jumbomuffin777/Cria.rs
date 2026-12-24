@@ -506,6 +506,20 @@ impl GpuExpertStack {
         )
     }
 
+    /// Device planes for batched steps.
+    pub(crate) fn planes(&self) -> cria_kernels::batch::moe::ExpertPlanes {
+        let pair = |data: &Handle, scales: &Handle| [data.clone(), scales.clone()];
+        cria_kernels::batch::moe::ExpertPlanes {
+            gate: pair(&self.gate_data, &self.gate_scales),
+            up: pair(&self.up_data, &self.up_scales),
+            down: pair(&self.down_data, &self.down_scales),
+            count: self.num_experts,
+            nv: self.nv,
+            hidden: self.hidden,
+            inner: self.moe_inter,
+        }
+    }
+
     pub(crate) fn forward_device(
         &self,
         client: &Client,
@@ -891,7 +905,7 @@ pub(crate) fn upload_padded_u32(client: &Client, bytes: &[u8]) -> Handle {
 
 /// Upload the concatenation of `parts`, padded to whole `u32` words. Mapped weights are read by
 /// several threads at once and copied only once on the host.
-fn upload_parts(client: &Client, parts: &[&[u8]]) -> Handle {
+pub(crate) fn upload_parts(client: &Client, parts: &[&[u8]]) -> Handle {
     const PIECE: usize = 1 << 20;
     let len: usize = parts.iter().map(|p| p.len()).sum();
     let mut out = vec![0u8; len.next_multiple_of(4)];

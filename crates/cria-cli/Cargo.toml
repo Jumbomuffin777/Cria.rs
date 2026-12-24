@@ -31,6 +31,10 @@ name = "qwen4_v04_device_state"
 path = "../../tests/qwen4_v04_device_state.rs"
 
 [[test]]
+name = "qwen4_v04_batch"
+path = "../../tests/qwen4_v04_batch.rs"
+
+[[test]]
 name = "qwen4_real_parity"
 path = "../../tests/qwen4_real_parity.rs"
 
