@@ -1,4 +1,4 @@
-# v0.3.5 validation and limits
+# v0.4 validation and limits
 
 ## Execution plans
 
@@ -28,11 +28,13 @@ cargo test -p cria-cli --features vulkan,cuda -- --nocapture
 cargo test -p cria-planner native_adapter_reports_memory_without_cuda -- --ignored --nocapture
 ```
 
+The tests of [the server](server.md#tests) need no GPU, and CI also runs both official SDKs against it.
+
 The dual-backend suite checks MXFP4 and NVFP4 expert execution, paged and contiguous logits, repeated requests, eviction and a two-stage plan. Both stages use one physical client in the automated test. A cross-device check needs two physical GPUs. Compare greedy token IDs from the same prompt and bundle with and without a pipeline plan that assigns layers to both cards.
 
 ## Qwen4 checkpoint coverage
 
-The importer checks the full Safetensors index against shard filenames and keys. It splits fused experts into logical projections and consumes scale tensors and integer metadata separately. Decoder names and shapes are checked against the recipe before packing. Vision and MTP tensors are retained as auxiliary weights. Generation currently runs the text decoder. The independent CPU reference supports the legacy fixture only for hybrid models.
+The importer checks the full Safetensors index against shard filenames and keys. It splits fused experts into logical projections and consumes scale tensors and integer metadata separately. Decoder names and shapes are checked against the recipe before packing. Vision tensors are retained as auxiliary weights. Generation runs the text decoder, and the MTP layer drafts for it. The independent CPU reference supports the legacy fixture only for hybrid models.
 
 Validate each local [BF16](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/c93e56b88723044caa5fb44d752795e41f7a0cc8) or [FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/tree/96ea0a8503cae69ab63ba4710bce595e50d2998e) directory by setting `CRIA_QWEN4` to the directory containing the index and shards.
 
@@ -62,6 +64,17 @@ export CRIA_QWEN4_CHAT=parity/chat_cases.json
 cargo test -p cria-runtime token_ids_match -- --ignored --nocapture
 ```
 
+`batched_steps_match_reference` runs all prompts side by side in the same batched steps, in chunks of changing size. A reference made with `--mtp` also covers the draft layer. `CRIA_QWEN4_BUDGET=14` limits the VRAM to 14 GiB, so that a part of the experts runs on the CPU.
+
 The prompts cover chat turns, repeated EOS tokens that restart the n-gram history, mixed scripts, and 2,300 tokens that cross the point where sparse attention starts to drop groups. The test compares logits, the top token and the output of every mixer, expert block and layer. With `CRIA_QWEN4_GENERATE` it also writes greedy continuations as a new prompt file. Run the reference on that file to check each generated token.
 
 `--override PATTERN=KIND:DIR` takes matching tensors from another source. It attributes quantization loss to one component, for example `--weights hf:$CRIA_QWEN4 --override "experts=cria:qwen4.cria"`.
+
+## Limits
+
+- Batched steps need Qwen4 and one device. Other models and pipeline plans run token by token behind the same scheduler and server.
+- Experts that run on the CPU round differently, so answers can differ between runs where two tokens are almost equally likely. [Results do not depend on the load](serving.md#results-do-not-depend-on-the-load) has the details.
+- Two Vulkan runs on a real model ended in a GPU memory fault. Both used a fixed VRAM budget on a card that other programs shared, and plans did not check then whether that much was free. They do now, but the cause is not proven. CUDA never showed it.
+- A drafter that is a second model was only tested with small synthetic models.
+- `ScaledMma` is a hook for Blackwell's block-scaled matrix units. It is unverified, and nothing implements it.
+- The server does not enforce output formats, returns no probabilities, and takes no images.

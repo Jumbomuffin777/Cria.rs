@@ -915,7 +915,7 @@ dependencies = [
 
 [[package]]
 name = "cria-cli"
-version = "0.3.5"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -939,7 +939,7 @@ dependencies = [
 
 [[package]]
 name = "cria-kernels"
-version = "0.3.5"
+version = "0.4.0"
 dependencies = [
  "bytemuck",
  "cria-ocp",
@@ -953,7 +953,7 @@ dependencies = [
 
 [[package]]
 name = "cria-ocp"
-version = "0.3.5"
+version = "0.4.0"
 dependencies = [
  "bytemuck",
  "cria-recipes",
@@ -971,7 +971,7 @@ dependencies = [
 
 [[package]]
 name = "cria-planner"
-version = "0.3.5"
+version = "0.4.0"
 dependencies = [
  "ash",
  "cria-ocp",
@@ -990,7 +990,7 @@ dependencies = [
 
 [[package]]
 name = "cria-recipes"
-version = "0.3.5"
+version = "0.4.0"
 dependencies = [
  "globset",
  "serde",
@@ -1001,7 +1001,7 @@ dependencies = [
 
 [[package]]
 name = "cria-runtime"
-version = "0.3.5"
+version = "0.4.0"
 dependencies = [
  "bytemuck",
  "cria-kernels",
@@ -1029,7 +1029,7 @@ dependencies = [
 
 [[package]]
 name = "cria-server"
-version = "0.3.5"
+version = "0.4.0"
 dependencies = [
  "axum",
  "cria-recipes",
