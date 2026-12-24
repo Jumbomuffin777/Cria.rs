@@ -1304,7 +1304,7 @@ fn bench_drafts(
                             top_p: 0.95,
                             seed: seed as u64,
                         },
-                        logits: false,
+                        ..Request::default()
                     })?;
                 }
                 // Finished prompts wait for the others, so all answers start together.

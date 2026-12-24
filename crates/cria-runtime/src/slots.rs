@@ -15,6 +15,7 @@ use crate::paged_kv::PageId;
 use crate::radix::{Evicted, PageAllocator, RadixPrefixCache};
 use crate::sampling::{Dice, Sampling};
 use crate::speculative::{Calibration, Draft, DraftSlot, Price, SpeculativeDrafter};
+use rayon::prelude::*;
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::time::{Duration, Instant};
@@ -49,6 +50,15 @@ pub struct Request {
     pub sampling: Sampling,
     /// Return the logits that chose the last token.
     pub logits: bool,
+    pub forced: Forced,
+}
+
+/// Tokens that go into an answer instead of being drawn, such as the start of a required tool call.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Forced {
+    pub tokens: Vec<u32>,
+    /// They follow the first copy of this token. Otherwise they start the answer.
+    pub after: Option<u32>,
 }
 
 /// Something that happened to a request during a step.
@@ -160,6 +170,8 @@ struct Slot {
     stop: Vec<u32>,
     sampling: Sampling,
     dice: Dice,
+    /// The first token to put in comes last.
+    forced: Forced,
     pages: Vec<PageId>,
     /// Deepest prefix-cache node on this sequence.
     node: usize,
@@ -201,16 +213,37 @@ impl Slot {
 
     /// The next token after `output`.
     fn draw(&mut self, output: Output) -> u32 {
-        match output {
+        if self.forced.after.is_none()
+            && let Some(token) = self.forced.tokens.pop()
+        {
+            return token;
+        }
+        let token = match output {
             Output::Best(token) => token,
             Output::Logits(logits) => {
-                let token = self.sampling.draw(&logits, &mut self.dice);
+                let (token, _) = self.sampling.draw(&logits, &mut self.dice);
                 if self.logits {
                     self.last_logits = logits;
                 }
                 token
             }
+        };
+        self.forced.after = self.forced.after.filter(|&after| after != token);
+        token
+    }
+
+    /// Tokens after the rows of a step, of which the last ones checked `drafts` guesses. Every token
+    /// is drawn as without guesses, and the first difference makes the rest of the rows useless.
+    fn draw_all(&mut self, outputs: Vec<Output>, drafts: usize) -> Vec<u32> {
+        let mut drawn = Vec::with_capacity(outputs.len());
+        for (i, output) in outputs.into_iter().enumerate() {
+            let token = self.draw(output);
+            drawn.push(token);
+            if i >= drafts || self.draft.worthy()[i] != token {
+                break;
+            }
         }
+        drawn
     }
 }
 
@@ -428,11 +461,13 @@ impl SlotManager {
             stop,
             sampling,
             logits,
+            mut forced,
         } = request;
         if prompt.is_empty() {
             return refuse("prompt_tokens must not be empty".into());
         }
-        if prompt.iter().any(|&t| t as usize >= self.limits.vocab) {
+        let known = |t: &u32| (*t as usize) < self.limits.vocab;
+        if !prompt.iter().chain(&forced.tokens).all(known) {
             return refuse("token outside vocabulary".into());
         }
         let room = self
@@ -448,6 +483,7 @@ impl SlotManager {
         if self.queue.len() >= self.config.queue && self.slots.iter().all(Option::is_some) {
             return Err(RuntimeError::Busy);
         }
+        forced.tokens.reverse();
         let id = self.next_id;
         self.next_id += 1;
         self.queue.push_back(Slot {
@@ -459,6 +495,7 @@ impl SlotManager {
             stop,
             sampling,
             dice: Dice::new(sampling.seed),
+            forced,
             pages: Vec::new(),
             node: 0,
             started: false,
@@ -841,17 +878,18 @@ impl SlotManager {
             })
             .collect();
         let started = Instant::now();
-        let mut outputs = self.executor.step(&segments)?.into_iter();
+        let outputs = self.executor.step(&segments)?;
+        let drawn = self.draw(&work, outputs);
         let decoding = work.iter().filter(|w| w.decode).count();
         let rows: usize = work.iter().filter(|w| w.decode).map(|w| w.rows).sum();
         let total: usize = work.iter().map(|w| w.rows).sum();
         self.totals.steps += 1;
         let mut first = 0;
         let mut kept = Vec::new();
-        for w in work {
+        for (w, drawn) in work.into_iter().zip(drawn) {
             let slot = self.slots[w.slot].as_ref().expect("planned slot");
             let (id, index, pos, next) = (slot.id, w.slot, slot.pos, first + w.rows);
-            let valid = self.advance(w, &mut outputs);
+            let valid = self.advance(w, drawn);
             if self.slots[index].as_ref().is_some_and(|s| s.id == id) {
                 kept.push((index, first..first + valid, pos));
             }
@@ -862,6 +900,29 @@ impl SlotManager {
         self.pace.record(decoding, rows, total - rows, seconds);
         self.totals.peak_pages_shared = self.totals.peak_pages_shared.max(self.pages.shared());
         Ok(total)
+    }
+
+    /// Draw the next tokens of all slots in `work`. The list of a slot stays empty while its prompt is
+    /// not complete.
+    fn draw(&mut self, work: &[Work], outputs: Vec<Output>) -> Vec<Vec<u32>> {
+        // Sampling reads the whole vocabulary, so it is worth a few threads.
+        let sampled = outputs.iter().any(|o| matches!(o, Output::Logits(_)));
+        let mut outputs = outputs.into_iter();
+        let mut slots: Vec<_> = self.slots.iter_mut().map(Option::as_mut).collect();
+        let jobs: Vec<_> = work
+            .iter()
+            .map(|w| {
+                let slot = slots[w.slot].take().expect("planned slot");
+                let complete = slot.pos + w.rows - w.drafts == slot.tokens.len();
+                let count = if complete { 1 + w.drafts } else { 0 };
+                (slot, outputs.by_ref().take(count).collect(), w.drafts)
+            })
+            .collect();
+        let draw = |(slot, outputs, drafts): (&mut Slot, Vec<_>, _)| slot.draw_all(outputs, drafts);
+        match sampled && jobs.len() > 1 {
+            true => jobs.into_par_iter().map(draw).collect(),
+            false => jobs.into_iter().map(draw).collect(),
+        }
     }
 
     /// Ask the drafter for the next tokens of the slots in `kept`, given as slot, valid rows of the
@@ -918,9 +979,9 @@ impl SlotManager {
         Ok(())
     }
 
-    /// Book the processed rows of one slot and draw its next tokens. Returns how many of the rows
-    /// belong to the sequence, which leaves out wrong guesses.
-    fn advance(&mut self, w: Work, outputs: &mut impl Iterator<Item = Output>) -> usize {
+    /// Book the processed rows of one slot and the tokens that were drawn after them. Returns how many
+    /// of the rows belong to the sequence, which leaves out wrong guesses.
+    fn advance(&mut self, w: Work, drawn: Vec<u32>) -> usize {
         let certain = w.rows - w.drafts;
         let slot = self.slots[w.slot].as_mut().expect("planned slot");
         let from = slot.pos;
@@ -936,23 +997,12 @@ impl SlotManager {
         if slot.left() > 0 {
             return certain;
         }
-        let outputs: Vec<_> = outputs.take(1 + w.drafts).collect();
-        let empty = slot.tokens.len() - slot.prompt >= slot.max_new;
-        // Every token is drawn as without guesses. The first difference ends the step for this slot.
-        let mut drawn = Vec::new();
-        let draft = std::mem::take(&mut slot.draft);
-        for (i, output) in outputs.into_iter().enumerate() {
-            let token = slot.draw(output);
-            drawn.push(token);
-            if i >= w.drafts || draft.worthy()[i] != token {
-                break;
-            }
-        }
-        if empty {
+        if slot.tokens.len() - slot.prompt >= slot.max_new {
             // Only prompts without an answer get here.
             self.finish(w.slot, FinishReason::Length);
             return certain;
         }
+        let draft = std::mem::take(&mut slot.draft);
         let accepted = drawn.len() - 1;
         slot.pos += accepted;
         slot.replay = accepted;
@@ -1396,6 +1446,63 @@ mod tests {
     }
 
     /// Sampled answers must be the same token for token, not just as likely.
+    #[test]
+    fn forced_tokens_replace_drawn_ones() {
+        let prompt = vec![3; 20];
+        let answer = |forced: Forced, drafts| {
+            let limits = Limits {
+                drafts,
+                outputs: 8,
+                ..limits()
+            };
+            let (mut m, _) = manager(limits, SlotConfig::default());
+            m.submit(Request {
+                prompt: prompt.clone(),
+                max_new_tokens: 40,
+                forced,
+                ..Default::default()
+            })
+            .unwrap();
+            m.run_to_completion().unwrap().remove(0).generated_tokens
+        };
+        let free = answer(Forced::default(), 0);
+        let tokens = vec![7, 8, 9];
+        // Everything after them continues the text that they are part of now.
+        let continues = |answer: &[u32], from: usize| {
+            let all = [&prompt[..], answer].concat();
+            (prompt.len() + from..all.len()).all(|i| all[i] == follow(&all[..i]))
+        };
+        for drafts in [0, 4] {
+            let start = Forced {
+                tokens: tokens.clone(),
+                after: None,
+            };
+            let forced = answer(start, drafts);
+            assert_eq!((forced.len(), &forced[..3]), (40, &tokens[..]));
+            assert!(continues(&forced, 3));
+            // The first copy of the fifth token is where they go.
+            let at = free.iter().position(|t| *t == free[4]).unwrap() + 1;
+            let later = Forced {
+                tokens: tokens.clone(),
+                after: Some(free[4]),
+            };
+            let forced = answer(later, drafts);
+            assert_eq!(forced[..at], free[..at]);
+            assert_eq!(forced[at..at + 3], tokens);
+            assert!(continues(&forced, at + 3));
+        }
+        let (mut m, _) = manager(limits(), SlotConfig::default());
+        let unknown = Request {
+            prompt,
+            forced: Forced {
+                tokens: vec![VOCAB],
+                after: None,
+            },
+            ..Default::default()
+        };
+        assert!(m.submit(unknown).is_err());
+    }
+
     #[test]
     fn guesses_change_the_speed_but_not_the_answer() {
         let answers = |drafts, temperature| {

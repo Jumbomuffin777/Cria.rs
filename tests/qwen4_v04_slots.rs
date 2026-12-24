@@ -260,7 +260,7 @@ fn run(client: Client) {
             top_p: 0.95,
             seed,
         },
-        logits: false,
+        ..Default::default()
     };
     let mut slots = SlotManager::new(batched(&engine, 24, 0), SlotConfig::default());
     slots.submit(request(5)).unwrap();

@@ -218,10 +218,7 @@ fn guess_in_turn(
                 Prediction::Best(token, chance) => (token, chance),
                 Prediction::Logits(logits) => {
                     // The check rolls the same number, so similar distributions mostly agree.
-                    let choices = s.sampling.distribution(&logits);
-                    let token = dice.draw(&choices);
-                    let chance = choices.iter().find(|c| c.0 == token);
-                    (token, chance.expect("drawn from here").1)
+                    s.sampling.draw(&logits, dice)
                 }
             };
             let depth = draft.worthy().len();
