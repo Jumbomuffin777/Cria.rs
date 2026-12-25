@@ -184,6 +184,12 @@ fn steps_match_the_host(family: &str, device: &str, client: Client) {
         let mut engine = open(true);
         let planned = planned(engine.model(), 2, 64);
         assert_eq!(engine.device_bytes() as u64, planned, "{name}");
+        // CubeCL moves pools before it records a step, and needs room for both copies then.
+        let (fixed, pooled) = engine.fixed_and_pooled_bytes();
+        assert!(
+            fixed >= planned && pooled == 0,
+            "{name}: {pooled} bytes in pools"
+        );
         let single = logits(&mut engine, 0, &tokens, 1);
         let worst = distance(&single, &exact);
         println!("{name}: largest relative difference to the host {worst:.1e}");

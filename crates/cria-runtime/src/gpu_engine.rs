@@ -3,6 +3,7 @@
 //! paged QSA/GQA KV cache, zero-copy `mmap` embeddings, and zero-copy `mmap` PLE offload (`0 B` in VRAM).
 
 use crate::RuntimeError;
+use crate::device_memory::{fixed, held};
 use crate::executor::DeviceMemory;
 use crate::qwen4::{Indexer, Lexical, offset_norm};
 use cria_kernels::recurrent::DeltaNetWeights;
@@ -317,6 +318,8 @@ pub struct GpuEngine {
     collective: PinnedHostRingCollective,
     layer_deltanet_idx: Vec<Option<usize>>,
     layer_attn_idx: Vec<Option<usize>>,
+    /// What the clients of all stages work on.
+    stream: StreamId,
     /// Stays last, so that all buffers above are gone when it is dropped.
     _cleanup: Vec<Cleanup>,
 }
@@ -495,26 +498,15 @@ impl GpuEngine {
             // matter which thread submits.
             unsafe { client.set_stream(stream) };
         }
-        fn persistent<'a, R: Send>(
-            clients: &'a [Client],
-            load: Box<dyn FnOnce() -> R + Send + 'a>,
-        ) -> R {
-            match clients.split_first() {
-                Some((client, rest)) => {
-                    client.memory_persistent_allocation((), move |()| persistent(rest, load))
-                }
-                None => load(),
-            }
-        }
         let clients: Vec<_> = stage_specs.iter().map(|(c, _)| c.clone()).collect();
-        persistent(
-            &clients,
-            Box::new(move || Self::load_weights(bundle, stage_specs, tiered_cfg, vram_limits)),
-        )
+        fixed(&clients, stream, move || {
+            Self::load_weights(bundle, stream, stage_specs, tiered_cfg, vram_limits)
+        })
     }
 
     fn load_weights(
         bundle: Arc<OcpBundle>,
+        stream: StreamId,
         stage_specs: Vec<(Client, Range<usize>)>,
         tiered_cfg: TieredExpertConfig,
         vram_limits: Vec<Option<usize>>,
@@ -995,8 +987,15 @@ impl GpuEngine {
             collective: PinnedHostRingCollective::new(world_size),
             layer_deltanet_idx,
             layer_attn_idx,
+            stream,
             _cleanup: clients.into_iter().map(Cleanup).collect(),
         })
+    }
+
+    /// Bytes on the devices that stay where they are, weights included, and bytes in pools.
+    pub fn fixed_and_pooled_bytes(&self) -> (u64, u64) {
+        let all = self.stages.iter().map(|stage| held(&stage.client));
+        all.fold((0, 0), |sum, own| (sum.0 + own.0, sum.1 + own.1))
     }
 
     /// GPU VRAM bytes consumed by the PLE/n-gram table (always `0` — served via zero-copy `mmap`).

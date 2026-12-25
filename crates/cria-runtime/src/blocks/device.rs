@@ -10,6 +10,7 @@ use super::{
     norm_factors, normalize, read_weights, speeds, turns,
 };
 use crate::RuntimeError;
+use crate::device_memory::{fixed, held};
 use crate::executor::{DeviceMemory, Executor, Limits, Output, StepTimes};
 use crate::gpu_engine::{
     BatchConfig, Cleanup, DRAFT_VOCAB, DraftSegment, Outputs, Prediction, Segment, Wanted,
@@ -501,10 +502,10 @@ impl BlockEngine {
         crate::recording::ignore_other_recordings();
         // SAFETY: all work of a device goes through one queue, so a stream keeps its order no matter
         // which thread submits.
-        unsafe { client.set_stream(StreamId::allocate()) };
+        let stream = StreamId::allocate();
+        unsafe { client.set_stream(stream) };
         let c = client.clone();
-        // Weights and buffers live as long as the engine, so they need no room to grow.
-        client.memory_persistent_allocation((), move |()| Self::load(bundle, c, config))
+        fixed(&[client], stream, move || Self::load(bundle, c, config))
     }
 
     fn load(bundle: Arc<OcpBundle>, c: Client, config: BatchConfig) -> Result<Self, RuntimeError> {
@@ -1440,6 +1441,11 @@ impl BlockEngine {
     /// Device memory of the engine's buffers, without weights.
     pub fn device_bytes(&self) -> usize {
         self.bytes
+    }
+
+    /// Bytes on the device that stay where they are, weights included, and bytes in pools.
+    pub fn fixed_and_pooled_bytes(&self) -> (u64, u64) {
+        held(&self.client)
     }
 
     /// Recorded step shapes, and how often one was replayed.

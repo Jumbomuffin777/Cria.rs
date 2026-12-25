@@ -304,7 +304,10 @@ fn plan_matches_allocations(engine: &GpuEngine) {
             snapshots: 3,
         };
         let planned = batch_memory(&engine.model, &shape).total();
-        let actual = engine.batch(shape.into()).unwrap().device_bytes() as u64;
+        let batch = engine.batch(shape.into()).unwrap();
+        let actual = batch.device_bytes() as u64;
+        let (fixed, _) = engine.fixed_and_pooled_bytes();
+        assert!(fixed >= planned, "only {fixed} bytes stay where they are");
         // The planner leaves out a few single-word buffers.
         assert!(
             planned <= actual && actual - planned < 64,

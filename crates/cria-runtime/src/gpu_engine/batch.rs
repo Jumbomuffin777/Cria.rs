@@ -334,10 +334,10 @@ impl GpuEngine {
         {
             return Err(RuntimeError::Model("invalid batch configuration".into()));
         }
-        let client = self.stages[0].client.clone();
-        client
-            .clone()
-            .memory_persistent_allocation((), |()| BatchEngine::new(self, client, config))
+        let clients = [self.stages[0].client.clone()];
+        fixed(&clients, self.stream, || {
+            BatchEngine::new(self, clients[0].clone(), config)
+        })
     }
 }
 
@@ -500,7 +500,14 @@ impl BatchEngine {
             let pages = floats(config.pages * layout.words);
             let tails = tails_at + own * tail;
             DraftLayer::load(
-                &c, engine, &lm_head, rows, config.slots, pages, tails, &floats,
+                &c,
+                engine,
+                &lm_head,
+                rows,
+                config.slots,
+                pages,
+                tails,
+                &floats,
             )
         });
         let draft = draft.transpose()?;
@@ -804,9 +811,9 @@ impl BatchEngine {
         let mut rows = Vec::new();
         for token in tokens {
             let row = view.data.get(token as usize * bytes..).unwrap_or(&[]);
-            let row = row.get(..bytes).ok_or_else(|| {
-                RuntimeError::Model("token outside vocabulary".into())
-            })?;
+            let row = row
+                .get(..bytes)
+                .ok_or_else(|| RuntimeError::Model("token outside vocabulary".into()))?;
             let values = row.as_chunks::<2>().0.iter();
             rows.extend(values.map(|c| bf16::from_le_bytes(*c).to_f32()));
         }
