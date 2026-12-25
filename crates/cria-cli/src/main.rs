@@ -895,9 +895,9 @@ fn main() -> Result<()> {
             vram_budget,
         } => {
             let ids = CriaTokenizer::from_dir(&bundle)?.encode(&std::fs::read_to_string(&text)?)?;
-            // Enough answer tokens for warming up, both baselines and the prompt, which advances by one or
-            // two tokens per step.
-            let answer = 2 * steps + 1200 + prefill * 7 / 10;
+            // Enough answer tokens for warming up, both baselines and the prompt, which advances by at
+            // least one token in all but every 49th step.
+            let answer = 2 * steps + 1200 + prefill + prefill / 40;
             let options = ServingOptions {
                 kv_tokens: prefill + 64 + decoding * (BENCH_PROMPT + answer + PAGE_TOKENS),
                 kv_format: parse_kv_format(&kv_format)?,
@@ -1432,13 +1432,16 @@ fn bench_serving(
         slots.set_paused(slot.id, false);
     }
     // Every decoding slot gets one token per step, so step times are the times between tokens.
+    let measure_step = |slots: &mut SlotManager| {
+        let start = Instant::now();
+        slots.step_all()?;
+        anyhow::Ok(start.elapsed().as_secs_f64() * 1e3)
+    };
     let measure = |slots: &mut SlotManager, go: &mut dyn FnMut(&SlotManager) -> bool| {
         let mut times = Vec::new();
         let host = slots.executor().times();
         while go(slots) {
-            let start = Instant::now();
-            slots.step_all()?;
-            times.push(start.elapsed().as_secs_f64() * 1e3);
+            times.push(measure_step(slots)?);
         }
         print_host_times(host, slots.executor().times(), times.len());
         anyhow::Ok(times)
@@ -1461,21 +1464,32 @@ fn bench_serving(
         }
         last = mean;
     }
-    let mut alone = measure(slots, &mut count(steps))?;
+    let before = measure(slots, &mut count(steps))?;
     let id = slots.submit_prompt(long.to_vec(), 1, vec![])?;
+    let position = |s: &SlotManager| {
+        let prompt = s.slots().into_iter().find(|s| s.id == id);
+        prompt.map_or(prefill, |s| s.processed_tokens)
+    };
+    // Now and then, the scheduler takes a step without prompt tokens to compare with. The other slots
+    // have grown as much in it as in the steps around it, so these steps are the fair baseline.
+    let (mut beside, mut between, mut done) = (Vec::new(), Vec::new(), 0);
     let start = Instant::now();
-    let running = |s: &SlotManager| s.active_count() > decoding && s.is_prefilling();
-    let beside = measure(slots, &mut |s| running(s))?;
+    while slots.active_count() > decoding && slots.is_prefilling() {
+        let time = measure_step(slots)?;
+        let now = position(slots);
+        if now == done {
+            between.push(time);
+        }
+        beside.push(time);
+        done = now;
+    }
     let seconds = start.elapsed().as_secs_f64();
-    let left = slots.slots().into_iter().find(|s| s.id == id);
-    let done = left.map_or(prefill, |s| s.processed_tokens);
     if done < prefill {
         println!("The answers ended after {done} of {prefill} prompt tokens.");
     }
     if slots.metrics().preempted > 0 {
         bail!("pages ran out, so the measurement is not valid");
     }
-    // A second baseline shows whether the first one still holds.
     let after = match done < prefill {
         true => Vec::new(),
         false => measure(slots, &mut count(steps))?,
@@ -1488,8 +1502,9 @@ fn bench_serving(
     };
     println!("Time between tokens of {decoding} decoding slots, in ms:");
     for (name, times) in [
-        ("alone before", &alone),
+        ("alone before", &before),
         ("beside the prompt", &beside),
+        ("alone in between", &between),
         ("alone after", &after),
     ] {
         if times.is_empty() {
@@ -1505,7 +1520,11 @@ fn bench_serving(
             times.len()
         );
     }
-    alone.extend(after);
+    // A short prompt has too few steps in between, but the other slots hardly grow meanwhile.
+    let alone = match between.len() < 100 {
+        true => [before, after].concat(),
+        false => between,
+    };
     let jitter = |q| quantile(&beside, q) / quantile(&alone, q) - 1.0;
     println!(
         "Slowdown: p50 {:+.1}% | p95 {:+.1}% | prompt: {done} tokens in {seconds:.1} s, {:.0} tok/s, {:.1} per step",
