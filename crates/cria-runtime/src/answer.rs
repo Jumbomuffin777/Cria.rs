@@ -3,10 +3,11 @@
 //! Control tokens separate the parts, so text that only looks like a marker stays text. Models write
 //! tool calls in a markup of their own, and they come out of here as JSON.
 
+use crate::chat::CallFormat;
+use crate::tokenizer::TokenDecodeStream;
 use crate::{CriaTokenizer, RuntimeError};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
-use tokenizers::{DecodeOptions, DecodeStream};
 
 /// The next bit of an answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,7 +25,7 @@ pub enum Piece {
 /// Turns tokens into text. One character can span several tokens, and those wait for the rest.
 struct TextStream {
     tokenizer: CriaTokenizer,
-    stream: DecodeStream,
+    stream: TokenDecodeStream,
     held: Vec<u32>,
 }
 
@@ -34,21 +35,15 @@ impl TextStream {
 
     fn new(tokenizer: CriaTokenizer) -> Self {
         Self {
-            stream: Self::open(&tokenizer),
+            stream: tokenizer.decode_stream(),
             tokenizer,
             held: Vec::new(),
         }
     }
 
-    fn open(tokenizer: &CriaTokenizer) -> DecodeStream {
-        let options = DecodeOptions::default().with_skip_special_tokens(true);
-        tokenizer.inner().decode_stream(Vec::new(), options)
-    }
-
     fn push(&mut self, token: u32) -> Result<String, RuntimeError> {
         self.held.push(token);
-        let text = self.stream.step(&[token]);
-        let text = text.map_err(|e| RuntimeError::Model(format!("decoding failed: {e}")))?;
+        let text = self.stream.step(&self.tokenizer, token)?;
         match text {
             Some(text) => {
                 self.held.clear();
@@ -61,8 +56,7 @@ impl TextStream {
 
     /// Text of the waiting tokens, even if a character stays incomplete.
     fn flush(&mut self) -> Result<String, RuntimeError> {
-        self.stream = Self::open(&self.tokenizer);
-        self.tokenizer.decode(&std::mem::take(&mut self.held), true)
+        self.stream.flush(&self.tokenizer, &mut self.held)
     }
 }
 
@@ -71,13 +65,22 @@ type Tools = HashMap<String, Map<String, Value>>;
 
 /// Reads one answer.
 pub struct AnswerReader {
+    format: CallFormat,
     /// `<think>`, `</think>`, `<tool_call>` and `</tool_call>`, as far as the model has them.
     marks: [Option<u32>; 4],
-    /// `<|start|>`, `<|message|>` and `<|eom|>`, if the model has them. Then every part of an answer is a
-    /// message of its own, and a header names its recipient.
-    frames: [Option<u32>; 3],
+    /// `<|start|>`, `<|message|>`, `<|eom|>` and `<|eot|>`, if the model has them. Then every part
+    /// of an answer is a message of its own, and a header names its recipient.
+    frames: [Option<u32>; 4],
+    /// Outer `<tool_calls:opensource>` / `</tool_calls:opensource>` wrapper tokens for Hy4.1 Flash.
+    call_wrappers: [Option<u32>; 2],
+    /// `<arg_key>`, `</arg_key>`, `<arg_value>`, `</arg_value>` tokens for GLM-5.4 and Hy4.1 Flash.
+    arg_tags: [Option<u32>; 4],
+    /// `[ARGS]` separator token for Mistral Tekken (`NemoChonk`).
+    args_mark: Option<u32>,
     tools: Tools,
     text: TextStream,
+    /// Holdback buffer in `Part::Text` for inline call markers (`DeepSeekDsml`).
+    text_pending: String,
     part: Part,
     /// Nothing but line breaks came in this part so far.
     blank: bool,
@@ -86,21 +89,102 @@ pub struct AnswerReader {
 enum Part {
     Reasoning,
     Text,
-    Call(Call),
+    Call(CallParser),
+    Dsml(DsmlCalls),
     /// In front of a message, with the header so far.
     Header(String),
+}
+
+enum CallParser {
+    QwenOrJson(Call),
+    ArgTag(ArgTagCall),
+    Atem(AtemCalls),
+    Mistral(MistralCall),
+}
+
+impl CallParser {
+    fn read(&mut self, text: &str, tools: &Tools, out: &mut Vec<Piece>) {
+        match self {
+            Self::QwenOrJson(call) => call.read(text, tools, out),
+            Self::ArgTag(call) => call.read(text, tools, out),
+            Self::Atem(call) => call.read(text, tools, out),
+            Self::Mistral(call) => call.read(text, out),
+        }
+    }
+
+    fn close(self, out: &mut Vec<Piece>) {
+        match self {
+            Self::QwenOrJson(call) => call.close(out),
+            Self::ArgTag(call) => call.close(out),
+            Self::Atem(call) => call.close(out),
+            Self::Mistral(call) => call.close(out),
+        }
+    }
+
+    fn finish(&mut self, complete: bool, out: &mut Vec<Piece>) {
+        match self {
+            Self::QwenOrJson(call) => {
+                if complete && matches!(call.stage, Stage::Argument) {
+                    std::mem::take(call).close(out);
+                }
+            }
+            Self::ArgTag(call) => call.finish(complete, out),
+            Self::Atem(call) => call.finish(complete, out),
+            Self::Mistral(call) => call.finish(complete, out),
+        }
+    }
 }
 
 impl AnswerReader {
     /// Read the answer to `prompt`, which offers `tools` in the format of OpenAI's chat API.
     pub fn new(tokenizer: &CriaTokenizer, tools: &[Value], prompt: &[u32]) -> Self {
-        // Hy4.1 has the same tags with a suffix.
-        let mark = |text: &str| {
-            let suffixed = || tokenizer.control_token(&text.replace('>', ":opensource>"));
-            tokenizer.control_token(text).or_else(suffixed)
+        let format = tokenizer.reader_format();
+        let marks = match format {
+            CallFormat::ArgTag { opensource: true } => [
+                "<think:opensource>",
+                "</think:opensource>",
+                "<tool_call:opensource>",
+                "</tool_call:opensource>",
+            ]
+            .map(|text| {
+                tokenizer
+                    .control_token(text)
+                    .or_else(|| tokenizer.control_token(&text.replace(":opensource>", ">")))
+            }),
+            CallFormat::MistralTekken => [
+                tokenizer.control_token("[THINK]"),
+                tokenizer.control_token("[/THINK]"),
+                tokenizer.control_token("[TOOL_CALLS]"),
+                None,
+            ],
+            _ => {
+                // Hy4.1 has the same tags with a suffix when tested without a template.
+                let mark = |text: &str| {
+                    let suffixed = || tokenizer.control_token(&text.replace('>', ":opensource>"));
+                    tokenizer.control_token(text).or_else(suffixed)
+                };
+                ["<think>", "</think>", "<tool_call>", "</tool_call>"].map(mark)
+            }
         };
-        let marks = ["<think>", "</think>", "<tool_call>", "</tool_call>"].map(mark);
-        let frames = ["<|start|>", "<|message|>", "<|eom|>"].map(|m| tokenizer.control_token(m));
+        let frames = ["<|start|>", "<|message|>", "<|eom|>", "<|eot|>"]
+            .map(|m| tokenizer.control_token(m));
+        let call_wrappers = match format {
+            CallFormat::ArgTag { opensource: true } => [
+                tokenizer.control_token("<tool_calls:opensource>"),
+                tokenizer.control_token("</tool_calls:opensource>"),
+            ],
+            _ => [None, None],
+        };
+        let arg_tags = match format {
+            CallFormat::ArgTag { opensource } => {
+                ArgTagCall::tag_names(opensource).map(|t| tokenizer.control_token(t))
+            }
+            _ => [None; 4],
+        };
+        let args_mark = match format {
+            CallFormat::MistralTekken => tokenizer.control_token("[ARGS]"),
+            _ => None,
+        };
         let framed = prompt.iter().rev().find(|t| frames.contains(&Some(**t)));
         // A prompt may open the reasoning block already, perhaps with a line break after it.
         let last = prompt.iter().rev().take(3).map(|&t| Some(t));
@@ -115,10 +199,15 @@ impl AnswerReader {
             ))
         };
         Self {
+            format,
             marks,
             frames,
+            call_wrappers,
+            arg_tags,
+            args_mark,
             tools: tools.iter().filter_map(properties).collect(),
             text: TextStream::new(tokenizer.clone()),
+            text_pending: String::new(),
             part: if framed.is_some() && framed.copied() == frames[0] {
                 Part::Header(String::new())
             } else if reasoning {
@@ -127,6 +216,17 @@ impl AnswerReader {
                 Part::Text
             },
             blank: true,
+        }
+    }
+
+    fn new_call(&self) -> CallParser {
+        match self.format {
+            CallFormat::ArgTag { opensource } => CallParser::ArgTag(ArgTagCall::new(opensource)),
+            CallFormat::MuseAtem => CallParser::Atem(AtemCalls::default()),
+            CallFormat::MistralTekken => CallParser::Mistral(MistralCall::default()),
+            CallFormat::QwenXml | CallFormat::ToolCallJson | CallFormat::DeepSeekDsml => {
+                CallParser::QwenOrJson(Call::default())
+            }
         }
     }
 
@@ -139,26 +239,80 @@ impl AnswerReader {
     pub fn push(&mut self, token: u32, out: &mut Vec<Piece>) -> Result<(), RuntimeError> {
         if self.frames.contains(&Some(token)) {
             self.flush(out)?;
-            self.part = match &self.part {
+            let next = match &self.part {
                 Part::Header(header) if self.frames[1] == Some(token) => {
                     // What a model tells itself is its reasoning.
                     let recipient = header.rsplit_once("to=").map(|(_, name)| name.trim());
-                    if recipient == Some("self") {
-                        Part::Reasoning
-                    } else {
-                        Part::Text
+                    match recipient {
+                        Some("self") => Part::Reasoning,
+                        Some("user" | "commentary") | None => Part::Text,
+                        Some(_)
+                            if !self.tools.is_empty() && self.format == CallFormat::MuseAtem =>
+                        {
+                            Part::Call(CallParser::Atem(AtemCalls::default()))
+                        }
+                        Some(_) => Part::Text,
                     }
                 }
                 _ => Part::Header(String::new()),
             };
+            if let Part::Call(call) = std::mem::replace(&mut self.part, next) {
+                call.close(out);
+            }
             self.blank = true;
+            return Ok(());
+        }
+        if !self.tools.is_empty() && self.call_wrappers.contains(&Some(token)) {
+            self.flush(out)?;
+            if let Part::Call(call) = std::mem::replace(&mut self.part, Part::Text) {
+                call.close(out);
+            }
+            self.blank = true;
+            return Ok(());
+        }
+        if matches!(self.part, Part::Call(CallParser::ArgTag(_)))
+            && let Some(idx) = self.arg_tags.iter().position(|&m| m == Some(token))
+        {
+            let rest = self.text.flush()?;
+            if let Part::Call(CallParser::ArgTag(call)) = &mut self.part {
+                if !rest.is_empty() {
+                    call.read(&rest, &self.tools, out);
+                }
+                let tag = ArgTagCall::tag_names(call.opensource)[idx];
+                call.read(tag, &self.tools, out);
+            }
+            return Ok(());
+        }
+        if matches!(self.part, Part::Call(CallParser::Mistral(_)))
+            && self.args_mark == Some(token)
+        {
+            let rest = self.text.flush()?;
+            if let Part::Call(CallParser::Mistral(call)) = &mut self.part {
+                if !rest.is_empty() {
+                    call.read(&rest, out);
+                }
+                call.on_args_marker(out);
+            }
             return Ok(());
         }
         let [think, think_end, call, call_end] = self.marks.map(|m| m == Some(token));
         let next = match self.part {
             Part::Reasoning if think_end => Part::Text,
+            Part::Reasoning
+                if call
+                    && !self.tools.is_empty()
+                    && matches!(
+                        self.format,
+                        CallFormat::ArgTag { .. } | CallFormat::MistralTekken
+                    ) =>
+            {
+                Part::Call(self.new_call())
+            }
             Part::Text if think => Part::Reasoning,
-            Part::Text if call && !self.tools.is_empty() => Part::Call(Call::default()),
+            Part::Text if call && !self.tools.is_empty() => Part::Call(self.new_call()),
+            Part::Call(CallParser::Mistral(_)) if call && !self.tools.is_empty() => {
+                Part::Call(self.new_call())
+            }
             Part::Call(_) if call_end => Part::Text,
             _ => {
                 let text = self.text.push(token)?;
@@ -177,12 +331,10 @@ impl AnswerReader {
     /// The model ended its answer, or it was cut off if `complete` is false.
     pub fn finish(&mut self, complete: bool, out: &mut Vec<Piece>) -> Result<(), RuntimeError> {
         self.flush(out)?;
-        if let Part::Call(call) = &mut self.part
-            && complete
-            && matches!(call.stage, Stage::Argument)
-        {
-            // Only the end marks are missing.
-            std::mem::take(call).close(out);
+        match &mut self.part {
+            Part::Call(call) => call.finish(complete, out),
+            Part::Dsml(dsml) => dsml.finish(complete, out),
+            Part::Reasoning | Part::Text | Part::Header(_) => {}
         }
         Ok(())
     }
@@ -190,27 +342,71 @@ impl AnswerReader {
     fn flush(&mut self, out: &mut Vec<Piece>) -> Result<(), RuntimeError> {
         let rest = self.text.flush()?;
         self.read(&rest, out);
+        if !self.text_pending.is_empty() {
+            let pending = std::mem::take(&mut self.text_pending);
+            emit_text(false, &mut self.blank, &pending, out);
+        }
         Ok(())
     }
 
     fn read(&mut self, text: &str, out: &mut Vec<Piece>) {
         match &mut self.part {
             Part::Call(call) => return call.read(text, &self.tools, out),
+            Part::Dsml(dsml) => {
+                if let Some(after) = dsml.read(text, &self.tools, out) {
+                    self.part = Part::Text;
+                    self.blank = true;
+                    self.read(&after, out);
+                }
+                return;
+            }
             Part::Header(header) => return header.push_str(text),
-            Part::Reasoning | Part::Text => {}
+            Part::Reasoning => return emit_text(true, &mut self.blank, text, out),
+            Part::Text => {}
         }
-        // Line breaks around the markers are layout.
-        let text = match self.blank {
-            true => text.trim_start_matches('\n'),
-            false => text,
-        };
-        if !text.is_empty() {
-            self.blank = false;
-            out.push(match self.part {
-                Part::Reasoning => Piece::Reasoning(text.into()),
-                _ => Piece::Text(text.into()),
-            });
+        if self.format == CallFormat::DeepSeekDsml && !self.tools.is_empty() {
+            self.text_pending.push_str(text);
+            if let Some(pos) = self.text_pending.find(DSML_CALLS_OPEN) {
+                let before = &self.text_pending[..pos];
+                let before = before
+                    .strip_suffix("\r\n\r\n")
+                    .or_else(|| before.strip_suffix("\n\n"))
+                    .unwrap_or(before)
+                    .to_owned();
+                let after = self.text_pending[pos + DSML_CALLS_OPEN.len()..].to_owned();
+                self.text_pending.clear();
+                emit_text(false, &mut self.blank, &before, out);
+                self.part = Part::Dsml(DsmlCalls::default());
+                self.blank = true;
+                self.read(&after, out);
+                return;
+            }
+            let hold = partial(&self.text_pending, "\n\n<｜DSML｜ calls>")
+                .max(partial(&self.text_pending, "\r\n\r\n<｜DSML｜ calls>"))
+                .max(partial(&self.text_pending, DSML_CALLS_OPEN));
+            let safe = self.text_pending.len() - hold;
+            if safe > 0 {
+                let ready: String = self.text_pending.drain(..safe).collect();
+                emit_text(false, &mut self.blank, &ready, out);
+            }
+            return;
         }
+        emit_text(false, &mut self.blank, text, out);
+    }
+}
+
+fn emit_text(reasoning: bool, blank: &mut bool, text: &str, out: &mut Vec<Piece>) {
+    // Line breaks around the markers are layout.
+    let text = match *blank {
+        true => text.trim_start_matches('\n'),
+        false => text,
+    };
+    if !text.is_empty() {
+        *blank = false;
+        out.push(match reasoning {
+            true => Piece::Reasoning(text.into()),
+            false => Piece::Text(text.into()),
+        });
     }
 }
 
@@ -377,6 +573,10 @@ impl Call {
 /// Name and arguments of a call that is written as JSON.
 fn json_call(text: &str) -> Option<(String, String)> {
     let call: Value = serde_json::from_str(text.trim()).ok()?;
+    json_call_value(&call)
+}
+
+fn json_call_value(call: &Value) -> Option<(String, String)> {
     let arguments = match call.get("arguments") {
         Some(Value::String(text)) => text.clone(),
         Some(object @ Value::Object(_)) => object.to_string(),
@@ -384,6 +584,652 @@ fn json_call(text: &str) -> Option<(String, String)> {
         Some(_) => return None,
     };
     Some((call.get("name")?.as_str()?.into(), arguments))
+}
+
+/// Parse an XML attribute `attr="..."` or `attr='...'` from an opening tag header.
+fn xml_attr(header: &str, attr: &str) -> Option<String> {
+    let bytes = header.as_bytes();
+    let mut offset = 0;
+    while let Some(rel) = header[offset..].find(attr) {
+        let pos = offset + rel;
+        let boundary_ok = pos == 0 || bytes[pos - 1].is_ascii_whitespace();
+        let after_name = pos + attr.len();
+        if boundary_ok {
+            let rest = header[after_name..].trim_start();
+            if let Some(rest) = rest.strip_prefix('=') {
+                let rest = rest.trim_start();
+                let mut chars = rest.chars();
+                if let Some(quote @ ('"' | '\'')) = chars.next() {
+                    let body = chars.as_str();
+                    if let Some(end) = body.find(quote) {
+                        return Some(unescape_xml_attr(&body[..end]));
+                    }
+                }
+            }
+        }
+        offset = after_name;
+    }
+    None
+}
+
+fn unescape_xml_attr(value: &str) -> String {
+    value
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
+}
+
+/// Valid JSON trimmed as-is, or JSON-quoted string fallback when malformed.
+fn json_or_quoted(raw: &str) -> String {
+    let trimmed = raw.trim();
+    match serde_json::from_str::<Value>(trimmed) {
+        Ok(_) => trimmed.into(),
+        Err(_) => quoted(raw),
+    }
+}
+
+/// GLM-5.4 and Hy4.1 Flash tool call inside `<tool_call>...</tool_call>`:
+///
+/// ```text
+/// NAME<arg_key>KEY</arg_key><arg_value>VALUE</arg_value>...
+/// ```
+///
+/// Hy4.1 Flash uses `:opensource` on every tag.
+struct ArgTagCall {
+    opensource: bool,
+    rest: String,
+    stage: ArgTagStage,
+    schemas: Map<String, Value>,
+    arguments: usize,
+}
+
+enum ArgTagStage {
+    Name,
+    Key,
+    BeforeValue { key: String },
+    Value { kind: Option<String>, open: bool },
+    BetweenArgs,
+    Done,
+}
+
+impl ArgTagCall {
+    fn new(opensource: bool) -> Self {
+        Self {
+            opensource,
+            rest: String::new(),
+            stage: ArgTagStage::Name,
+            schemas: Map::new(),
+            arguments: 0,
+        }
+    }
+
+    fn tag_names(opensource: bool) -> [&'static str; 4] {
+        match opensource {
+            false => ["<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>"],
+            true => [
+                "<arg_key:opensource>",
+                "</arg_key:opensource>",
+                "<arg_value:opensource>",
+                "</arg_value:opensource>",
+            ],
+        }
+    }
+
+    fn read(&mut self, text: &str, tools: &Tools, out: &mut Vec<Piece>) {
+        self.rest.push_str(text);
+        while self.advance(tools, out) {}
+    }
+
+    fn advance(&mut self, tools: &Tools, out: &mut Vec<Piece>) -> bool {
+        let [key_open, key_close, val_open, val_close] = Self::tag_names(self.opensource);
+        match &mut self.stage {
+            ArgTagStage::Name => {
+                let Some(pos) = self.rest.find(key_open) else {
+                    return false;
+                };
+                let name = self.rest[..pos].trim().to_owned();
+                self.schemas = tools.get(&name).cloned().unwrap_or_default();
+                out.push(Piece::Call(name));
+                out.push(Piece::Arguments("{".into()));
+                self.rest.drain(..pos + key_open.len());
+                self.stage = ArgTagStage::Key;
+            }
+            ArgTagStage::Key => {
+                let Some(pos) = self.rest.find(key_close) else {
+                    return false;
+                };
+                let key = self.rest[..pos].to_owned();
+                self.rest.drain(..pos + key_close.len());
+                self.stage = ArgTagStage::BeforeValue { key };
+            }
+            ArgTagStage::BeforeValue { key } => {
+                let Some(pos) = self.rest.find(val_open) else {
+                    return false;
+                };
+                let key = std::mem::take(key);
+                let comma = if self.arguments > 0 { ", " } else { "" };
+                out.push(Piece::Arguments(format!("{comma}{}: ", quoted(&key))));
+                self.arguments += 1;
+                let kind = self.schemas.get(&key).and_then(schema_type);
+                self.rest.drain(..pos + val_open.len());
+                self.stage = ArgTagStage::Value { kind, open: false };
+            }
+            ArgTagStage::Value { kind, open } => {
+                if let Some(pos) = self.rest.find(val_close) {
+                    let value = &self.rest[..pos];
+                    out.push(Piece::Arguments(match *open {
+                        true => format!("{}\"", escaped(value)),
+                        false => json_value(value, kind.as_deref()),
+                    }));
+                    self.rest.drain(..pos + val_close.len());
+                    self.stage = ArgTagStage::BetweenArgs;
+                    return true;
+                }
+                let held = partial(&self.rest, val_close);
+                let safe = self.rest.len() - held;
+                if kind.as_deref() == Some("string") && safe > 0 {
+                    let quote = if *open { "" } else { "\"" };
+                    let text = escaped(&self.rest[..safe]);
+                    out.push(Piece::Arguments(format!("{quote}{text}")));
+                    *open = true;
+                    self.rest.drain(..safe);
+                }
+                return false;
+            }
+            ArgTagStage::BetweenArgs => {
+                let Some(pos) = self.rest.find(key_open) else {
+                    return false;
+                };
+                self.rest.drain(..pos + key_open.len());
+                self.stage = ArgTagStage::Key;
+            }
+            ArgTagStage::Done => return false,
+        }
+        true
+    }
+
+    fn end(&mut self, out: &mut Vec<Piece>) {
+        out.push(Piece::Arguments("}".into()));
+        out.push(Piece::CallEnd);
+        self.stage = ArgTagStage::Done;
+    }
+
+    fn close(mut self, out: &mut Vec<Piece>) {
+        match &self.stage {
+            ArgTagStage::Done => {}
+            ArgTagStage::BetweenArgs | ArgTagStage::Key | ArgTagStage::BeforeValue { .. } => {
+                self.end(out);
+            }
+            ArgTagStage::Value { kind, open } => {
+                let value = self.rest.as_str();
+                out.push(Piece::Arguments(match *open {
+                    true => format!("{}\"", escaped(value)),
+                    false => json_value(value, kind.as_deref()),
+                }));
+                self.end(out);
+            }
+            ArgTagStage::Name => {
+                let name = self.rest.trim();
+                if let Some((n, args)) = json_call(name) {
+                    out.push(Piece::Call(n));
+                    out.push(Piece::Arguments(args));
+                    out.push(Piece::CallEnd);
+                } else if !name.is_empty() {
+                    out.push(Piece::Call(name.into()));
+                    out.push(Piece::Arguments("{}".into()));
+                    out.push(Piece::CallEnd);
+                } else {
+                    let (open, close) = match self.opensource {
+                        false => ("<tool_call>", "</tool_call>"),
+                        true => ("<tool_call:opensource>", "</tool_call:opensource>"),
+                    };
+                    out.push(Piece::Text(format!("{open}{}{close}", self.rest)));
+                }
+            }
+        }
+    }
+
+    fn finish(&mut self, complete: bool, out: &mut Vec<Piece>) {
+        if complete && matches!(self.stage, ArgTagStage::BetweenArgs) {
+            self.end(out);
+        }
+    }
+}
+
+const DSML_CALLS_OPEN: &str = "<｜DSML｜ calls>";
+const DSML_CALLS_CLOSE: &str = "</｜DSML｜ calls>";
+const DSML_INVOKE_OPEN: &str = "<｜DSML｜ invoke ";
+const DSML_INVOKE_CLOSE: &str = "</｜DSML｜ invoke>";
+const DSML_PARAM_OPEN: &str = "<｜DSML｜ parameter ";
+const DSML_PARAM_CLOSE: &str = "</｜DSML｜ parameter>";
+
+/// DeepSeek-V4.1 Flash `<｜DSML｜ calls>...</｜DSML｜ calls>` block containing one or more invokes.
+#[derive(Default)]
+struct DsmlCalls {
+    rest: String,
+    stage: DsmlStage,
+    schemas: Map<String, Value>,
+    arguments: usize,
+}
+
+#[derive(Default)]
+enum DsmlStage {
+    #[default]
+    BetweenInvokes,
+    BetweenParams,
+    Value { mode: DsmlParamMode, open: bool },
+}
+
+enum DsmlParamMode {
+    String,
+    Json,
+    Schema(Option<String>),
+}
+
+impl DsmlParamMode {
+    fn is_string(&self) -> bool {
+        matches!(self, Self::String)
+            || matches!(self, Self::Schema(Some(kind)) if kind == "string")
+    }
+}
+
+impl DsmlCalls {
+    /// Consume `text`. Returns `Some(trailing_text)` if `</｜DSML｜ calls>` closed the block.
+    fn read(&mut self, text: &str, tools: &Tools, out: &mut Vec<Piece>) -> Option<String> {
+        self.rest.push_str(text);
+        loop {
+            match self.advance(tools, out) {
+                DsmlStep::Continue => {}
+                DsmlStep::Wait => return None,
+                DsmlStep::Closed(after) => return Some(after),
+            }
+        }
+    }
+
+    fn advance(&mut self, tools: &Tools, out: &mut Vec<Piece>) -> DsmlStep {
+        match &mut self.stage {
+            DsmlStage::BetweenInvokes => {
+                let next_invoke = self.rest.find(DSML_INVOKE_OPEN);
+                if let Some(close) = self.rest.find(DSML_CALLS_CLOSE)
+                    && next_invoke.is_none_or(|n| close < n)
+                {
+                    let after = self.rest[close + DSML_CALLS_CLOSE.len()..].to_owned();
+                    self.rest.clear();
+                    return DsmlStep::Closed(after);
+                }
+                let Some(pos) = next_invoke else {
+                    return DsmlStep::Wait;
+                };
+                let after_open = pos + DSML_INVOKE_OPEN.len();
+                let Some(rel_gt) = self.rest[after_open..].find('>') else {
+                    return DsmlStep::Wait;
+                };
+                let header = &self.rest[after_open..after_open + rel_gt];
+                let name = xml_attr(header, "name").unwrap_or_default();
+                self.schemas = tools.get(&name).cloned().unwrap_or_default();
+                self.arguments = 0;
+                out.push(Piece::Call(name));
+                out.push(Piece::Arguments("{".into()));
+                self.rest.drain(..after_open + rel_gt + 1);
+                self.stage = DsmlStage::BetweenParams;
+            }
+            DsmlStage::BetweenParams => {
+                let next_param = self.rest.find(DSML_PARAM_OPEN);
+                if let Some(end) = self.rest.find(DSML_INVOKE_CLOSE)
+                    && next_param.is_none_or(|n| end < n)
+                {
+                    out.push(Piece::Arguments("}".into()));
+                    out.push(Piece::CallEnd);
+                    self.rest.drain(..end + DSML_INVOKE_CLOSE.len());
+                    self.stage = DsmlStage::BetweenInvokes;
+                    return DsmlStep::Continue;
+                }
+                let Some(pos) = next_param else {
+                    return DsmlStep::Wait;
+                };
+                let after_open = pos + DSML_PARAM_OPEN.len();
+                let Some(rel_gt) = self.rest[after_open..].find('>') else {
+                    return DsmlStep::Wait;
+                };
+                let header = &self.rest[after_open..after_open + rel_gt];
+                let key = xml_attr(header, "name").unwrap_or_default();
+                let mode = match xml_attr(header, "string").as_deref() {
+                    Some("true") => DsmlParamMode::String,
+                    Some("false") => DsmlParamMode::Json,
+                    _ => DsmlParamMode::Schema(self.schemas.get(&key).and_then(schema_type)),
+                };
+                let comma = if self.arguments > 0 { ", " } else { "" };
+                out.push(Piece::Arguments(format!("{comma}{}: ", quoted(&key))));
+                self.arguments += 1;
+                self.rest.drain(..after_open + rel_gt + 1);
+                self.stage = DsmlStage::Value { mode, open: false };
+            }
+            DsmlStage::Value { mode, open } => {
+                if let Some(pos) = self.rest.find(DSML_PARAM_CLOSE) {
+                    let raw = &self.rest[..pos];
+                    out.push(Piece::Arguments(if *open {
+                        format!("{}\"", escaped(raw))
+                    } else {
+                        match mode {
+                            DsmlParamMode::String => quoted(raw),
+                            DsmlParamMode::Json => json_or_quoted(raw),
+                            DsmlParamMode::Schema(kind) => json_value(raw, kind.as_deref()),
+                        }
+                    }));
+                    self.rest.drain(..pos + DSML_PARAM_CLOSE.len());
+                    self.stage = DsmlStage::BetweenParams;
+                    return DsmlStep::Continue;
+                }
+                let held = partial(&self.rest, DSML_PARAM_CLOSE);
+                let safe = self.rest.len() - held;
+                if mode.is_string() && safe > 0 {
+                    let quote = if *open { "" } else { "\"" };
+                    let text = escaped(&self.rest[..safe]);
+                    out.push(Piece::Arguments(format!("{quote}{text}")));
+                    *open = true;
+                    self.rest.drain(..safe);
+                }
+                return DsmlStep::Wait;
+            }
+        }
+        DsmlStep::Continue
+    }
+
+    fn finish(&mut self, complete: bool, out: &mut Vec<Piece>) {
+        if complete && matches!(self.stage, DsmlStage::BetweenParams) {
+            out.push(Piece::Arguments("}".into()));
+            out.push(Piece::CallEnd);
+            self.stage = DsmlStage::BetweenInvokes;
+        }
+    }
+}
+
+enum DsmlStep {
+    Continue,
+    Wait,
+    Closed(String),
+}
+
+const ATEM_INVOKE_OPEN: &str = "<atem:invoke ";
+const ATEM_INVOKE_CLOSE: &str = "</atem:invoke>";
+const ATEM_PARAM_OPEN: &str = "<atem:parameter ";
+const ATEM_PARAM_CLOSE: &str = "</atem:parameter>";
+
+/// Muse Glimmer 1.5 `<atem:function_calls>` frame parser.
+#[derive(Default)]
+struct AtemCalls {
+    rest: String,
+    stage: AtemStage,
+    schemas: Map<String, Value>,
+    arguments: usize,
+    saw_call: bool,
+}
+
+#[derive(Default)]
+enum AtemStage {
+    #[default]
+    BetweenInvokes,
+    BetweenParams,
+    Value { kind: Option<String>, open: bool },
+}
+
+impl AtemCalls {
+    fn read(&mut self, text: &str, tools: &Tools, out: &mut Vec<Piece>) {
+        self.rest.push_str(text);
+        while self.advance(tools, out) {}
+    }
+
+    fn advance(&mut self, tools: &Tools, out: &mut Vec<Piece>) -> bool {
+        match &mut self.stage {
+            AtemStage::BetweenInvokes => {
+                let Some(pos) = self.rest.find(ATEM_INVOKE_OPEN) else {
+                    return false;
+                };
+                let after_open = pos + ATEM_INVOKE_OPEN.len();
+                let Some(rel_gt) = self.rest[after_open..].find('>') else {
+                    return false;
+                };
+                let header = &self.rest[after_open..after_open + rel_gt];
+                let name = xml_attr(header, "name").unwrap_or_default();
+                self.saw_call = true;
+                self.schemas = tools.get(&name).cloned().unwrap_or_default();
+                self.arguments = 0;
+                out.push(Piece::Call(name));
+                out.push(Piece::Arguments("{".into()));
+                self.rest.drain(..after_open + rel_gt + 1);
+                self.stage = AtemStage::BetweenParams;
+            }
+            AtemStage::BetweenParams => {
+                let next_param = self.rest.find(ATEM_PARAM_OPEN);
+                if let Some(end) = self.rest.find(ATEM_INVOKE_CLOSE)
+                    && next_param.is_none_or(|n| end < n)
+                {
+                    out.push(Piece::Arguments("}".into()));
+                    out.push(Piece::CallEnd);
+                    self.rest.drain(..end + ATEM_INVOKE_CLOSE.len());
+                    self.stage = AtemStage::BetweenInvokes;
+                    return true;
+                }
+                let Some(pos) = next_param else {
+                    return false;
+                };
+                let after_open = pos + ATEM_PARAM_OPEN.len();
+                let Some(rel_gt) = self.rest[after_open..].find('>') else {
+                    return false;
+                };
+                let header = &self.rest[after_open..after_open + rel_gt];
+                let key = xml_attr(header, "name").unwrap_or_default();
+                let comma = if self.arguments > 0 { ", " } else { "" };
+                out.push(Piece::Arguments(format!("{comma}{}: ", quoted(&key))));
+                self.arguments += 1;
+                let kind = self.schemas.get(&key).and_then(schema_type);
+                self.rest.drain(..after_open + rel_gt + 1);
+                self.stage = AtemStage::Value { kind, open: false };
+            }
+            AtemStage::Value { kind, open } => {
+                if let Some(pos) = self.rest.find(ATEM_PARAM_CLOSE) {
+                    let raw = &self.rest[..pos];
+                    out.push(Piece::Arguments(match *open {
+                        true => format!("{}\"", escaped(raw)),
+                        false => json_value(raw, kind.as_deref()),
+                    }));
+                    self.rest.drain(..pos + ATEM_PARAM_CLOSE.len());
+                    self.stage = AtemStage::BetweenParams;
+                    return true;
+                }
+                let held = partial(&self.rest, ATEM_PARAM_CLOSE);
+                let safe = self.rest.len() - held;
+                if kind.as_deref() == Some("string") && safe > 0 {
+                    let quote = if *open { "" } else { "\"" };
+                    let text = escaped(&self.rest[..safe]);
+                    out.push(Piece::Arguments(format!("{quote}{text}")));
+                    *open = true;
+                    self.rest.drain(..safe);
+                }
+                return false;
+            }
+        }
+        true
+    }
+
+    fn close(mut self, out: &mut Vec<Piece>) {
+        match &self.stage {
+            AtemStage::BetweenInvokes => {
+                if !self.saw_call {
+                    let text = self.rest.trim_start_matches('\n');
+                    if !text.is_empty() {
+                        out.push(Piece::Text(text.into()));
+                    }
+                }
+            }
+            AtemStage::BetweenParams => {
+                out.push(Piece::Arguments("}".into()));
+                out.push(Piece::CallEnd);
+            }
+            AtemStage::Value { kind, open } => {
+                let raw = self.rest.as_str();
+                out.push(Piece::Arguments(match *open {
+                    true => format!("{}\"", escaped(raw)),
+                    false => json_value(raw, kind.as_deref()),
+                }));
+                out.push(Piece::Arguments("}".into()));
+                out.push(Piece::CallEnd);
+            }
+        }
+        self.stage = AtemStage::BetweenInvokes;
+    }
+
+    fn finish(&mut self, complete: bool, out: &mut Vec<Piece>) {
+        if !complete {
+            return;
+        }
+        match self.stage {
+            AtemStage::BetweenParams => {
+                out.push(Piece::Arguments("}".into()));
+                out.push(Piece::CallEnd);
+                self.stage = AtemStage::BetweenInvokes;
+            }
+            AtemStage::BetweenInvokes if !self.saw_call => {
+                let text = self.rest.trim_start_matches('\n');
+                if !text.is_empty() {
+                    out.push(Piece::Text(text.into()));
+                }
+                self.rest.clear();
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Mistral Tekken v15 (`NemoChonk`) `[TOOL_CALLS]NAME[ARGS]{...}` call parser.
+#[derive(Default)]
+struct MistralCall {
+    name: String,
+    stage: MistralStage,
+}
+
+#[derive(Default)]
+enum MistralStage {
+    #[default]
+    Name,
+    Args(JsonObjectTracker),
+}
+
+#[derive(Default)]
+struct JsonObjectTracker {
+    started: bool,
+    depth: usize,
+    in_string: bool,
+    escape: bool,
+    done: bool,
+}
+
+impl MistralCall {
+    fn read(&mut self, text: &str, out: &mut Vec<Piece>) {
+        match &mut self.stage {
+            MistralStage::Name => self.name.push_str(text),
+            MistralStage::Args(tracker) => {
+                if tracker.done || text.is_empty() {
+                    return;
+                }
+                let mut start = if tracker.started { 0 } else { text.len() };
+                let mut end = text.len();
+                for (idx, ch) in text.char_indices() {
+                    if !tracker.started {
+                        if ch.is_whitespace() {
+                            continue;
+                        }
+                        if ch == '{' {
+                            tracker.started = true;
+                            tracker.depth = 1;
+                            start = idx;
+                        }
+                        continue;
+                    }
+                    if tracker.in_string {
+                        if tracker.escape {
+                            tracker.escape = false;
+                        } else if ch == '\\' {
+                            tracker.escape = true;
+                        } else if ch == '"' {
+                            tracker.in_string = false;
+                        }
+                    } else {
+                        match ch {
+                            '"' => tracker.in_string = true,
+                            '{' => tracker.depth += 1,
+                            '}' => {
+                                tracker.depth = tracker.depth.saturating_sub(1);
+                                if tracker.depth == 0 {
+                                    tracker.done = true;
+                                    end = idx + ch.len_utf8();
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if start < end {
+                    out.push(Piece::Arguments(text[start..end].into()));
+                }
+                if tracker.done {
+                    out.push(Piece::CallEnd);
+                }
+            }
+        }
+    }
+
+    fn on_args_marker(&mut self, out: &mut Vec<Piece>) {
+        if matches!(self.stage, MistralStage::Name) {
+            let name = self.name.trim().to_owned();
+            self.name.clear();
+            out.push(Piece::Call(name));
+            self.stage = MistralStage::Args(JsonObjectTracker::default());
+        }
+    }
+
+    fn emit_legacy_or_text(raw: &str, out: &mut Vec<Piece>) {
+        let trimmed = raw.trim();
+        if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(trimmed) {
+            let parsed: Option<Vec<(String, String)>> =
+                items.iter().map(json_call_value).collect();
+            if let Some(calls) = parsed
+                && !calls.is_empty()
+            {
+                for (name, args) in calls {
+                    out.push(Piece::Call(name));
+                    out.push(Piece::Arguments(args));
+                    out.push(Piece::CallEnd);
+                }
+                return;
+            }
+        }
+        if let Some((name, args)) = json_call(trimmed) {
+            out.push(Piece::Call(name));
+            out.push(Piece::Arguments(args));
+            out.push(Piece::CallEnd);
+            return;
+        }
+        if !raw.is_empty() {
+            out.push(Piece::Text(raw.into()));
+        }
+    }
+
+    fn close(self, out: &mut Vec<Piece>) {
+        if let MistralStage::Name = self.stage {
+            Self::emit_legacy_or_text(&self.name, out);
+        }
+    }
+
+    fn finish(&mut self, complete: bool, out: &mut Vec<Piece>) {
+        if complete && let MistralStage::Name = self.stage {
+            let raw = std::mem::take(&mut self.name);
+            Self::emit_legacy_or_text(&raw, out);
+        }
+    }
 }
 
 /// Length of the longest end of `text` that could be the start of `mark`.
@@ -707,5 +1553,249 @@ mod tests {
         reader.push(bytes[0], &mut out).unwrap();
         reader.finish(true, &mut out).unwrap();
         assert_eq!(out, [Piece::Text("\u{FFFD}".into())]);
+    }
+
+    /// Build a byte tokenizer with extra added tokens and an optional chat template.
+    fn with_tokens(extras: &[(&str, bool)], template: Option<&str>) -> CriaTokenizer {
+        let mut file = CriaTokenizer::file();
+        let added = file["added_tokens"].as_array_mut().unwrap();
+        let mut next_id = added.len() + 256;
+        for &(tok, special) in extras {
+            if !added.iter().any(|a| a["content"] == tok) {
+                added.push(json!({
+                    "id": next_id,
+                    "content": tok,
+                    "special": special,
+                    "single_word": false,
+                    "lstrip": false,
+                    "rstrip": false,
+                    "normalized": false,
+                }));
+                next_id += 1;
+            }
+        }
+        let cfg = template.map(|t| json!({ "chat_template": t }).to_string());
+        CriaTokenizer::from_json_str(&file.to_string(), cfg.as_deref()).unwrap()
+    }
+
+    #[test]
+    fn parses_glm54_arg_tag_calls_streaming_and_parallel() {
+        let glm = with_tokens(
+            &[
+                ("<arg_key>", false),
+                ("</arg_key>", false),
+                ("<arg_value>", false),
+                ("</arg_value>", false),
+            ],
+            Some("<tool_call>f<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>"),
+        );
+        let answer = "Plan.</think>Calling.\
+            <tool_call>write<arg_key>path</arg_key><arg_value>a \"b\"\n</arg_value><arg_key>mode</arg_key><arg_value>7</arg_value></tool_call>\
+            <tool_call>write</tool_call>";
+        let mut expected = vec![
+            Piece::Reasoning("Plan.".into()),
+            Piece::Text("Calling.".into()),
+        ];
+        expected.extend(call("write", r#"{"path": "a \"b\"\n", "mode": 7}"#));
+        expected.extend(call("write", "{}"));
+        assert_eq!(read(&glm, "<think>", answer, true), expected);
+
+        // GLM allows <tool_call> to close <think> even if </think> is omitted.
+        let implicit = "Plan.<tool_call>write<arg_key>path</arg_key><arg_value>x</arg_value></tool_call>";
+        let mut expected = vec![Piece::Reasoning("Plan.".into())];
+        expected.extend(call("write", r#"{"path": "x"}"#));
+        assert_eq!(read(&glm, "<think>", implicit, true), expected);
+
+        // String values stream incrementally and hold back partial closing tags.
+        let mut reader = AnswerReader::new(&glm, &tools(), &[]);
+        let mut out = Vec::new();
+        for tok in glm.encode("<tool_call>write<arg_key>path</arg_key><arg_value>hel").unwrap() {
+            reader.push(tok, &mut out).unwrap();
+        }
+        assert_eq!(out.last(), Some(&Piece::Arguments("l".into())));
+
+        // Incomplete calls cut off mid-value never emit CallEnd.
+        let cut = "<tool_call>write<arg_key>path</arg_key><arg_value>abc";
+        assert_eq!(
+            read(&glm, "", cut, false),
+            [Piece::Call("write".into()), Piece::Arguments("{\"path\": \"abc".into())]
+        );
+    }
+
+    #[test]
+    fn parses_hy41_opensource_calls_and_strips_wrapper() {
+        let hy4 = with_tokens(
+            &[
+                ("<think:opensource>", false),
+                ("</think:opensource>", false),
+                ("<tool_calls:opensource>", false),
+                ("</tool_calls:opensource>", false),
+                ("<tool_call:opensource>", false),
+                ("</tool_call:opensource>", false),
+                ("<arg_key:opensource>", false),
+                ("</arg_key:opensource>", false),
+                ("<arg_value:opensource>", false),
+                ("</arg_value:opensource>", false),
+            ],
+            Some("{% set HYTK = ':opensource' %}<arg_key{}>"),
+        );
+        let answer = "Think.</think:opensource>Doing it.\
+            <tool_calls:opensource>\
+            <tool_call:opensource>write<arg_key:opensource>path</arg_key:opensource><arg_value:opensource>hi </arg_value:opensource><arg_key:opensource>force</arg_key:opensource><arg_value:opensource>true</arg_value:opensource></tool_call:opensource>\
+            <tool_call:opensource>write</tool_call:opensource>\
+            </tool_calls:opensource>";
+        let mut expected = vec![
+            Piece::Reasoning("Think.".into()),
+            Piece::Text("Doing it.".into()),
+        ];
+        expected.extend(call("write", r#"{"path": "hi ", "force": true}"#));
+        expected.extend(call("write", "{}"));
+        assert_eq!(read(&hy4, "<think:opensource>", answer, true), expected);
+
+        // Incomplete Hy4.1 call never closes.
+        let cut = "<tool_calls:opensource><tool_call:opensource>write<arg_key:opensource>path</arg_key:opensource><arg_value:opensource>part";
+        assert_eq!(
+            read(&hy4, "", cut, false),
+            [Piece::Call("write".into()), Piece::Arguments("{\"path\": \"part".into())]
+        );
+    }
+
+    #[test]
+    fn parses_deepseek_v41_dsml_calls_streaming_and_parallel() {
+        let ds = with_tokens(&[("｜DSML｜", false)], Some("{% set DSML = '｜DSML｜' %}"));
+        let answer = "Need <｜DSML｜ calls> in thought.</think>Let me look.\n\n<｜DSML｜ calls>\n\
+            <｜DSML｜ invoke name=\"write\">\n\
+            <｜DSML｜ parameter name=\"path\" string=\"true\">  line1\nline2  </｜DSML｜ parameter>\n\
+            <｜DSML｜ parameter name=\"mode\" string=\"false\">7</｜DSML｜ parameter>\n\
+            <｜DSML｜ parameter name=\"tags\" string=\"false\">[\"a\", \"b\"]</｜DSML｜ parameter>\n\
+            </｜DSML｜ invoke>\n\
+            <｜DSML｜ invoke name=\"write\">\n\n\
+            </｜DSML｜ invoke>\n\
+            </｜DSML｜ calls>";
+        let mut expected = vec![
+            Piece::Reasoning("Need <｜DSML｜ calls> in thought.".into()),
+            Piece::Text("Let me look.".into()),
+        ];
+        expected.extend(call(
+            "write",
+            r#"{"path": "  line1\nline2  ", "mode": 7, "tags": ["a", "b"]}"#,
+        ));
+        expected.extend(call("write", "{}"));
+        assert_eq!(read(&ds, "<think>", answer, true), expected);
+
+        // Streaming string="true" arrives incrementally and holds back partial closing tag.
+        let mut reader = AnswerReader::new(&ds, &tools(), &[]);
+        let mut out = Vec::new();
+        let prefix = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"write\">\n<｜DSML｜ parameter name=\"path\" string=\"true\">hello";
+        for tok in ds.encode(prefix).unwrap() {
+            reader.push(tok, &mut out).unwrap();
+        }
+        assert_eq!(out.last(), Some(&Piece::Arguments("o".into())));
+        out.clear();
+        for tok in ds.encode("</｜DSML｜ para").unwrap() {
+            reader.push(tok, &mut out).unwrap();
+        }
+        assert_eq!(out, []);
+        for tok in ds.encode("graph>").unwrap() {
+            reader.push(tok, &mut out).unwrap();
+        }
+        assert_eq!(out[0], Piece::Arguments("</｜DSML｜ parag".into()));
+
+        // Without tools, DSML stays plain text.
+        let mut reader = AnswerReader::new(&ds, &[], &[]);
+        let mut out = Vec::new();
+        for tok in ds.encode("Show <｜DSML｜ calls>").unwrap() {
+            reader.push(tok, &mut out).unwrap();
+        }
+        reader.finish(true, &mut out).unwrap();
+        let text: String = out
+            .into_iter()
+            .map(|p| match p {
+                Piece::Text(t) => t,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(text, "Show <｜DSML｜ calls>");
+
+        // Incomplete DSML invoke is not closed.
+        let cut = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"write\">\n<｜DSML｜ parameter name=\"path\" string=\"true\">abc";
+        assert_eq!(
+            read(&ds, "", cut, false),
+            [Piece::Call("write".into()), Piece::Arguments("{\"path\": \"abc".into())]
+        );
+    }
+
+    #[test]
+    fn parses_muse_glimmer_atem_calls_across_frames() {
+        let muse = with_tokens(
+            &[
+                ("<|start|>", true),
+                ("<|message|>", true),
+                ("<|eom|>", true),
+                ("<|eot|>", true),
+            ],
+            Some("<atem:function_calls>"),
+        );
+        let prompt = "<|start|>user<|message|>go<|eot|><|start|>assistant";
+        let answer = " to=self<|message|>Plan it.<|eom|>\
+            <|start|>assistant to=commentary<|message|>Running two calls.<|eom|>\
+            <|start|>assistant to=write<|message|><atem:function_calls>\n\
+            <atem:invoke name=\"write\">\n\
+            <atem:parameter name=\"path\">  keep spaces \n</atem:parameter>\n\
+            <atem:parameter name=\"mode\">42</atem:parameter>\n\
+            <atem:parameter name=\"tags\">[\"x\", \"y\"]</atem:parameter>\n\
+            </atem:invoke>\n\
+            </atem:function_calls><|eom|>\
+            <|start|>assistant to=tool<|message|><atem:function_calls>\n\
+            <atem:invoke name=\"a&amp;b\">\n\
+            <atem:parameter name=\"k&quot;1\">v</atem:parameter>\n\
+            </atem:invoke>\n\
+            </atem:function_calls><|eot|>";
+        let mut expected = vec![
+            Piece::Reasoning("Plan it.".into()),
+            Piece::Text("Running two calls.".into()),
+        ];
+        expected.extend(call(
+            "write",
+            r#"{"path": "  keep spaces \n", "mode": 42, "tags": ["x", "y"]}"#,
+        ));
+        expected.extend(call("a&b", r#"{"k\"1": "v"}"#));
+        assert_eq!(read(&muse, prompt, answer, true), expected);
+
+        // Incomplete Muse ATEM call is not closed when cut off.
+        let cut = " to=write<|message|><atem:function_calls>\n<atem:invoke name=\"write\">\n<atem:parameter name=\"path\">abc";
+        assert_eq!(
+            read(&muse, prompt, cut, false),
+            [Piece::Call("write".into()), Piece::Arguments("{\"path\": \"abc".into())]
+        );
+    }
+
+    #[test]
+    fn parses_nemochonk_tekken_thinking_and_parallel_calls() {
+        let tekken =
+            CriaTokenizer::from_tekken_str(&crate::tekken::tests::synthetic_tekken_json()).unwrap();
+        let prompt = "<s>[INST]hi[/INST]";
+        let answer = "[THINK]Checking.[/THINK]Sure.\
+            [TOOL_CALLS]write[ARGS]{\"path\": \"a } \\\"b\\\"\", \"mode\": 7}\
+            [TOOL_CALLS]write[ARGS]{}";
+        let mut expected = vec![
+            Piece::Reasoning("Checking.".into()),
+            Piece::Text("Sure.".into()),
+        ];
+        expected.extend(call("write", r#"{"path": "a } \"b\"", "mode": 7}"#));
+        expected.extend(call("write", "{}"));
+        assert_eq!(read(&tekken, prompt, answer, true), expected);
+
+        // Streaming JSON arguments arrive incrementally before closing brace.
+        let mut reader = AnswerReader::new(&tekken, &tools(), &tekken.encode(prompt).unwrap());
+        let mut out = Vec::new();
+        for tok in tekken.encode("[TOOL_CALLS]write[ARGS]{\"path\": \"hi").unwrap() {
+            reader.push(tok, &mut out).unwrap();
+        }
+        assert!(matches!(out.first(), Some(Piece::Call(n)) if n == "write"));
+        assert!(!out.contains(&Piece::CallEnd));
+        // Even on finish(true), unclosed JSON must NOT emit CallEnd.
+        reader.finish(true, &mut out).unwrap();
+        assert!(!out.contains(&Piece::CallEnd));
     }
 }

@@ -444,13 +444,16 @@ fn main() -> Result<()> {
             if !no_copy_tokenizer && input.is_dir() {
                 // Qwen4 keeps the Hugging Face tokenizer files in a subdirectory.
                 let compat = input.join("tokenizer-compat");
-                let tokenizer_dir = if input.join("tokenizer.json").exists() {
+                let tokenizer_dir = if input.join("tokenizer.json").exists()
+                    || input.join("tekken.json").exists()
+                {
                     &input
                 } else {
                     &compat
                 };
                 for (dir, fname) in [
                     (tokenizer_dir, "tokenizer.json"),
+                    (tokenizer_dir, "tekken.json"),
                     (tokenizer_dir, "tokenizer_config.json"),
                     (tokenizer_dir, "chat_template.jinja"),
                     (&input, "generation_config.json"),
@@ -668,7 +671,9 @@ fn main() -> Result<()> {
                     let cfg = tp.parent().map(|d| d.join("tokenizer_config.json"));
                     Some(CriaTokenizer::from_files(tp, cfg.as_deref())?)
                 }
-            } else if bundle.join("tokenizer.json").exists() {
+            } else if bundle.join("tokenizer.json").exists()
+                || bundle.join("tekken.json").exists()
+            {
                 Some(CriaTokenizer::from_dir(&bundle)?)
             } else {
                 None

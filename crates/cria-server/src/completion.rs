@@ -183,7 +183,7 @@ impl Server {
                 tokens: s.tokenizer.call_start(&s.model, name)?,
                 after: reader
                     .is_reasoning()
-                    .then(|| s.tokenizer.control_token("</think>"))
+                    .then(|| s.tokenizer.think_end_token())
                     .flatten(),
             },
         };

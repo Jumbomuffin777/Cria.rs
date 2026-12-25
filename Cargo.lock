@@ -1004,6 +1004,7 @@ dependencies = [
 name = "cria-runtime"
 version = "0.5.0"
 dependencies = [
+ "base64 0.22.1",
  "bytemuck",
  "cria-kernels",
  "cria-ocp",
@@ -1012,6 +1013,7 @@ dependencies = [
  "cubecl",
  "cubecl-environment",
  "cudarc",
+ "fancy-regex",
  "half",
  "minijinja",
  "minijinja-contrib",

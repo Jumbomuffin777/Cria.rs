@@ -11,6 +11,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+base64 = { workspace = true }
 bytemuck = { workspace = true }
 cria-planner = { workspace = true }
 cria-kernels = { workspace = true }
@@ -19,6 +20,7 @@ cria-recipes = { workspace = true }
 cudarc = { workspace = true }
 cubecl = { workspace = true, features = ["std", "stdlib"] }
 cubecl-environment = { workspace = true }
+fancy-regex = { workspace = true }
 half = { workspace = true }
 minijinja = { workspace = true }
 minijinja-contrib = { workspace = true }

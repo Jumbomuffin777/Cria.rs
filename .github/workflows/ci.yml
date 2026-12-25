@@ -35,7 +35,9 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/reference"
           "$RUNNER_TEMP/reference/bin/pip" install -q -r tools/requirements-reference.txt
           "$RUNNER_TEMP/reference/bin/python" tools/tiny_reference.py "$RUNNER_TEMP/tiny"
-          "$RUNNER_TEMP/reference/bin/python" tools/chat_reference.py "$RUNNER_TEMP/chats"
+          python3 -m venv "$RUNNER_TEMP/chat"
+          "$RUNNER_TEMP/chat/bin/pip" install -q -r tools/requirements-chat.txt
+          "$RUNNER_TEMP/chat/bin/python" tools/chat_reference.py "$RUNNER_TEMP/chats"
           # The code of these models is not in a release yet.
           "$RUNNER_TEMP/reference/bin/pip" install -q -r tools/requirements-hy4.txt
           "$RUNNER_TEMP/reference/bin/python" tools/tiny_reference.py "$RUNNER_TEMP/tiny" hy_v4_flash
