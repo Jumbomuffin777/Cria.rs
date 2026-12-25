@@ -4,6 +4,7 @@
 //! (such as `cria-cli`) select concrete runtimes (`cuda`, `vulkan`, `hip`, `metal-native`, `cpu`).
 
 pub mod batch;
+pub mod blocks;
 pub mod collective;
 pub mod cpu_simd;
 pub mod launch;

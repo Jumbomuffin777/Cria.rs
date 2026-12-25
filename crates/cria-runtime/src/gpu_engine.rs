@@ -280,7 +280,7 @@ struct GpuLayerWeights {
 }
 
 /// What the pools of all streams of a device hold.
-fn device_memory(client: &Client) -> DeviceMemory {
+pub(crate) fn device_memory(client: &Client) -> DeviceMemory {
     let usage = client.memory_report(cubecl::MemoryScope::Device).usage();
     DeviceMemory {
         used: usage.bytes_in_use,
@@ -322,7 +322,7 @@ pub struct GpuEngine {
 
 /// Gives free device memory back when it is dropped. Otherwise it would stay in CubeCL's pools, where
 /// other programs and the next plan cannot see it.
-struct Cleanup(Client);
+pub(crate) struct Cleanup(pub(crate) Client);
 
 impl Drop for Cleanup {
     fn drop(&mut self) {

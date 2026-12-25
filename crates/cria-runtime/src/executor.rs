@@ -34,6 +34,39 @@ pub struct Limits {
     pub recurrent: bool,
 }
 
+impl Limits {
+    /// Whether a step can run these segments.
+    pub fn check(&self, segments: &[Segment<'_>]) -> Result<(), RuntimeError> {
+        let fail = |why: &str| Err(RuntimeError::Model(why.into()));
+        let mut used = vec![false; self.slots];
+        if segments.is_empty() || segments.len() > self.slots {
+            return fail("a step needs one segment per active slot");
+        }
+        for s in segments {
+            if s.slot >= used.len() || std::mem::replace(&mut used[s.slot], true) {
+                return fail("a slot can only have one segment per step");
+            }
+            if s.tokens.is_empty() || s.pos + s.tokens.len() > self.context {
+                return fail("segment outside the context");
+            }
+            if s.certain == 0
+                || s.certain > s.tokens.len()
+                || s.tokens.len() - s.certain > self.drafts
+                || s.replay > self.drafts
+            {
+                return fail("invalid draft counts");
+            }
+            if s.tokens.iter().any(|&t| t as usize >= self.vocab) {
+                return fail("token outside vocabulary");
+            }
+        }
+        if segments.iter().map(|s| s.tokens.len()).sum::<usize>() > self.rows {
+            return fail("too many tokens for one step");
+        }
+        Ok(())
+    }
+}
+
 /// Result of a row that was asked for one.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Output {

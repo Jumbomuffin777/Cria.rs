@@ -34,4 +34,5 @@ tokenizers = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+safetensors = { workspace = true }
 tempfile = { workspace = true }

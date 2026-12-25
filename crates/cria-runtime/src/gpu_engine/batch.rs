@@ -301,17 +301,6 @@ pub(super) fn mixer(m: &Hyper, down: Matrix) -> Result<Mixer, RuntimeError> {
     })
 }
 
-/// Whether CubeCL's profiler times every launch. It cannot do that while recording.
-fn launches_are_timed() -> bool {
-    use cubecl::config::profiling::ProfilingLogLevel;
-    use cubecl::config::{CubeClRuntimeConfig, RuntimeConfig};
-    let config = CubeClRuntimeConfig::get();
-    !matches!(
-        config.profiling.logger.level,
-        ProfilingLogLevel::Disabled | ProfilingLogLevel::Minimal
-    )
-}
-
 impl GpuEngine {
     /// Whether [`GpuEngine::batch`] supports this model and placement.
     pub fn supports_batching(&self) -> bool {
@@ -562,7 +551,7 @@ impl BatchEngine {
         let engine = Self {
             tuned: Tuned::default(),
             graphs: Graphs {
-                enabled: config.capture && !launches_are_timed(),
+                enabled: config.capture && !crate::recording::launches_are_timed(),
                 ..Graphs::default()
             },
             step: Step {
@@ -713,37 +702,6 @@ impl BatchEngine {
             .write(&target, Bytes::from_bytes_vec(bytes.to_vec()));
     }
 
-    fn check(&self, segments: &[Segment<'_>]) -> Result<(), RuntimeError> {
-        let fail = |why: &str| Err(RuntimeError::Model(why.into()));
-        let mut used = vec![false; self.config.slots];
-        if segments.is_empty() || segments.len() > self.config.slots {
-            return fail("a step needs one segment per active slot");
-        }
-        for s in segments {
-            if s.slot >= used.len() || std::mem::replace(&mut used[s.slot], true) {
-                return fail("a slot can only have one segment per step");
-            }
-            if s.tokens.is_empty() || s.pos + s.tokens.len() > self.config.context {
-                return fail("segment outside the context");
-            }
-            if s.certain == 0
-                || s.certain > s.tokens.len()
-                || s.tokens.len() - s.certain > self.config.drafts
-                || s.replay > self.config.drafts
-            {
-                return fail("invalid draft counts");
-            }
-            let vocab = self.model.dimensions.vocab_size;
-            if s.tokens.iter().any(|&t| t as usize >= vocab) {
-                return fail("token outside vocabulary");
-            }
-        }
-        if segments.iter().map(|s| s.tokens.len()).sum::<usize>() > self.config.rows {
-            return fail("too many tokens for one step");
-        }
-        Ok(())
-    }
-
     /// Write the step description and all host inputs. Returns the capacities to dispatch, and for
     /// every output whether its best token is enough.
     fn prepare(&mut self, segments: &[Segment<'_>]) -> Result<(Shape, Vec<bool>), RuntimeError> {
@@ -857,7 +815,7 @@ impl BatchEngine {
 
     /// Run one step. Returns the outputs of every requested row in segment order.
     pub fn step(&mut self, segments: &[Segment<'_>]) -> Result<Vec<Output>, RuntimeError> {
-        self.check(segments)?;
+        crate::Executor::limits(self).check(segments)?;
         let start = Instant::now();
         let (shape, greedy) = self.prepare(segments)?;
         self.times.inputs += start.elapsed().as_secs_f64();

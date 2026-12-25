@@ -167,7 +167,7 @@ fn block_scale(scales: &[u32], block: u32, expert: u32, count: u32, #[comptime] 
 /// Values of all sixteen codes. Neighboring entries lie in different memory banks, so the lanes of
 /// a plane can look up any mix of codes at once. That is cheaper than assembling each float.
 #[cube]
-fn code_table() -> Shared<[f32]> {
+pub(crate) fn code_table() -> Shared<[f32]> {
     let mut table = Shared::<[f32]>::new_slice(16usize);
     if UNIT_POS < 16u32 {
         table[UNIT_POS as usize] = e2m1_nibble_to_f32_cube(UNIT_POS);
@@ -178,7 +178,7 @@ fn code_table() -> Shared<[f32]> {
 
 /// Decode the low four codes in `bits` into `w`, starting at `at`.
 #[cube]
-fn decode_four(
+pub(crate) fn decode_four(
     table: &Shared<[f32]>,
     w: &mut Array<f32>,
     #[comptime] at: usize,
@@ -194,7 +194,7 @@ fn decode_four(
 
 /// Add four neighboring weights times activations to a running sum.
 #[cube]
-fn add_four(sum: f32, w: &Array<f32>, #[comptime] at: usize, v: Vector<f32, Const<4>>) -> f32 {
+pub(crate) fn add_four(sum: f32, w: &Array<f32>, #[comptime] at: usize, v: Vector<f32, Const<4>>) -> f32 {
     let mut sum = sum;
     sum += w[at] * v.extract(0usize);
     sum += w[at + 1] * v.extract(1usize);

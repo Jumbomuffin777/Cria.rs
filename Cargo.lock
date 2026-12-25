@@ -1018,6 +1018,7 @@ dependencies = [
  "pollster",
  "rayon",
  "rusqlite",
+ "safetensors",
  "serde",
  "serde_json",
  "sysinfo 0.40.5",

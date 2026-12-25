@@ -192,6 +192,9 @@ impl Decoder {
         if self.layers.is_empty() || !layers.is_multiple_of(self.layers.len()) {
             return invalid("decoder.layers must divide the number of layers");
         }
+        if self.input_norm.is_some_and(|n| n.weight) {
+            return invalid("the norm of the embeddings cannot have weights");
+        }
         for names in &self.layers {
             let mut parts = Vec::new();
             for name in names {
