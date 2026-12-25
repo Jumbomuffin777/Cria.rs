@@ -4,10 +4,13 @@
 //! - [`QuantRecipe`]: top-down per-tensor mixed-precision OCP Microscaling rules.
 //! - [`HardwareRecipe`]: backend, compute capabilities, tiles, multi-GPU policy, and host tiers.
 
+pub mod arch;
+pub mod decoder;
 pub mod hardware;
 pub mod model;
 pub mod quant;
 
+pub use decoder::*;
 pub use hardware::*;
 pub use model::*;
 pub use quant::*;
@@ -126,6 +129,38 @@ mod tests {
             }
         }
         assert!(count >= 5, "expected at least 5 built-in hardware recipes");
+    }
+
+    #[test]
+    fn families_are_found_by_configuration_and_recipe() {
+        for (kind, family) in [
+            ("qwen3_moe", "qwen3_moe"),
+            ("qwen4_moe", "qwen4_moe"),
+        ] {
+            let found = arch::detect(&serde_json::json!({ "model_type": kind })).unwrap();
+            assert!(found.families().contains(&family), "{kind}");
+        }
+        assert!(arch::detect(&serde_json::json!({ "model_type": "gpt2" })).is_none());
+        assert!(arch::detect(&serde_json::json!({})).is_none());
+        for file in std::fs::read_dir(recipes_root().join("models")).unwrap() {
+            let model = ModelRecipe::from_file(file.unwrap().path()).unwrap();
+            let family = arch::of(&model);
+            assert!(family.families().contains(&model.meta.family.as_str()));
+        }
+    }
+
+    #[test]
+    fn qwen4_configuration_finds_the_built_in_recipe() {
+        let text = serde_json::json!({
+            "vocab_size": 248320, "hidden_size": 2048, "num_hidden_layers": 40
+        });
+        let mut config = serde_json::json!({ "model_type": "qwen4_moe", "text_config": text });
+        let family = arch::detect(&config).unwrap();
+        let recipe = family.recipe(&config).unwrap();
+        assert_eq!(recipe.meta.id, "qwen4-35b-a3b");
+        assert_eq!(recipe.engine(), Engine::Qwen4);
+        config["text_config"]["num_hidden_layers"] = 41.into();
+        assert!(family.recipe(&config).is_err());
     }
 
     #[test]

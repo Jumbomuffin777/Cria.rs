@@ -1,6 +1,6 @@
 //! Model graph recipe schema (`schema_version = 1`).
 
-use crate::{RecipeError, SCHEMA_VERSION};
+use crate::{Decoder, RecipeError, SCHEMA_VERSION};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -15,7 +15,12 @@ pub struct ModelRecipe {
     pub dimensions: ModelDimensions,
     #[serde(default)]
     pub residual: ResidualConfig,
+    /// Layers of the Qwen families. Empty when there is a `decoder`.
+    #[serde(default)]
     pub layer_pattern: LayerPattern,
+    /// Layers of all other families.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decoder: Option<Decoder>,
     #[serde(default)]
     pub linear_attention: Option<LinearAttentionConfig>,
     #[serde(default)]
@@ -105,7 +110,7 @@ pub enum LayerKind {
     DeltaNetMoe,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LayerPattern {
     pub repeat: Vec<LayerKind>,
 }
@@ -314,7 +319,46 @@ impl LogicalTensorSpec {
     }
 }
 
+/// What runs a model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Engine {
+    /// Standard decoders, one token after another.
+    Sequential,
+    /// Batched steps with the hybrid layers of Qwen4.
+    Qwen4,
+    /// Batched steps over the blocks of a [`Decoder`].
+    Blocks,
+}
+
 impl ModelRecipe {
+    pub fn engine(&self) -> Engine {
+        match (&self.decoder, &self.qwen4) {
+            (Some(_), _) => Engine::Blocks,
+            (None, Some(_)) => Engine::Qwen4,
+            (None, None) => Engine::Sequential,
+        }
+    }
+
+    /// A model whose layers are described by `decoder` alone.
+    pub fn from_blocks(meta: ModelMeta, dimensions: ModelDimensions, decoder: Decoder) -> Self {
+        Self {
+            qwen4: None,
+            schema_version: SCHEMA_VERSION,
+            meta,
+            dimensions,
+            residual: ResidualConfig::default(),
+            layer_pattern: LayerPattern::default(),
+            decoder: Some(decoder),
+            linear_attention: None,
+            attention: None,
+            moe: None,
+            ple: PleConfig::default(),
+            mtp: MtpConfig::default(),
+            tensor_map: BTreeMap::new(),
+            chat: None,
+        }
+    }
+
     /// Both planning and dispatch must agree on the layout and placement of contiguous KV.
     pub fn uses_device_kv(&self) -> bool {
         self.residual.kind == ResidualKind::Standard
@@ -378,6 +422,21 @@ impl ModelRecipe {
                 "dimensions.vocab_size must be > 0".into(),
             ));
         }
+        if let Some(decoder) = &self.decoder {
+            if !self.layer_pattern.repeat.is_empty()
+                || self.linear_attention.is_some()
+                || self.attention.is_some()
+                || self.moe.is_some()
+                || self.ple.enabled
+                || self.qwen4.is_some()
+            {
+                return Err(RecipeError::Validation(
+                    "a [decoder] section describes all layers, so no other section can".into(),
+                ));
+            }
+            decoder.validate(self.dimensions.num_layers)?;
+            return crate::arch::of(self).validate(self);
+        }
         if self.layer_pattern.repeat.is_empty() {
             return Err(RecipeError::Validation(
                 "layer_pattern.repeat must not be empty".into(),
@@ -430,36 +489,6 @@ impl ModelRecipe {
                 ));
             }
         }
-        if let Some(q) = &self.qwen4
-            && (q.ple_kernel == 0
-                || q.ple_shards == 0
-                || q.ple_heads_per_order == 0
-                || q.indexer_dim == 0
-                || q.indexer_heads == 0
-                || self.attention.as_ref().is_none_or(|a| {
-                    a.kind != AttentionKind::Qsa
-                        || a.indexer_block_size != Some(crate::QSA_GROUP)
-                        || a.top_k_blocks.unwrap_or(0) == 0
-                        || a.head_dim / 2 != q.indexer_dim
-                        || (a.head_dim as f64 * a.partial_rotary_factor) as usize > q.indexer_dim
-                })
-                || self.residual.kind != ResidualKind::GatedMultiBranch
-                || self.linear_attention.is_none()
-                || self
-                    .moe
-                    .as_ref()
-                    .is_none_or(|m| m.num_shared_experts != 1 || !m.norm_topk_prob)
-                || self.ple.ngram_orders != [2, 3]
-                || !self.ple.table_entries.is_multiple_of(q.ple_shards)
-                || !self
-                    .ple
-                    .embed_dim
-                    .is_multiple_of(q.ple_heads_per_order * self.ple.ngram_orders.len()))
-        {
-            return Err(RecipeError::Validation(
-                "invalid Qwen4 shard or head dimensions".into(),
-            ));
-        }
         if let Some(a) = &self.attention
             && (!(0.0..=1.0).contains(&a.partial_rotary_factor)
                 || a.partial_rotary_factor == 0.0
@@ -484,7 +513,7 @@ impl ModelRecipe {
                 ));
             }
         }
-        Ok(())
+        crate::arch::of(self).validate(self)
     }
 
     /// Resolve a tensor name from `[tensor_map]` or fall back to the canonical pattern.
@@ -510,542 +539,8 @@ impl ModelRecipe {
         pat
     }
 
-    /// Emit every canonical tensor specification described by this model graph.
+    /// Every weight of the text model, under its name in a bundle.
     pub fn expected_tensor_specs(&self) -> Vec<LogicalTensorSpec> {
-        let mut specs = Vec::new();
-        let h = self.dimensions.hidden_size;
-        let v = self.dimensions.vocab_size;
-
-        specs.push(LogicalTensorSpec {
-            name: self.tensor_name("embed", "model.embed_tokens.weight", None, None),
-            shape: vec![v, h],
-            category: TensorCategory::Embedding,
-            layer: None,
-            expert: None,
-        });
-
-        for layer in 0..self.dimensions.num_layers {
-            let kind = self.layer_pattern.kind_at(layer);
-
-            // Input & post-attention RMSNorms
-            specs.push(LogicalTensorSpec {
-                name: self.tensor_name(
-                    "input_norm",
-                    "model.layers.{layer}.input_layernorm.weight",
-                    Some(layer),
-                    None,
-                ),
-                shape: vec![h],
-                category: TensorCategory::Norm,
-                layer: Some(layer),
-                expert: None,
-            });
-            specs.push(LogicalTensorSpec {
-                name: self.tensor_name(
-                    "post_attn_norm",
-                    "model.layers.{layer}.post_attention_layernorm.weight",
-                    Some(layer),
-                    None,
-                ),
-                shape: vec![h],
-                category: TensorCategory::Norm,
-                layer: Some(layer),
-                expert: None,
-            });
-
-            // 4-branch gated residual (HyperConnections)
-            if self.residual.kind == ResidualKind::GatedMultiBranch {
-                let b = self.residual.branches;
-                let r = self.residual.bottleneck_rank;
-                specs.push(LogicalTensorSpec {
-                    name: format!("model.layers.{layer}.gated_residual.proj_down.weight"),
-                    shape: vec![r, b * h],
-                    category: TensorCategory::Residual,
-                    layer: Some(layer),
-                    expert: None,
-                });
-                specs.push(LogicalTensorSpec {
-                    name: format!("model.layers.{layer}.gated_residual.proj_up.weight"),
-                    shape: vec![b * b, r],
-                    category: TensorCategory::Residual,
-                    layer: Some(layer),
-                    expert: None,
-                });
-                specs.push(LogicalTensorSpec {
-                    name: format!("model.layers.{layer}.gated_residual.branch_norm.weight"),
-                    shape: vec![h],
-                    category: TensorCategory::Residual,
-                    layer: Some(layer),
-                    expert: None,
-                });
-            }
-
-            // Token-mixing sublayer
-            match kind {
-                LayerKind::DeltaNetMoe => {
-                    let lin = self.linear_attention.as_ref().expect("validated");
-                    let qkv_dim = 2 * lin.num_k_heads * lin.key_head_dim
-                        + lin.num_v_heads * lin.value_head_dim;
-                    let v_dim = lin.num_v_heads * lin.value_head_dim;
-                    specs.push(LogicalTensorSpec {
-                        name: format!("model.layers.{layer}.linear_attn.in_proj_qkv.weight"),
-                        shape: vec![qkv_dim, h],
-                        category: TensorCategory::LinearAttention,
-                        layer: Some(layer),
-                        expert: None,
-                    });
-                    specs.push(LogicalTensorSpec {
-                        name: format!("model.layers.{layer}.linear_attn.in_proj_z.weight"),
-                        shape: vec![v_dim, h],
-                        category: TensorCategory::LinearAttention,
-                        layer: Some(layer),
-                        expert: None,
-                    });
-                    specs.push(LogicalTensorSpec {
-                        name: format!("model.layers.{layer}.linear_attn.in_proj_a.weight"),
-                        shape: vec![lin.num_v_heads, h],
-                        category: TensorCategory::LinearAttention,
-                        layer: Some(layer),
-                        expert: None,
-                    });
-                    specs.push(LogicalTensorSpec {
-                        name: format!("model.layers.{layer}.linear_attn.in_proj_b.weight"),
-                        shape: vec![lin.num_v_heads, h],
-                        category: TensorCategory::LinearAttention,
-                        layer: Some(layer),
-                        expert: None,
-                    });
-                    specs.push(LogicalTensorSpec {
-                        name: format!("model.layers.{layer}.linear_attn.conv1d.weight"),
-                        shape: vec![qkv_dim, lin.conv_kernel],
-                        category: TensorCategory::LinearAttention,
-                        layer: Some(layer),
-                        expert: None,
-                    });
-                    specs.push(LogicalTensorSpec {
-                        name: format!("model.layers.{layer}.linear_attn.out_proj.weight"),
-                        shape: vec![h, v_dim],
-                        category: TensorCategory::LinearAttention,
-                        layer: Some(layer),
-                        expert: None,
-                    });
-                    specs.push(LogicalTensorSpec {
-                        name: format!("model.layers.{layer}.linear_attn.norm.weight"),
-                        shape: vec![lin.value_head_dim],
-                        category: TensorCategory::Norm,
-                        layer: Some(layer),
-                        expert: None,
-                    });
-                }
-                LayerKind::QsaMoe | LayerKind::GqaMoe | LayerKind::GqaDense => {
-                    let attn = self.attention.as_ref().expect("validated");
-                    let q_dim = attn.num_heads * attn.head_dim;
-                    let kv_dim = attn.num_kv_heads * attn.head_dim;
-                    specs.push(LogicalTensorSpec {
-                        name: self.tensor_name(
-                            "attn_q",
-                            "model.layers.{layer}.self_attn.q_proj.weight",
-                            Some(layer),
-                            None,
-                        ),
-                        shape: vec![q_dim, h],
-                        category: TensorCategory::Attention,
-                        layer: Some(layer),
-                        expert: None,
-                    });
-                    specs.push(LogicalTensorSpec {
-                        name: self.tensor_name(
-                            "attn_k",
-                            "model.layers.{layer}.self_attn.k_proj.weight",
-                            Some(layer),
-                            None,
-                        ),
-                        shape: vec![kv_dim, h],
-                        category: TensorCategory::Attention,
-                        layer: Some(layer),
-                        expert: None,
-                    });
-                    specs.push(LogicalTensorSpec {
-                        name: self.tensor_name(
-                            "attn_v",
-                            "model.layers.{layer}.self_attn.v_proj.weight",
-                            Some(layer),
-                            None,
-                        ),
-                        shape: vec![kv_dim, h],
-                        category: TensorCategory::Attention,
-                        layer: Some(layer),
-                        expert: None,
-                    });
-                    specs.push(LogicalTensorSpec {
-                        name: self.tensor_name(
-                            "attn_o",
-                            "model.layers.{layer}.self_attn.o_proj.weight",
-                            Some(layer),
-                            None,
-                        ),
-                        shape: vec![h, q_dim],
-                        category: TensorCategory::Attention,
-                        layer: Some(layer),
-                        expert: None,
-                    });
-                    if attn.qk_norm {
-                        specs.push(LogicalTensorSpec {
-                            name: self.tensor_name(
-                                "attn_q_norm",
-                                "model.layers.{layer}.self_attn.q_norm.weight",
-                                Some(layer),
-                                None,
-                            ),
-                            shape: vec![attn.head_dim],
-                            category: TensorCategory::Norm,
-                            layer: Some(layer),
-                            expert: None,
-                        });
-                        specs.push(LogicalTensorSpec {
-                            name: self.tensor_name(
-                                "attn_k_norm",
-                                "model.layers.{layer}.self_attn.k_norm.weight",
-                                Some(layer),
-                                None,
-                            ),
-                            shape: vec![attn.head_dim],
-                            category: TensorCategory::Norm,
-                            layer: Some(layer),
-                            expert: None,
-                        });
-                    }
-                    if attn.kind == AttentionKind::Qsa {
-                        specs.push(LogicalTensorSpec {
-                            name: format!("model.layers.{layer}.self_attn.indexer_q.weight"),
-                            shape: vec![attn.head_dim, h],
-                            category: TensorCategory::Attention,
-                            layer: Some(layer),
-                            expert: None,
-                        });
-                        specs.push(LogicalTensorSpec {
-                            name: format!("model.layers.{layer}.self_attn.indexer_k.weight"),
-                            shape: vec![attn.head_dim, h],
-                            category: TensorCategory::Attention,
-                            layer: Some(layer),
-                            expert: None,
-                        });
-                    }
-                }
-            }
-
-            // MoE / FFN sublayer
-            if matches!(
-                kind,
-                LayerKind::DeltaNetMoe | LayerKind::QsaMoe | LayerKind::GqaMoe
-            ) {
-                let moe = self.moe.as_ref().expect("validated");
-                specs.push(LogicalTensorSpec {
-                    name: self.tensor_name(
-                        "moe_gate",
-                        "model.layers.{layer}.mlp.gate.weight",
-                        Some(layer),
-                        None,
-                    ),
-                    shape: vec![moe.num_routed_experts, h],
-                    category: TensorCategory::Router,
-                    layer: Some(layer),
-                    expert: None,
-                });
-
-                if moe.num_shared_experts > 0 {
-                    let si = if moe.shared_intermediate_size > 0 {
-                        moe.shared_intermediate_size
-                    } else {
-                        moe.moe_intermediate_size
-                    };
-                    specs.push(LogicalTensorSpec {
-                        name: self.tensor_name(
-                            "shared_expert_gate",
-                            "model.layers.{layer}.mlp.shared_expert.gate_proj.weight",
-                            Some(layer),
-                            None,
-                        ),
-                        shape: vec![si, h],
-                        category: TensorCategory::SharedExpert,
-                        layer: Some(layer),
-                        expert: None,
-                    });
-                    specs.push(LogicalTensorSpec {
-                        name: self.tensor_name(
-                            "shared_expert_up",
-                            "model.layers.{layer}.mlp.shared_expert.up_proj.weight",
-                            Some(layer),
-                            None,
-                        ),
-                        shape: vec![si, h],
-                        category: TensorCategory::SharedExpert,
-                        layer: Some(layer),
-                        expert: None,
-                    });
-                    specs.push(LogicalTensorSpec {
-                        name: self.tensor_name(
-                            "shared_expert_down",
-                            "model.layers.{layer}.mlp.shared_expert.down_proj.weight",
-                            Some(layer),
-                            None,
-                        ),
-                        shape: vec![h, si],
-                        category: TensorCategory::SharedExpert,
-                        layer: Some(layer),
-                        expert: None,
-                    });
-                    specs.push(LogicalTensorSpec {
-                        name: format!("model.layers.{layer}.mlp.shared_expert_gate.weight"),
-                        shape: vec![1, h],
-                        category: TensorCategory::Router,
-                        layer: Some(layer),
-                        expert: None,
-                    });
-                }
-
-                let mi = moe.moe_intermediate_size;
-                for e in 0..moe.num_routed_experts {
-                    specs.push(LogicalTensorSpec {
-                        name: self.tensor_name(
-                            "expert_gate",
-                            "model.layers.{layer}.mlp.experts.{expert}.gate_proj.weight",
-                            Some(layer),
-                            Some(e),
-                        ),
-                        shape: vec![mi, h],
-                        category: TensorCategory::RoutedExpert,
-                        layer: Some(layer),
-                        expert: Some(e),
-                    });
-                    specs.push(LogicalTensorSpec {
-                        name: self.tensor_name(
-                            "expert_up",
-                            "model.layers.{layer}.mlp.experts.{expert}.up_proj.weight",
-                            Some(layer),
-                            Some(e),
-                        ),
-                        shape: vec![mi, h],
-                        category: TensorCategory::RoutedExpert,
-                        layer: Some(layer),
-                        expert: Some(e),
-                    });
-                    specs.push(LogicalTensorSpec {
-                        name: self.tensor_name(
-                            "expert_down",
-                            "model.layers.{layer}.mlp.experts.{expert}.down_proj.weight",
-                            Some(layer),
-                            Some(e),
-                        ),
-                        shape: vec![h, mi],
-                        category: TensorCategory::RoutedExpert,
-                        layer: Some(layer),
-                        expert: Some(e),
-                    });
-                }
-            } else if let Some(inter) = self.dimensions.intermediate_size {
-                specs.push(LogicalTensorSpec {
-                    name: format!("model.layers.{layer}.mlp.gate_proj.weight"),
-                    shape: vec![inter, h],
-                    category: TensorCategory::SharedExpert,
-                    layer: Some(layer),
-                    expert: None,
-                });
-                specs.push(LogicalTensorSpec {
-                    name: format!("model.layers.{layer}.mlp.up_proj.weight"),
-                    shape: vec![inter, h],
-                    category: TensorCategory::SharedExpert,
-                    layer: Some(layer),
-                    expert: None,
-                });
-                specs.push(LogicalTensorSpec {
-                    name: format!("model.layers.{layer}.mlp.down_proj.weight"),
-                    shape: vec![h, inter],
-                    category: TensorCategory::SharedExpert,
-                    layer: Some(layer),
-                    expert: None,
-                });
-            }
-
-            // PLE / n-gram table injected at `ple.inject_layer`
-            if self.ple.enabled && self.ple.inject_layer == layer {
-                specs.push(LogicalTensorSpec {
-                    name: self.tensor_name(
-                        "ple_table",
-                        "model.layers.{layer}.ple.ngram_table.weight",
-                        Some(layer),
-                        None,
-                    ),
-                    shape: vec![self.ple.table_entries, self.ple.embed_dim],
-                    category: TensorCategory::Ple,
-                    layer: Some(layer),
-                    expert: None,
-                });
-                specs.push(LogicalTensorSpec {
-                    name: self.tensor_name(
-                        "ple_proj",
-                        "model.layers.{layer}.ple.proj.weight",
-                        Some(layer),
-                        None,
-                    ),
-                    shape: vec![h, self.ple.embed_dim],
-                    category: TensorCategory::Ple,
-                    layer: Some(layer),
-                    expert: None,
-                });
-            }
-        }
-
-        specs.push(LogicalTensorSpec {
-            name: self.tensor_name("final_norm", "model.norm.weight", None, None),
-            shape: vec![h],
-            category: TensorCategory::Norm,
-            layer: None,
-            expert: None,
-        });
-
-        if !self.dimensions.tie_word_embeddings {
-            specs.push(LogicalTensorSpec {
-                name: self.tensor_name("lm_head", "lm_head.weight", None, None),
-                shape: vec![v, h],
-                category: TensorCategory::LmHead,
-                layer: None,
-                expert: None,
-            });
-        }
-
-        if let Some(q) = &self.qwen4 {
-            self.qwen4_specs(q, &mut specs);
-        }
-        specs
-    }
-
-    fn qwen4_specs(&self, q: &Qwen4Config, specs: &mut Vec<LogicalTensorSpec>) {
-        use TensorCategory::*;
-        let h = self.dimensions.hidden_size;
-        let b = self.residual.branches;
-        let rank = self.residual.bottleneck_rank;
-        let width = b * h;
-        specs.retain(|t| {
-            !matches!(t.category, Residual | Ple)
-                && !t.name.ends_with("layernorm.weight")
-                && !t.name.contains("self_attn.indexer_")
-                && t.name != "model.norm.weight"
-        });
-        for spec in specs.iter_mut() {
-            if spec.name.ends_with(".self_attn.q_proj.weight") {
-                spec.shape[0] *= 2;
-            }
-            if spec.name.ends_with(".conv1d.weight") {
-                spec.shape.insert(1, 1);
-            }
-        }
-        let mut add = |name: String, shape: Vec<usize>, category, layer| {
-            specs.push(LogicalTensorSpec {
-                name,
-                shape,
-                category,
-                layer,
-                expert: None,
-            })
-        };
-        for i in 0..=self.dimensions.num_layers {
-            let last = i == self.dimensions.num_layers;
-            let l = (!last).then_some(i);
-            let names = if last {
-                vec!["model.hyper_connection_mixer".to_string()]
-            } else {
-                vec![
-                    format!("model.layers.{i}.attn_hyper_connection"),
-                    format!("model.layers.{i}.mlp_hyper_connection"),
-                ]
-            };
-            for prefix in names {
-                add(format!("{prefix}.hc_norm.weight"), vec![width], Residual, l);
-                add(
-                    format!("{prefix}.input_mix_weight_down.weight"),
-                    vec![rank, width],
-                    Residual,
-                    l,
-                );
-                add(
-                    format!("{prefix}.input_mix_weight_up.weight"),
-                    vec![width, rank],
-                    Residual,
-                    l,
-                );
-                if !last {
-                    add(
-                        format!("{prefix}.block_inject_weight.weight"),
-                        vec![b, width],
-                        Residual,
-                        l,
-                    );
-                }
-            }
-            if last {
-                break;
-            }
-            if self.layer_pattern.kind_at(i) == LayerKind::DeltaNetMoe {
-                for key in ["A_log", "dt_bias"] {
-                    add(
-                        format!("model.layers.{i}.linear_attn.{key}"),
-                        vec![self.linear_attention.as_ref().unwrap().num_v_heads],
-                        LinearAttention,
-                        l,
-                    );
-                }
-            } else {
-                let base = format!("model.layers.{i}.self_attn.indexer");
-                add(
-                    format!("{base}.index_qk_proj.weight"),
-                    vec![(q.indexer_heads + 1) * q.indexer_dim, h],
-                    Attention,
-                    l,
-                );
-                for name in ["q", "k"] {
-                    add(
-                        format!("{base}.{name}_layernorm.weight"),
-                        vec![q.indexer_dim],
-                        Norm,
-                        l,
-                    );
-                }
-            }
-            if i == self.ple.inject_layer && self.ple.enabled {
-                let base = format!("model.layers.{i}.ple");
-                add(
-                    format!("{base}.conv1d.weight"),
-                    vec![width, 1, q.ple_kernel],
-                    Ple,
-                    l,
-                );
-                for name in ["norm_conv", "norm_key", "norm_query"] {
-                    add(format!("{base}.{name}.weight"), vec![width], Ple, l);
-                }
-                add(
-                    format!("{base}.key_proj.weight"),
-                    vec![width, self.ple.embed_dim],
-                    Ple,
-                    l,
-                );
-                add(
-                    format!("{base}.value_proj.weight"),
-                    vec![h, self.ple.embed_dim],
-                    Ple,
-                    l,
-                );
-                let dim =
-                    self.ple.embed_dim / (q.ple_heads_per_order * self.ple.ngram_orders.len());
-                for n in 0..q.ple_shards {
-                    add(
-                        format!("{base}.ple_embedding.ngram_embedding.shard_{n}.weight"),
-                        vec![self.ple.table_entries / q.ple_shards, dim],
-                        Ple,
-                        l,
-                    );
-                }
-            }
-        }
+        crate::arch::of(self).tensors(self)
     }
 }
