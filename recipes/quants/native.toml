@@ -1,0 +1,18 @@
+schema_version = 1
+
+[meta]
+id = "native"
+description = "Weights keep the format they were published in, if a bundle can hold it. All others become BF16."
+
+[defaults]
+format = "bf16"
+keep_source = true
+tier_hint = "vram"
+pack_layout = "row_major"
+
+# The weights of an expert lie next to each other, so they can move as one.
+[[rules]]
+match = ["*.mlp.experts.*"]
+format = "bf16"
+tier_hint = "adaptive_hot"
+pack_layout = "expert_grouped"

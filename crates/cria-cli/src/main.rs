@@ -16,7 +16,10 @@ use cria_kernels::{
 };
 #[cfg(any(feature = "vulkan", feature = "cuda"))]
 use cria_ocp::dequantize_tensor;
-use cria_ocp::{OcpBundle, PackOptions, open_source, pack_bundle, quantize_tensor};
+use cria_ocp::{
+    OcpBundle, PackOptions, PackReport, open_source, open_source_of, pack_bundle, plan_bundle,
+    quantize_tensor,
+};
 use cria_planner::{
     ExecutionPlan, MemoryTopology, PlanRequest, build_auto_plan, build_plan, probe_system,
 };
@@ -66,12 +69,17 @@ enum Commands {
     Pack {
         #[arg(long)]
         input: PathBuf,
+        /// Model recipe. By default it follows from the `config.json` in `--input`.
         #[arg(long)]
-        model: PathBuf,
+        model: Option<PathBuf>,
+        /// Quantization recipe. By default all weights keep the format they were published in.
         #[arg(long)]
-        quant: PathBuf,
+        quant: Option<PathBuf>,
+        #[arg(long, required_unless_present = "dry_run")]
+        output: Option<PathBuf>,
+        /// Check every tensor and lay out the bundle, but read no weights and write nothing.
         #[arg(long)]
-        output: PathBuf,
+        dry_run: bool,
         /// Maximum shard size in GiB before rolling to a new `.ocp` file.
         #[arg(long, default_value_t = 4.0)]
         max_shard_gb: f64,
@@ -367,19 +375,42 @@ fn main() -> Result<()> {
             model,
             quant,
             output,
+            dry_run,
             max_shard_gb,
             verify,
             no_copy_tokenizer,
         } => {
-            let model_recipe = ModelRecipe::from_file(&model)
-                .with_context(|| format!("failed to load model recipe {}", model.display()))?;
-            let quant_recipe = QuantRecipe::from_file(&quant)
-                .with_context(|| format!("failed to load quant recipe {}", quant.display()))?;
-            let source = open_source(&input)
+            let model_recipe = match model {
+                Some(path) => ModelRecipe::from_file(&path)
+                    .with_context(|| format!("failed to load model recipe {}", path.display()))?,
+                None => cria_recipes::arch::recipe_of(&input)
+                    .context("without --model, the input needs a config.json")?,
+            };
+            let quant_recipe = match quant {
+                Some(path) => QuantRecipe::from_file(&path)
+                    .with_context(|| format!("failed to load quant recipe {}", path.display()))?,
+                None => QuantRecipe::native(),
+            };
+            let source = open_source_of(&input, &model_recipe)
                 .with_context(|| format!("failed to open source {}", input.display()))?;
             let opts = PackOptions {
                 max_shard_bytes: (max_shard_gb * 1024.0 * 1024.0 * 1024.0) as u64,
                 verify,
+            };
+            for (why, count) in source.skipped() {
+                println!("Left out: {count} tensors ({why})");
+            }
+            let Some(output) = output.filter(|_| !dry_run) else {
+                let (_, report) =
+                    plan_bundle(source.as_ref(), &model_recipe, &quant_recipe, &opts)?;
+                println!("{} fits {}. Nothing was written.", input.display(), {
+                    model_recipe
+                        .meta
+                        .display_name
+                        .unwrap_or(model_recipe.meta.id)
+                });
+                print_pack_report(&report);
+                return Ok(());
             };
             let report = pack_bundle(source.as_ref(), &model_recipe, &quant_recipe, &output, opts)?;
             if !no_copy_tokenizer && input.is_dir() {
@@ -393,6 +424,7 @@ fn main() -> Result<()> {
                 for (dir, fname) in [
                     (tokenizer_dir, "tokenizer.json"),
                     (tokenizer_dir, "tokenizer_config.json"),
+                    (tokenizer_dir, "chat_template.jinja"),
                     (&input, "generation_config.json"),
                 ] {
                     let src_f = dir.join(fname);
@@ -402,19 +434,11 @@ fn main() -> Result<()> {
                 }
             }
             println!("Packed {} -> {}", input.display(), output.display());
+            print_pack_report(&report);
             println!(
-                "  Tensors: {} | Shards: {} | Expert slices: {}",
-                report.tensor_count, report.shard_count, report.expert_slice_count
+                "  Time: {:.2}s ({:.1} MB/s)",
+                report.elapsed_secs, report.throughput_mb_s
             );
-            println!(
-                "  Input: {:.2} MiB -> Output: {:.2} MiB | {:.2}s ({:.1} MB/s)",
-                mb(report.total_input_bytes),
-                mb(report.total_output_bytes),
-                report.elapsed_secs,
-                report.throughput_mb_s
-            );
-            println!("  Formats: {:?}", report.format_counts);
-            println!("  Tier bytes: {:?}", report.tier_bytes);
         }
         Commands::Inspect {
             bundle,
@@ -982,6 +1006,20 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn print_pack_report(report: &PackReport) {
+    println!(
+        "  Tensors: {} | Shards: {} | Expert slices: {}",
+        report.tensor_count, report.shard_count, report.expert_slice_count
+    );
+    println!(
+        "  Input: {:.2} MiB -> Output: {:.2} MiB",
+        mb(report.total_input_bytes),
+        mb(report.total_output_bytes),
+    );
+    println!("  Formats: {:?}", report.format_counts);
+    println!("  Tier bytes: {:?}", report.tier_bytes);
 }
 
 fn bench_cpu_simd(op: &str, m: usize, k: usize, iters: usize, warmup: usize) -> Result<()> {

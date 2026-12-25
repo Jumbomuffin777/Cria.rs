@@ -7,6 +7,8 @@ pub use gguf::*;
 pub use safetensors::*;
 
 use crate::OcpError;
+use cria_recipes::{ModelRecipe, QuantFormat};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,6 +18,8 @@ pub enum SourceDtype {
     Bf16,
     F8E4m3,
     F8E5m2,
+    /// Two E2M1 codes per byte, with scales per block.
+    F4E2m1,
     GgufQ4_0,
     GgufQ8_0,
     GgufQ4K,
@@ -24,6 +28,7 @@ pub enum SourceDtype {
 #[derive(Debug, Clone)]
 pub struct SourceTensorInfo {
     pub name: String,
+    /// Values per dimension, however many of them share a byte.
     pub shape: Vec<usize>,
     pub dtype: SourceDtype,
     pub byte_len: u64,
@@ -43,24 +48,53 @@ pub trait TensorSource: Send + Sync {
             .ok_or_else(|| OcpError::TensorNotFound(name.into()))?;
         self.read_range(name, 0, tensor.shape.iter().product())
     }
-    /// Scale of a tensor stored as E4M3 codes with a single tensor-wide scale.
-    fn fp8_scale(&self, _name: &str) -> Option<f32> {
+    /// Format of a tensor whose codes a bundle can hold as they are.
+    fn stored_format(&self, _name: &str) -> Option<QuantFormat> {
         None
     }
-    /// Stored codes of a tensor that has an [`Self::fp8_scale`].
-    fn read_fp8(&self, name: &str, _start: usize, _len: usize) -> Result<Vec<u8>, OcpError> {
+    /// Factor for a whole tensor that has a [`Self::stored_format`].
+    fn stored_factor(&self, _name: &str) -> Result<Option<f32>, OcpError> {
+        Ok(None)
+    }
+    /// Codes and scales of whole rows of a tensor that has a [`Self::stored_format`]. The range counts
+    /// values.
+    fn read_stored(
+        &self,
+        name: &str,
+        _start: usize,
+        _len: usize,
+    ) -> Result<(Vec<u8>, Vec<u8>), OcpError> {
         Err(OcpError::TensorNotFound(name.into()))
     }
-    fn integer_metadata(&self) -> std::collections::BTreeMap<String, Vec<i64>> {
-        Default::default()
+    fn integer_metadata(&self) -> BTreeMap<String, Vec<i64>> {
+        BTreeMap::new()
+    }
+    /// Tensors that were left out, by reason.
+    fn skipped(&self) -> BTreeMap<&'static str, usize> {
+        BTreeMap::new()
     }
 }
 
-/// Auto-detect and open a Safetensors file/directory or a GGUF file.
+/// Auto-detect and open a Safetensors file/directory or a GGUF file with standard tensor names.
 pub fn open_source(path: impl AsRef<Path>) -> Result<Box<dyn TensorSource>, OcpError> {
-    let path = path.as_ref();
+    open(path.as_ref(), None)
+}
+
+/// Like [`open_source`], for a checkpoint of `model`'s family.
+pub fn open_source_of(
+    path: impl AsRef<Path>,
+    model: &ModelRecipe,
+) -> Result<Box<dyn TensorSource>, OcpError> {
+    open(path.as_ref(), Some(model))
+}
+
+fn open(path: &Path, model: Option<&ModelRecipe>) -> Result<Box<dyn TensorSource>, OcpError> {
+    let safetensors = || match model {
+        Some(model) => SafetensorsSource::open_of(path, model),
+        None => SafetensorsSource::open(path),
+    };
     if path.is_dir() {
-        return Ok(Box::new(SafetensorsSource::open(path)?));
+        return Ok(Box::new(safetensors()?));
     }
     match path
         .extension()
@@ -69,7 +103,7 @@ pub fn open_source(path: impl AsRef<Path>) -> Result<Box<dyn TensorSource>, OcpE
         .as_deref()
     {
         Some("gguf") => Ok(Box::new(GgufSource::open(path)?)),
-        Some("safetensors") => Ok(Box::new(SafetensorsSource::open(path)?)),
+        Some("safetensors") => Ok(Box::new(safetensors()?)),
         _ => Err(OcpError::InvalidHeader(format!(
             "cannot detect source format for {}",
             path.display()

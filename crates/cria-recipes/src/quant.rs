@@ -213,6 +213,10 @@ pub struct QuantMeta {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuantDefaults {
     pub format: QuantFormat,
+    /// Keep weights in the format they were published in, if a bundle can hold it. `format` is then
+    /// for all others.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_source: bool,
     #[serde(default)]
     pub tier_hint: TierHint,
     #[serde(default)]
@@ -224,6 +228,9 @@ pub struct QuantRule {
     #[serde(rename = "match")]
     pub patterns: Vec<String>,
     pub format: QuantFormat,
+    /// See [`QuantDefaults::keep_source`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_source: Option<bool>,
     #[serde(default)]
     pub block_size: Option<usize>,
     #[serde(default)]
@@ -242,12 +249,29 @@ pub struct QuantRule {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResolvedQuantRule {
     pub format: QuantFormat,
+    pub keep_source: bool,
     pub block_size: usize,
     pub scale_dtype: ScaleDtype,
     pub tensor_scale: TensorScaleKind,
     pub hadamard_block: usize,
     pub tier_hint: TierHint,
     pub pack_layout: PackLayout,
+}
+
+impl ResolvedQuantRule {
+    /// The rule for a weight that was published in `format`, if that is known.
+    pub fn for_source(self, format: Option<QuantFormat>) -> Self {
+        match format {
+            Some(format) if self.keep_source => Self {
+                format,
+                block_size: format.block_size(),
+                scale_dtype: format.scale_dtype(),
+                tensor_scale: format.default_tensor_scale(),
+                ..self
+            },
+            _ => self,
+        }
+    }
 }
 
 /// Compiled top-down first-match glob matcher for a [`QuantRecipe`].
@@ -268,6 +292,12 @@ impl CompiledQuantMatcher {
 }
 
 impl QuantRecipe {
+    /// Every weight in the format it was published in.
+    pub fn native() -> Self {
+        let text = include_str!("../../../recipes/quants/native.toml");
+        Self::from_toml_str(text).expect("a valid built-in recipe")
+    }
+
     pub fn from_toml_str(s: &str) -> Result<Self, RecipeError> {
         let recipe: Self = toml::from_str(s)?;
         recipe.validate()?;
@@ -321,6 +351,7 @@ impl QuantRecipe {
         self.validate()?;
         let defaults = ResolvedQuantRule {
             format: self.defaults.format,
+            keep_source: self.defaults.keep_source,
             block_size: self.defaults.format.block_size(),
             scale_dtype: self.defaults.format.scale_dtype(),
             tensor_scale: self.defaults.format.default_tensor_scale(),
@@ -344,6 +375,7 @@ impl QuantRecipe {
             })?;
             let resolved = ResolvedQuantRule {
                 format: rule.format,
+                keep_source: rule.keep_source.unwrap_or(self.defaults.keep_source),
                 block_size: rule.block_size.unwrap_or_else(|| rule.format.block_size()),
                 scale_dtype: rule
                     .scale_dtype

@@ -9,7 +9,8 @@ use crate::{
     PLANE_ALIGN, ShardEntry, SourceInfo, TensorEntry, TensorSource,
 };
 use cria_recipes::{
-    ModelRecipe, PackLayout, QuantFormat, QuantRecipe, ResolvedQuantRule, SCHEMA_VERSION, TierHint,
+    Engine, ModelRecipe, PackLayout, QuantFormat, QuantRecipe, ResolvedQuantRule, SCHEMA_VERSION,
+    TierHint,
 };
 
 use rayon::prelude::*;
@@ -52,7 +53,8 @@ struct ShardWriter {
     index: u32,
     rel_path: String,
     tier_group: String,
-    file: File,
+    /// None while a layout is only planned.
+    file: Option<File>,
     cursor: u64,
     tensor_count: u64,
     hasher: Sha256,
@@ -60,15 +62,18 @@ struct ShardWriter {
 
 impl ShardWriter {
     fn create(
-        shards_dir: &Path,
+        shards_dir: Option<&Path>,
         index: u32,
         filename: String,
         tier_group: String,
     ) -> Result<Self, OcpError> {
-        let path = shards_dir.join(&filename);
-        let mut file = File::create(&path)?;
+        let mut file = shards_dir
+            .map(|dir| File::create(dir.join(&filename)))
+            .transpose()?;
         // Reserve 4096-byte header page (filled on finalize).
-        file.write_all(&[0u8; PAGE_ALIGN])?;
+        if let Some(file) = &mut file {
+            file.write_all(&[0u8; PAGE_ALIGN])?;
+        }
         Ok(Self {
             index,
             rel_path: format!("shards/{filename}"),
@@ -81,8 +86,10 @@ impl ShardWriter {
     }
 
     fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), OcpError> {
-        self.file.write_all(bytes)?;
-        self.hasher.update(bytes);
+        if let Some(file) = &mut self.file {
+            file.write_all(bytes)?;
+            self.hasher.update(bytes);
+        }
         self.cursor += bytes.len() as u64;
         Ok(())
     }
@@ -97,7 +104,17 @@ impl ShardWriter {
         Ok(self.cursor)
     }
 
-    fn finalize(mut self, shard_count: u32) -> Result<ShardEntry, OcpError> {
+    fn finalize(self, shard_count: u32) -> Result<ShardEntry, OcpError> {
+        let mut entry = ShardEntry {
+            index: self.index,
+            path: self.rel_path,
+            byte_len: self.cursor,
+            payload_sha256: String::new(),
+            tier_group: self.tier_group,
+        };
+        let Some(mut file) = self.file else {
+            return Ok(entry);
+        };
         let digest: [u8; 32] = self.hasher.finalize().into();
         let header = OcpShardHeader {
             version: OCP_VERSION,
@@ -108,16 +125,11 @@ impl ShardWriter {
             tensor_count: self.tensor_count,
             payload_sha256: digest,
         };
-        self.file.seek(SeekFrom::Start(0))?;
-        self.file.write_all(&header.to_bytes())?;
-        self.file.flush()?;
-        Ok(ShardEntry {
-            index: self.index,
-            path: self.rel_path,
-            byte_len: self.cursor,
-            payload_sha256: hex::encode(digest),
-            tier_group: self.tier_group,
-        })
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(&header.to_bytes())?;
+        file.flush()?;
+        entry.payload_sha256 = hex::encode(digest);
+        Ok(entry)
     }
 }
 
@@ -156,13 +168,48 @@ pub fn pack_bundle(
     output_dir: impl AsRef<Path>,
     opts: PackOptions,
 ) -> Result<PackReport, OcpError> {
-    let start = Instant::now();
     let output_dir = output_dir.as_ref();
-    if model.qwen4.is_some() {
+    let (manifest, mut report) = pack(source, model, quant, Some(output_dir), &opts)?;
+    let started = Instant::now();
+    let manifest_json = serde_json::to_string_pretty(&manifest)?;
+    fs::write(output_dir.join("cria.manifest.json"), manifest_json)?;
+
+    if opts.verify {
+        let bundle = OcpBundle::open(output_dir)?;
+        bundle.verify_all_sha256()?;
+    }
+    report.elapsed_secs += started.elapsed().as_secs_f64();
+    report.throughput_mb_s =
+        (report.total_input_bytes as f64 / (1024.0 * 1024.0)) / report.elapsed_secs;
+    Ok(report)
+}
+
+/// Check a checkpoint and lay out its bundle as [`pack_bundle`] would, without reading a weight or
+/// writing a file. The manifest has every offset, but no checksums and no tensor-wide factors.
+pub fn plan_bundle(
+    source: &dyn TensorSource,
+    model: &ModelRecipe,
+    quant: &QuantRecipe,
+    opts: &PackOptions,
+) -> Result<(Manifest, PackReport), OcpError> {
+    pack(source, model, quant, None, opts)
+}
+
+fn pack(
+    source: &dyn TensorSource,
+    model: &ModelRecipe,
+    quant: &QuantRecipe,
+    output_dir: Option<&Path>,
+    opts: &PackOptions,
+) -> Result<(Manifest, PackReport), OcpError> {
+    let start = Instant::now();
+    if model.engine() != Engine::Sequential {
         validate_text_tensors(source, model)?;
     }
-    let shards_dir = output_dir.join("shards");
-    fs::create_dir_all(&shards_dir)?;
+    let shards_dir = output_dir.map(|dir| dir.join("shards"));
+    if let Some(dir) = &shards_dir {
+        fs::create_dir_all(dir)?;
+    }
 
     let matcher = quant.compile()?;
     let src_tensors = source.tensors();
@@ -175,7 +222,9 @@ pub fn pack_bundle(
     for t in src_tensors {
         total_input_bytes += t.byte_len;
         // Auxiliary towers are preserved but never participate in text routing.
-        let mut rule = matcher.resolve(&t.name);
+        let mut rule = matcher
+            .resolve(&t.name)
+            .for_source(source.stored_format(&t.name));
         if t.name.starts_with("mtp.") || t.name.starts_with("model.visual.") {
             rule.pack_layout = PackLayout::RowMajor;
             rule.tier_hint = TierHint::Nvme;
@@ -228,10 +277,11 @@ pub fn pack_bundle(
                 let encoded = next
                     .par_iter()
                     .map(|(_, items)| {
-                        items
-                            .iter()
-                            .map(|item| encode_small(source, item))
-                            .collect::<Result<Vec<_>, _>>()
+                        let encode = |item| match output_dir {
+                            Some(_) => encode_small(source, item),
+                            None => Ok(None),
+                        };
+                        items.iter().map(encode).collect::<Result<Vec<_>, _>>()
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 batch.extend(next.into_iter().zip(encoded));
@@ -265,7 +315,7 @@ pub fn pack_bundle(
                     format!("shard-{idx:05}.ocp")
                 };
                 current = Some(ShardWriter::create(
-                    &shards_dir,
+                    shards_dir.as_deref(),
                     idx as u32,
                     filename,
                     tier.into(),
@@ -326,18 +376,10 @@ pub fn pack_bundle(
         expert_slices,
     };
 
-    let manifest_json = serde_json::to_string_pretty(&manifest)?;
-    fs::write(output_dir.join("cria.manifest.json"), manifest_json)?;
-
-    if opts.verify {
-        let bundle = OcpBundle::open(output_dir)?;
-        bundle.verify_all_sha256()?;
-    }
-
     let elapsed_secs = start.elapsed().as_secs_f64().max(1e-6);
     let throughput_mb_s = (total_input_bytes as f64 / (1024.0 * 1024.0)) / elapsed_secs;
 
-    Ok(PackReport {
+    let report = PackReport {
         tensor_count: manifest.tensors.len(),
         shard_count: manifest.shards.len(),
         expert_slice_count: manifest.expert_slices.len(),
@@ -347,7 +389,8 @@ pub fn pack_bundle(
         throughput_mb_s,
         format_counts,
         tier_bytes,
-    })
+    };
+    Ok((manifest, report))
 }
 
 /// Data and scale planes of one tensor, or of one row range of it.
@@ -387,14 +430,13 @@ fn encode(
     format: QuantFormat,
     amax: Option<f32>,
 ) -> Result<Planes, OcpError> {
-    if format == QuantFormat::Fp8E4m3
-        && let Some(scale) = source.fp8_scale(name)
-    {
-        // The source already has this layout. Deriving a new scale would round a second time.
+    if source.stored_format(name) == Some(format) {
+        // The source already has this layout. Deriving new scales would round a second time.
+        let (data, scales) = source.read_stored(name, start, len)?;
         return Ok(Planes {
-            data: source.read_fp8(name, start, len)?,
-            scales: Vec::new(),
-            tensor_scale: Some(scale),
+            data,
+            scales,
+            tensor_scale: source.stored_factor(name)?,
             padded_cols: cols,
         });
     }
@@ -430,10 +472,12 @@ fn write_tensor(
     expert_slice_id: Option<String>,
 ) -> Result<TensorEntry, OcpError> {
     let (cols, ranges) = row_ranges(&name, &shape)?;
+    let planned = writer.file.is_none();
     let mut amax = None;
     if ready.is_none()
+        && !planned
         && ranges.len() > 1
-        && source.fp8_scale(&name).is_none()
+        && source.stored_format(&name) != Some(rule.format)
         && matches!(
             rule.format,
             QuantFormat::Nvfp4E2m1 | QuantFormat::Fp8E4m3 | QuantFormat::Fp8E5m2
@@ -452,7 +496,14 @@ fn write_tensor(
     let mut scales = Vec::new();
     let mut tensor_scale = None;
     let mut padded_shape = shape.clone();
-    for range in ranges {
+    let sizes = rule
+        .format
+        .packed_sizes(shape.iter().product::<usize>() / cols, cols);
+    if planned {
+        *padded_shape.last_mut().unwrap() = sizes.padded_cols;
+        writer.cursor += sizes.data_bytes as u64;
+    }
+    for range in ranges.into_iter().take_while(|_| !planned) {
         let planes = match ready.take() {
             Some(planes) => planes,
             None => encode(source, &name, cols, range, rule.format, amax)?,
@@ -465,14 +516,19 @@ fn write_tensor(
     let data_len = writer.cursor - data_offset;
     let scale_offset = writer.pad_to(PLANE_ALIGN)?;
     writer.write_bytes(&scales)?;
+    if planned {
+        writer.cursor += sizes.scale_bytes as u64;
+    }
+    let scale_len = writer.cursor - scale_offset;
     writer.tensor_count += 1;
     Ok(TensorEntry {
         name,
         shard: writer.index,
         data_offset,
         data_len,
+        scale_shard: None,
         scale_offset,
-        scale_len: scales.len() as u64,
+        scale_len,
         tensor_scale,
         logical_shape: shape,
         padded_shape,

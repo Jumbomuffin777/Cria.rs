@@ -69,7 +69,13 @@ impl CriaTokenizer {
         let dir = dir.as_ref();
         let tok_path = dir.join("tokenizer.json");
         let cfg_path = dir.join("tokenizer_config.json");
-        Self::from_files(&tok_path, cfg_path.exists().then_some(cfg_path.as_path()))
+        let mut tokenizer =
+            Self::from_files(&tok_path, cfg_path.exists().then_some(cfg_path.as_path()))?;
+        // Newer checkpoints keep the template in a file of its own, which then counts.
+        if let Ok(template) = std::fs::read_to_string(dir.join("chat_template.jinja")) {
+            tokenizer.config.chat_template = Some(template);
+        }
+        Ok(tokenizer)
     }
 
     /// Load from explicit `tokenizer.json` and optional `tokenizer_config.json` paths.
