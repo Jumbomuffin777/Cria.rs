@@ -114,20 +114,22 @@ fn draft_passes_do_not_depend_on_their_shape() {
 fn round_off_does_not_decide_results() {
     let family = FAMILIES.iter().find(|f| f.name == "deepseek_v41").unwrap();
     let temp = tempfile::tempdir().unwrap();
-    let run = |seed: u64, by: f32| {
-        let dir = temp.path().join(format!("{seed}-{by:e}"));
+    let run = |nudge: Option<(u64, f32)>| {
+        let dir = temp.path().join("nudged");
+        let _ = std::fs::remove_dir_all(&dir);
         let published = dir.join(family.name);
         std::fs::create_dir_all(&published).unwrap();
-        deepseek_v41::write_nudged(&published, seed, by);
+        deepseek_v41::write_nudged(&published, nudge);
         let bundle = Arc::new(common::load(&published, &dir, family.quants[0]));
         let rows = logits(&mut host(&bundle, 1, 64), 0, &tokens(41, family.vocab), 16);
         let engine = Box::new(host(&bundle, 2, 64));
         (rows, answers(engine, family.vocab, Guesses::Off).0)
     };
-    let (exact, expected) = run(0, 0.0);
-    for seed in 1..=4 {
-        for by in [1e-7, 1e-6, 3e-6] {
-            let (rows, answers) = run(seed, by);
+    let (exact, expected) = run(None);
+    // GPUs differ from the CPU as much as with the smaller nudge.
+    for by in [1e-7, 3e-7] {
+        for seed in 1..=8 {
+            let (rows, answers) = run(Some((seed, by)));
             let worst = distance(&rows, &exact);
             assert!(worst < 2e-5, "nudge {seed} by {by:e}: {worst}");
             assert_eq!(answers, expected, "nudge {seed} by {by:e}");

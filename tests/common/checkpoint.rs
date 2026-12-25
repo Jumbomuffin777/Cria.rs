@@ -104,8 +104,12 @@ impl Checkpoint {
         [rows, columns]: [usize; 2],
         lines: usize,
     ) {
-        // All codes but NaN
-        let code = |c: &mut Self| c.pick(127) as u8 | (c.pick(2) as u8) << 7;
+        // All codes but NaN and the smallest ones. They are rare in real weights, and Vulkan reads them as zero.
+        let code = |c: &mut Self| {
+            let size = c.pick(120) as u8;
+            let sign = (c.pick(2) as u8) << 7;
+            sign | if size == 0 { 0 } else { size + 7 }
+        };
         let codes = (0..rows * columns).map(|_| code(self)).collect();
         let shape = [rows, columns];
         self.add(format!("{name}.weight"), Dtype::F8_E4M3, &shape, codes);
@@ -130,14 +134,23 @@ impl Checkpoint {
         self.add(format!("{name}.qscale_weight"), Dtype::F32, &shape, scales);
     }
 
-    /// Change every F32 value by up to `by` of itself.
+    /// Change every plain value by up to `by` of itself. BF16 is too coarse for that and becomes F32.
     pub fn nudge(&mut self, seed: u64, by: f32) {
         let mut noise = Self::new(seed);
-        let tensors = self.tensors.iter_mut();
-        for (_, _, _, bytes) in tensors.filter(|(_, dtype, _, _)| *dtype == Dtype::F32) {
-            for value in bytes.as_chunks_mut::<4>().0 {
-                *value = (f32::from_le_bytes(*value) * (1.0 + by * noise.noise())).to_le_bytes();
-            }
+        for (_, dtype, _, bytes) in &mut self.tensors {
+            let values: Vec<f32> = match *dtype {
+                Dtype::F32 => {
+                    let words = bytes.as_chunks::<4>().0.iter();
+                    words.map(|&b| f32::from_le_bytes(b)).collect()
+                }
+                Dtype::BF16 => {
+                    let words = bytes.as_chunks::<2>().0.iter();
+                    words.map(|&b| bf16::from_le_bytes(b).to_f32()).collect()
+                }
+                _ => continue,
+            };
+            let nudged = values.iter().map(|v| v * (1.0 + by * noise.noise()));
+            (*dtype, *bytes) = (Dtype::F32, nudged.flat_map(f32::to_le_bytes).collect());
         }
     }
 
