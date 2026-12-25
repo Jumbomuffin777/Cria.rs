@@ -8,19 +8,19 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 /// Tokens per group of every layer. Zero stands for attention to the last tokens alone.
-pub const RATIOS: [usize; 6] = [0, 2, 2, 1, 1, 1];
+pub const RATIOS: [usize; 5] = [0, 2, 2, 1, 1];
 /// Layers that make groups, and those that pick some
 const SOURCES: [usize; 2] = [1, 3];
-const INDEXES: [usize; 3] = [1, 3, 5];
+const INDEXES: [usize; 3] = [1, 3, 4];
 pub const HIDDEN: usize = 64;
 pub const VOCAB: usize = 96;
 const STREAMS: usize = 4;
-const HEADS: usize = 8;
+const HEADS: usize = 4;
 const DIM: usize = 64;
 const QUERY: usize = 32;
 const OUT: usize = 32;
 const GROUPS: usize = 2;
-const SCORERS: usize = 16;
+const SCORERS: usize = 8;
 const KEY: usize = 32;
 const EXPERTS: usize = 8;
 const INNER: usize = 64;

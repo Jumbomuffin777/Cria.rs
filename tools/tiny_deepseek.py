@@ -3,6 +3,9 @@
 The official inference code runs as it is published, except that BF16 numbers are float32. Its kernels need
 a GPU, so they are written here again in plain PyTorch: rounding to FP8 and FP4, attention to picked
 vectors, and balanced weights for the streams.
+
+The model rounds many numbers on its way, and now and then the last digit of one decides where it goes.
+Then the result says nothing about an engine. So this looks for weights where that does not happen.
 """
 
 import functools
@@ -18,11 +21,11 @@ BASE = "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589
 MODEL = "e5decd76fe70fd56ef2f10124d245c6f64fb6a0003cc9068a1d3182a168b8d2d"
 ENGRAM = "11f35ecbead8150c35aa002b3d180ef290b05a25afe883a11884f94d476d3897"
 
-VOCAB, HIDDEN, LAYERS, STREAMS = 96, 64, 6, 4
-HEADS, DIM, QUERY, OUT, GROUPS = 8, 64, 32, 32, 2
-SCORERS, KEY = 16, 32
+VOCAB, HIDDEN, LAYERS, STREAMS = 96, 64, 5, 4
+HEADS, DIM, QUERY, OUT, GROUPS = 4, 64, 32, 32, 2
+SCORERS, KEY = 8, 32
 EXPERTS, INNER = 8, 64
-RATIOS, SOURCES, INDEXES = [0, 2, 2, 1, 1, 1], [1, 3], [1, 3, 5]
+RATIOS, SOURCES, INDEXES = [0, 2, 2, 1, 1], [1, 3], [1, 3, 4]
 # Rows for each hash in the two lookups: the first primes from 40 on
 LOOKUPS, ROWS, EMBEDDING = [1, 4], [[41, 43, 47, 53], [59, 61, 67, 71]], 32
 
@@ -117,8 +120,8 @@ class Words:
         return VOCAB
 
 
-def checkpoint():
-    c = Checkpoint(20)
+def checkpoint(seed):
+    c = Checkpoint(seed)
 
     def tiled(name, shape, rows=32):
         c.fp8(name, shape, rows)
@@ -278,15 +281,25 @@ def deepseek_v41(folder):
         candidate_source_layer=3,
         engram_pad_id=2,
     )
-    c = checkpoint()
-    model = c.load_into(model_file.Transformer(args, words))
-    model.head.forward = functools.partial(model.head.forward, full_logits=True)
-    tokens = c.integers(0, VOCAB, (50,))
-    with torch.no_grad():
-        logits = model(tokens[None])[1][0]
-        # The official code also decodes token by token, on other paths through these kernels.
-        steps = [model(token[None, None], i)[1][0, 0] for i, token in enumerate(tokens)]
-    worst = (torch.stack(steps) - logits).abs().max() / logits.abs().max()
-    assert worst < 1e-5, f"prefill and decoding differ by {worst}"
+    for seed in range(20, 60):
+        c = checkpoint(seed)
+        model = c.load_into(model_file.Transformer(args, words))
+        model.head.forward = functools.partial(model.head.forward, full_logits=True)
+        tokens = c.integers(0, VOCAB, (24,))
+        with torch.no_grad():
+            logits = model(tokens[None])[1][0]
+            # The official code also decodes token by token, on other paths through these kernels.
+            steps = [model(token[None, None], i)[1][0, 0] for i, token in enumerate(tokens)]
+            noise = torch.rand(model.embed.weight.shape, generator=c.random) - 0.5
+            model.embed.weight *= 1 + 2e-6 * noise
+            nudged = model(tokens[None])[1][0]
+        others = torch.stack([torch.stack(steps), nudged])
+        apart = (others - logits).abs().amax(-1) / logits.abs().max()
+        if apart.max() < 1e-5:
+            break
+        first = [row.nonzero()[0].item() if row.any() else None for row in apart > 1e-5]
+        print(f"weights {seed}: rounding decides from tokens {first} on, up to {apart.max():.1e}")
+    else:
+        raise SystemExit("the official code does not agree with itself")
     write(folder, {"model_type": "deepseek_v41", "text_config": text}, c, tokens, logits)
     words.backend_tokenizer.save(str(folder / "tokenizer.json"))

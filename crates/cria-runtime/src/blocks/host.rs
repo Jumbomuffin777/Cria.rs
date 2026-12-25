@@ -583,7 +583,13 @@ struct Weights {
 /// A square matrix with these values from corner to corner, and zeros otherwise.
 fn diagonal(values: &[f32]) -> Vec<f32> {
     let n = values.len();
-    let value = |i: usize| if i % (n + 1) == 0 { values[i / n] } else { 0.0 };
+    let value = |i: usize| {
+        if i.is_multiple_of(n + 1) {
+            values[i / n]
+        } else {
+            0.0
+        }
+    };
     (0..n * n).map(value).collect()
 }
 
