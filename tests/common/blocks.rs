@@ -238,7 +238,9 @@ pub fn reference(folder: &Path) -> Official {
         let words = data.as_chunks::<4>().0.iter();
         words.map(|b| u32::from_le_bytes(*b)).collect::<Vec<_>>()
     };
-    let vocab = file.tensor("logits").unwrap().shape()[1];
+    let mut names = file.names().into_iter();
+    let logits = names.find(|name| name.starts_with("logits")).unwrap();
+    let vocab = file.tensor(logits).unwrap().shape()[1];
     let rows = |name: &str| -> Vec<Vec<f32>> {
         let values: Vec<f32> = words(name).into_iter().map(f32::from_bits).collect();
         values.chunks(vocab).map(<[f32]>::to_vec).collect()
