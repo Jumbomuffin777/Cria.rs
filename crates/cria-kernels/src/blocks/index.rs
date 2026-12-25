@@ -32,6 +32,9 @@ pub struct IndexShape {
     pub centered: bool,
     /// Store E4M3 codes with a power of two as scale, and round queries the same way.
     pub rounded: bool,
+    /// Channels at the start of a token's key that turn with the position. Keys of groups turn on their
+    /// own.
+    pub rotary: usize,
 }
 
 impl IndexShape {
@@ -74,6 +77,9 @@ impl IndexShape {
         self.dim.is_multiple_of(4)
             && PAGE.is_multiple_of(self.group)
             && (self.group == 1 || !self.rounded)
+            && self.rotary.is_multiple_of(2)
+            && self.rotary <= self.dim
+            && (self.rotary == 0 || (self.group == 1 && !self.rounded))
     }
 }
 
@@ -100,16 +106,19 @@ fn prepare_vectors(
     table: &[u32],
     keys: &[f32],
     factors: &[f32],
+    rope: &[f32],
     queries: &mut [f32],
     pages: &mut [u32],
     heads: u32,
     n: u32,
+    rotary: u32,
     table_stride: u32,
     page_words: u32,
     first: u32,
     eps: f32,
     #[comptime] rounded: bool,
     #[comptime] centered: bool,
+    #[comptime] turned: bool,
 ) {
     let row = CUBE_POS_Y;
     if row >= header[ROWS] {
@@ -171,7 +180,16 @@ fn prepare_vectors(
             let to = page + first + place * n;
             let mut i = UNIT_POS_X;
             while i < n {
-                let v = key_channel(keys, factors, at, i, n, mean, gain);
+                let mut v = key_channel(keys, factors, at, i, n, mean, gain);
+                if turned {
+                    if i < rotary {
+                        let other = key_channel(keys, factors, at, i ^ 1u32, n, mean, gain);
+                        let angle = row * rotary + i / 2u32;
+                        let cos = rope[angle as usize];
+                        let sin = rope[(angle + rotary / 2u32) as usize];
+                        v = v * cos + select(i % 2u32 == 1u32, 1.0f32, -1.0f32) * other * sin;
+                    }
+                }
                 pages[(to + i) as usize] = u32::reinterpret(v);
                 i += 32u32;
             }
@@ -671,8 +689,9 @@ pub type Areas<'a> = (&'a AreaShape, &'a AreaBuffers, bool);
 /// Weights of the heads: rows of some number of values, and the first weight in a row.
 pub type HeadWeights<'a> = (&'a Handle, usize, usize);
 
-/// Store the keys of all rows, and of the groups that they complete. `pool` comes with the rotations of
-/// each row's group. With `search`, the queries in `b.queries` are rounded as well if the keys are.
+/// Store the keys of all rows, and of the groups that they complete. `rope` holds the rotations of the rows,
+/// or those of their groups if there is a `pool`. With `search`, the queries in `b.queries` are rounded as
+/// well if the keys are.
 #[allow(clippy::too_many_arguments)]
 pub fn keep_keys(
     c: &Client,
@@ -680,13 +699,17 @@ pub fn keep_keys(
     capacity: usize,
     i: &IndexShape,
     factors: &Handle,
-    pool: Option<(&Pool, &Handle)>,
+    pool: Option<&Pool>,
+    rope: Option<&Handle>,
     table: Table<'_>,
     pages: IndexPages<'_>,
     b: &IndexBuffers,
     search: bool,
 ) {
     assert!(i.is_supported() && pool.is_some() == (i.group > 1));
+    let turns = i.group > 1 || i.rotary > 0;
+    assert!(rope.is_some() == turns);
+    let turned = rope.filter(|_| i.rotary > 0);
     let ids = || arg(table.0, table.1);
     // Queries as they are need no preparation.
     let vectors = if search && i.rounded { i.heads } else { 0 };
@@ -700,18 +723,22 @@ pub fn keep_keys(
             ids(),
             arg(&b.keys, capacity * i.columns()),
             arg(factors, 2 * i.dim),
+            // Any other buffer can stand in for rotations.
+            turned.map_or(arg(factors, 1), |rope| arg(rope, capacity * i.rotary)),
             arg(&b.queries, capacity * i.queries()),
             arg(pages.data, pages.len),
             i.heads as u32,
             i.dim as u32,
+            i.rotary as u32,
             table.2 as u32,
             pages.words as u32,
             pages.first as u32,
             i.eps,
             i.rounded,
             i.centered,
+            turned.is_some(),
         );
-        if let Some((pool, rope)) = pool {
+        if let Some((pool, rope)) = pool.zip(rope) {
             pool_rows::launch_unchecked(
                 c,
                 CubeCount::Static(capacity as u32, 1, 1),

@@ -35,10 +35,11 @@ use cria_kernels::blocks::index::{
     AreaBuffers, AreaShape, IndexBuffers, IndexPages, IndexShape, Pool, keep_keys, pick_keys,
 };
 use cria_kernels::blocks::latent::{
-    HeadMatrices, LatentBuffers, LatentShape, LatentWeights, attend, head_products, keep, turn,
+    FirstRun, HeadMatrices, LatentBuffers, LatentShape, LatentWeights, Picked, Turning, attend,
+    head_products, keep, turn,
 };
 use cria_kernels::blocks::lookup::{TakeWeights, take_up};
-use cria_kernels::blocks::loops::{LoopBuffers, add, enter, scale, settle};
+use cria_kernels::blocks::loops::{LoopBuffers, add, approach, enter, scale, settle};
 use cria_kernels::blocks::mamba::{MambaShape, MambaWeights, mamba};
 use cria_kernels::blocks::norm::{layer_norm, rms_norm};
 use cria_kernels::blocks::round::{Rounding, round};
@@ -83,11 +84,16 @@ struct DeviceIndex {
     input_norm: Option<Handle>,
     /// Those of the keys' norm.
     key_norm: Handle,
-    /// What makes keys of groups, and the index of the rotation table for their first tokens.
-    pool: Option<(Pool, usize)>,
+    /// What makes keys of groups.
+    pool: Option<Pool>,
+    /// Index of the rotation table for the keys of tokens or groups, if they turn.
+    rope: Option<usize>,
     queries: Linear,
     /// Keys and the weights of the heads as one projection.
     keys: Linear,
+    /// Where the picks go if later blocks need them. Otherwise they share a buffer with those of other
+    /// indexes.
+    selected: Option<Handle>,
 }
 
 struct DeviceAttention {
@@ -105,18 +111,34 @@ struct DeviceAttention {
     out: Linear,
 }
 
+/// Tokens that an index picks for a long row, see [`Picked`].
+#[derive(Clone)]
+struct DevicePicks {
+    /// Left out if they are in the common buffer.
+    selected: Option<Handle>,
+    count: usize,
+    size: usize,
+    beside: bool,
+}
+
 struct DeviceLatent {
     shape: LatentShape,
-    pages: PageShape,
+    /// Layout of the pages of the first run, and of later ones, which need no keys for an index.
+    pages: [PageShape; 2],
     /// What the queries are made from, the vector to keep, and gates as one projection.
     proj: Linear,
     queries: Linear,
     weights: LatentWeights,
     /// Index of the rotation table.
     rope: usize,
+    /// One for each run.
     caches: Vec<Handle>,
     /// Left out if no sequence can become long enough to need it.
     index: Option<DeviceIndex>,
+    /// Picks of its own index, or of the last one.
+    picks: Option<DevicePicks>,
+    /// Tokens of their own run that rows see in later runs.
+    window: usize,
     out: Linear,
 }
 
@@ -281,6 +303,17 @@ struct DeviceLoop {
     buffers: LoopBuffers,
 }
 
+/// Layers that run several times without being told.
+struct DeviceCycles {
+    /// Blocks inside the cycles.
+    blocks: Range<usize>,
+    /// How far the state moves in each run, see [`approach`].
+    gates: Vec<Handle>,
+    eps: f32,
+    /// What the current run started from.
+    input: Handle,
+}
+
 /// Layers that guess tokens. Their blocks follow those of the model.
 struct DeviceDraft {
     blocks: Range<usize>,
@@ -350,6 +383,7 @@ pub struct BlockEngine {
     blocks: Vec<DeviceBlock>,
     main: usize,
     repeated: Option<DeviceLoop>,
+    cycles: Option<DeviceCycles>,
     draft: Option<DeviceDraft>,
     /// Fewest tokens that an index picks.
     fewest_picks: usize,
@@ -476,11 +510,6 @@ impl BlockEngine {
     fn load(bundle: Arc<OcpBundle>, c: Client, config: BatchConfig) -> Result<Self, RuntimeError> {
         let model = bundle.manifest.model_recipe.clone();
         let d = decoder(&model)?;
-        if d.cycles.is_some() {
-            return Err(RuntimeError::Model(
-                "cycles of layers do not run on the device yet".into(),
-            ));
-        }
         let h = model.dimensions.hidden_size;
         let outputs = config.outputs.next_power_of_two();
         let rows = config.rows.next_power_of_two().max(outputs);
@@ -532,6 +561,7 @@ impl BlockEngine {
         // Most areas of a row, and most that are kept.
         let mut areas: Option<(usize, usize)> = None;
         let mut groups: Option<DeviceGroups> = None;
+        let mut last_picks: Option<DevicePicks> = None;
         let mut looks_back = 0;
         let mut stride = 0;
         let main = d.sequence(model.dimensions.num_layers);
@@ -607,6 +637,7 @@ impl BlockEngine {
                             eps: i.eps as f32,
                             centered: true,
                             rounded: i.rounded,
+                            rotary: 0,
                         };
                         if !shape.is_supported() {
                             return Err(RuntimeError::Model(format!(
@@ -629,8 +660,10 @@ impl BlockEngine {
                             input_norm: Some(norm("q_norm")?),
                             key_norm: norm("k_norm")?,
                             pool: None,
+                            rope: None,
                             queries: linear(&["index.q"])?,
                             keys: linear(&["index.k", "index.head"])?,
+                            selected: None,
                         })
                     });
                     let index = index.transpose()?;
@@ -717,54 +750,76 @@ impl BlockEngine {
                     // Shorter sequences are never searched.
                     let index = a.index.filter(|i| config.context > i.picks);
                     let index = index.map(|i| {
+                        let tokens = i.group == 1;
                         let shape = IndexShape {
                             heads: i.heads,
                             dim: i.dim,
                             // The row's own group is always in sight.
-                            picks: i.picks / i.group - 1,
+                            picks: i.picks / i.group - usize::from(!tokens),
                             group: i.group,
-                            complete: false,
+                            complete: tokens,
                             eps: i.eps as f32,
-                            centered: false,
+                            centered: tokens,
                             rounded: false,
+                            rotary: if tokens { a.rotary } else { 0 },
                         };
                         if !shape.is_supported() {
                             return Err(RuntimeError::Model(format!(
                                 "{prefix}.index has sizes that the kernels cannot divide"
                             )));
                         }
+                        // Blocks behind this one may see the picked tokens as well.
+                        let selected = tokens.then(|| room(rows * shape.picks));
+                        let common = if tokens { 1 } else { shape.picks };
                         let (q, k, n) = indexed.unwrap_or_default();
                         let q = q.max(shape.queries());
-                        indexed = Some((q, k.max(shape.columns()), n.max(shape.picks)));
+                        indexed = Some((q, k.max(shape.columns()), n.max(common)));
                         fewest_picks = fewest_picks.min(i.picks);
                         let mut key_norm = read("index.k_norm.weight")?;
-                        key_norm.resize(2 * i.dim, 0.0);
-                        let parts = [
-                            "value_proj.weight",
-                            "gate_proj.weight",
-                            "places",
-                            "norm.weight",
-                        ];
-                        let parts = parts.map(|part| read(&format!("index.pool.{part}")));
-                        let pool = Pool {
-                            weights: floats(
-                                &c,
-                                &parts.into_iter().collect::<Result<Vec<_>, _>>()?.concat(),
-                            ),
-                            rotary: a.rotary,
-                            eps: i.eps as f32,
+                        let pool = if tokens {
+                            key_norm.extend(read("index.k_norm.bias")?);
+                            None
+                        } else {
+                            key_norm.resize(2 * i.dim, 0.0);
+                            let parts = [
+                                "value_proj.weight",
+                                "gate_proj.weight",
+                                "places",
+                                "norm.weight",
+                            ];
+                            let parts = parts.map(|part| read(&format!("index.pool.{part}")));
+                            let parts = parts.into_iter().collect::<Result<Vec<_>, _>>()?;
+                            Some(Pool {
+                                weights: floats(&c, &parts.concat()),
+                                rotary: a.rotary,
+                                eps: i.eps as f32,
+                            })
                         };
                         Ok(DeviceIndex {
                             shape,
                             input_norm: None,
                             key_norm: floats(&c, &key_norm),
-                            pool: Some((pool, rope(plain(a.rope_theta), a.rotary, i.group))),
+                            pool,
+                            rope: Some(rope(plain(a.rope_theta), a.rotary, i.group)),
                             queries: linear(&["index.q"])?,
                             keys: linear(&["index.k", "index.head"])?,
+                            selected,
                         })
                     });
                     let index = index.transpose()?;
-                    let pages = shape.pages(config.format, index.as_ref().map(|i| &i.shape));
+                    let own = index.as_ref().map(|i| DevicePicks {
+                        selected: i.selected.clone(),
+                        count: i.shape.picks,
+                        size: i.shape.group,
+                        beside: !i.shape.complete,
+                    });
+                    if a.index.is_some_and(|i| i.group == 1) {
+                        last_picks = own.clone();
+                    }
+                    let picks = if a.follows { last_picks.clone() } else { own };
+                    let pages = [index.as_ref().map(|i| &i.shape), None];
+                    let pages = pages.map(|index| shape.pages(config.format, index));
+                    let cache = |run: usize| room(config.pages * pages[run.min(1)].words);
                     proj = proj.max(shape.columns());
                     // Values take the place of the queries.
                     query = query.max(shape.queries()).max(shape.values());
@@ -789,10 +844,10 @@ impl BlockEngine {
                             sinks: floats(&c, &sinks),
                         },
                         rope: rope(plain(a.rope_theta), a.rotary, 1),
-                        caches: (0..runs)
-                            .map(|_| room(config.pages * pages.words))
-                            .collect(),
+                        caches: (0..runs).map(cache).collect(),
                         index,
+                        picks,
+                        window: d.cycles.map_or(0, |c| c.window),
                         out: linear(&["o"])?,
                     })
                 }
@@ -855,6 +910,7 @@ impl BlockEngine {
                             eps: a.eps as f32,
                             centered: false,
                             rounded: false,
+                            rotary: 0,
                         };
                         if !shape.is_supported() {
                             return Err(unknown());
@@ -1230,9 +1286,25 @@ impl BlockEngine {
             };
             places.iter_mut().for_each(|place| place.stride = stride);
         }
+        let count =
+            |layers: Range<usize>| -> usize { layers.map(|layer| d.layer(layer).count()).sum() };
+        let cycles = d.cycles.map(|own| {
+            let gate = |run: usize| {
+                let read = |kind: &str| bundle.dequantize(&format!("model.cycles.{run}.{kind}"));
+                Ok::<_, RuntimeError>(floats(&c, &[read("weight")?, read("bias")?].concat()))
+            };
+            let first = count(0..own.first);
+            Ok::<_, RuntimeError>(DeviceCycles {
+                blocks: first..first + count(own.first..own.first + own.layers),
+                gates: (0..own.count).map(gate).collect::<Result<_, _>>()?,
+                eps: own.eps as f32,
+                input: room(rows * h),
+            })
+        });
+        let cycles = cycles.transpose()?;
         let repeated = passes.zip(d.loops.as_ref()).map(|(passes, l)| {
             // Layers from the loop on have one block each.
-            let first: usize = (0..l.first).map(|layer| d.layer(layer).count()).sum();
+            let first = count(0..l.first);
             let (mut entries, mut steps) = (Vec::new(), Vec::new());
             for seam in &passes.seams {
                 let entry = [&seam.scale[..], &seam.shift, &seam.mix].concat();
@@ -1323,6 +1395,7 @@ impl BlockEngine {
             blocks,
             main,
             repeated,
+            cycles,
             draft,
             fewest_picks,
             looks_back,
@@ -1522,50 +1595,61 @@ impl BlockEngine {
             }
             DeviceOp::Latent(a) => {
                 a.proj.run(c, input, &b.proj, &count);
-                let cache = &a.caches[pass];
-                let mut buffers = LatentBuffers {
+                let (cache, later) = (&a.caches[pass], pass > 0);
+                let own = &a.pages[usize::from(later)];
+                let len = |pages: &PageShape| self.config.pages * pages.words;
+                let long = shape.reach > 0;
+                let picks = a.picks.as_ref().filter(|_| long).map(|p| {
+                    let common = b.index.as_ref().map(|x| &x.selected);
+                    let groups = p.selected.as_ref().or(common);
+                    Picked {
+                        groups: groups.expect("allocated for this block"),
+                        count: p.count,
+                        size: p.size,
+                        beside: p.beside,
+                    }
+                });
+                let buffers = LatentBuffers {
                     rope: &self.ropes[a.rope].table,
                     proj: &b.proj,
                     query: &b.query,
                     found: &b.mixed,
-                    pages: (cache, self.config.pages * a.pages.words),
-                    picks: None,
+                    pages: (cache, len(own)),
+                    picks,
+                    first_run: later.then(|| FirstRun {
+                        pages: (&a.caches[0], len(&a.pages[0]), a.pages[0].words),
+                        window: a.window,
+                    }),
                 };
                 let (l, w, table) = (&a.shape, &a.weights, &self.table);
-                keep(c, s, rows, l, w, &a.pages, table, buffers, &b.latent);
+                keep(c, s, rows, l, w, own, table, buffers, &b.latent);
                 a.queries.run(c, &b.latent, &b.query, &count);
-                turn(
-                    c,
-                    s,
-                    rows,
-                    buffers.rope,
-                    &b.query,
-                    l.heads,
-                    l.dim(),
-                    l.rotary,
-                    false,
-                );
-                if let Some(i) = &a.index {
-                    let x = b.index.as_ref().expect("allocated for this block");
-                    let IndexShape { heads, dim, .. } = i.shape;
-                    if shape.reach > 0 {
+                let turning = Turning {
+                    heads: l.heads,
+                    dim: l.dim(),
+                    from: l.plain,
+                    rotary: l.rotary,
+                    back: false,
+                };
+                turn(c, s, rows, buffers.rope, &b.query, turning);
+                // Later runs use what the first one has picked.
+                if let Some(i) = a.index.as_ref().filter(|_| !later) {
+                    if long {
+                        let x = b.index.as_ref().expect("allocated for this block");
                         i.queries.run(c, &b.latent, &x.queries, &count);
-                        turn(
-                            c,
-                            s,
-                            rows,
-                            buffers.rope,
-                            &x.queries,
+                        let IndexShape { heads, dim, .. } = i.shape;
+                        let last = dim - l.rotary;
+                        let turning = Turning {
                             heads,
                             dim,
-                            l.rotary,
-                            false,
-                        );
-                        buffers.picks = Some((&x.selected, i.shape.picks, i.shape.group));
+                            from: if i.shape.rotary > 0 { 0 } else { last },
+                            ..turning
+                        };
+                        turn(c, s, rows, buffers.rope, &x.queries, turning);
                     }
-                    self.search(t, i, (cache, &a.pages), shape);
+                    self.search(t, i, (cache, own), shape);
                 }
-                attend(c, s, rows, l, w, &a.pages, table, buffers);
+                attend(c, s, rows, l, w, own, table, buffers);
                 a.out.run(c, &b.query, &b.delta, &count);
                 return;
             }
@@ -1661,20 +1745,36 @@ impl BlockEngine {
         let (c, s, rows) = (&self.client, t.step, shape.rows);
         let x = self.buffers.index.as_ref();
         let x = x.expect("allocated for this block");
+        let own = i.selected.as_ref().map(|selected| IndexBuffers {
+            selected: selected.clone(),
+            ..x.clone()
+        });
+        let x = own.as_ref().unwrap_or(x);
         i.keys
             .run(c, &t.stream.normed, &x.keys, &s.count(ROWS, rows));
         let table = (&self.table.ids, self.table.len, self.table.stride);
-        let (data, own) = cache;
+        let (data, layout) = cache;
         let mut pages = IndexPages {
             data,
-            len: self.config.pages * own.words,
-            words: own.words,
-            first: own.index,
+            len: self.config.pages * layout.words,
+            words: layout.words,
+            first: layout.index,
         };
-        let pool = i.pool.as_ref();
-        let pool = pool.map(|(pool, rope)| (pool, &self.ropes[*rope].table));
+        let (pool, rope) = (i.pool.as_ref(), i.rope.map(|rope| &self.ropes[rope].table));
         let (norm, reach) = (&i.key_norm, shape.reach);
-        keep_keys(c, s, rows, &i.shape, norm, pool, table, pages, x, reach > 0);
+        keep_keys(
+            c,
+            s,
+            rows,
+            &i.shape,
+            norm,
+            pool,
+            rope,
+            table,
+            pages,
+            x,
+            reach > 0,
+        );
         if reach > 0 {
             pages.first += i.shape.compared_at();
             // The weights of the heads follow the key of the row.
@@ -1719,7 +1819,14 @@ impl BlockEngine {
         if let (Some(p), Some((g, own, x)), true) = (&a.picker, groups, shape.reach > 0) {
             let IndexShape { heads, dim, .. } = p.shape;
             p.queries.run(c, sources, &x.queries, &count);
-            turn(c, s, rows, rope, &x.queries, heads, dim, l.rotary, false);
+            let turning = Turning {
+                heads,
+                dim,
+                from: dim - l.rotary,
+                rotary: l.rotary,
+                back: false,
+            };
+            turn(c, s, rows, rope, &x.queries, turning);
             round(c, s, rows, Rounding::E2m1, &x.queries, heads * dim);
             p.heads.run(c, input, &x.keys, &count);
             let pages = IndexPages {
@@ -1749,7 +1856,14 @@ impl BlockEngine {
         }
 
         a.queries.run(c, sources, &b.query, &count);
-        turn(c, s, rows, rope, &b.query, l.heads, l.dim, l.rotary, false);
+        let mut turning = Turning {
+            heads: l.heads,
+            dim: l.dim,
+            from: l.dim - l.rotary,
+            rotary: l.rotary,
+            back: false,
+        };
+        turn(c, s, rows, rope, &b.query, turning);
         let far = groups.map(|(g, shape, x)| Distant {
             shape,
             pages: (&g.cache, self.config.pages * shape.words),
@@ -1759,7 +1873,8 @@ impl BlockEngine {
         vector::attend(
             c, s, rows, l, &a.pages, table, own, far, &a.sinks, queries, found,
         );
-        turn(c, s, rows, rope, found, l.heads, l.dim, l.rotary, true);
+        turning.back = true;
+        turn(c, s, rows, rope, found, turning);
         round(c, s, rows, Rounding::E4m3, found, l.queries());
         let down = &a.out_down;
         head_products(c, s, rows, down, found, down.k, None, &b.query);
@@ -1839,12 +1954,12 @@ impl BlockEngine {
         let t = Track { step: s, stream };
         // The draft layers continue from the end of every row.
         let last = self.draft.is_none();
+        let h = stream.hidden;
+        let n = s.max_rows * h;
+        let copy = |from: &Handle, to: &Handle| {
+            copy_range(c, (from, n, 0), (to, n, 0), rows * h);
+        };
         if let Some(l) = &self.repeated {
-            let h = stream.hidden;
-            let n = s.max_rows * h;
-            let copy = |from: &Handle, to: &Handle| {
-                copy_range(c, (from, n, 0), (to, n, 0), rows * h);
-            };
             self.chain(t, 0..l.blocks.start, 0, shape, false);
             copy(&stream.x, &l.buffers.input);
             copy(&stream.x, &l.buffers.state);
@@ -1858,6 +1973,14 @@ impl BlockEngine {
             }
             copy(&l.buffers.state, &stream.x);
             self.chain(t, l.blocks.end..all, 0, shape, last);
+        } else if let Some(r) = &self.cycles {
+            self.chain(t, 0..r.blocks.start, 0, shape, false);
+            for (run, gate) in r.gates.iter().enumerate() {
+                copy(&stream.x, &r.input);
+                self.chain(t, r.blocks.clone(), run, shape, false);
+                approach(c, s, rows, &r.input, gate, r.eps, &stream.x, h);
+            }
+            self.chain(t, r.blocks.end..all, 0, shape, last);
         } else {
             self.chain(t, 0..all, 0, shape, last);
         }

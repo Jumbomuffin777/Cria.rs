@@ -158,7 +158,6 @@ impl ModelArchitecture for GlmLoop {
                 group: 1,
                 // The official code has this number, but no setting for it.
                 eps: 1e-6,
-                leading: true,
             }),
             follows: false,
             ..following.clone()

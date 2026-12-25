@@ -73,7 +73,7 @@ latent = 512
 query_latent = 2048
 eps = 1e-5
 rope_theta = 8e6
-index = { heads = 32, dim = 128, picks = 2048, group = 1, eps = 1e-6, leading = true }
+index = { heads = 32, dim = 128, picks = 2048, group = 1, eps = 1e-6 }
 
 # It uses the picks of the last index.
 [decoder.blocks.following_attention]

@@ -224,7 +224,6 @@ impl ModelArchitecture for HyV4Flash {
                 picks: c.index_topk,
                 group: c.compressed_indexer_compress_ratio,
                 eps: c.rms_norm_eps,
-                leading: false,
             }),
             follows: false,
         };

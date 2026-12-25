@@ -233,10 +233,9 @@ impl HostTokens {
     ) -> Picks {
         let i = &self.settings;
         let (n, own) = (i.dim, a.latent + a.rotary);
-        let from = if i.leading { 0 } else { n - a.rotary };
         // The official code also mixes all channels of keys and queries with the same orthogonal matrix.
         // That leaves their products as they are.
-        let turn = |vector: &mut [f32]| turn_pairs(&mut vector[from..from + a.rotary], turns);
+        let turn = |vector: &mut [f32]| turn_pairs(&mut vector[..a.rotary], turns);
         let mut key = linear(&self.keys, x);
         self.key_norm.apply(&mut key);
         turn(&mut key);

@@ -261,9 +261,10 @@ pub struct LatentAttention {
 /// Finds the tokens that are worth attending to, like [`Index`]. Queries come from the same vector as those
 /// of attention, and some channels of keys and queries turn with the position, as they do there.
 ///
-/// Neighbors can form groups with one key, which is a learned mixture of the keys of its tokens. Then a
-/// token always sees its own group up to itself, and the best earlier groups. Without groups, the norm of
-/// the keys also takes away the mean and adds a bias.
+/// Neighbors can form groups with one key, which is a learned mixture of the keys of its tokens. Its last
+/// channels turn, and a token always sees its own group up to itself, and the best earlier groups.
+///
+/// Without groups, the first channels of a key turn. Its norm also takes away the mean and adds a bias.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct LatentIndex {
     pub heads: usize,
@@ -274,9 +275,6 @@ pub struct LatentIndex {
     pub group: usize,
     /// Epsilon of the norms of a token's key, and of a group's.
     pub eps: f64,
-    /// The first channels turn, and not the last ones.
-    #[serde(default)]
-    pub leading: bool,
 }
 
 /// Attention with a single vector per token, which is its key and its value for all heads. The last
@@ -616,8 +614,7 @@ impl Op {
                         || i.group == 0
                         || i.dim <= a.rotary
                         || i.picks <= i.group
-                        || !i.picks.is_multiple_of(i.group)
-                        || (i.leading && i.group > 1))
+                        || !i.picks.is_multiple_of(i.group))
                 {
                     return invalid("invalid index for latent attention");
                 }

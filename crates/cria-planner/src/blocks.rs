@@ -90,9 +90,10 @@ fn page_bytes(model: &ModelRecipe, d: &Decoder, shape: &BatchShape) -> u64 {
         }
         Op::LatentAttention(a) => {
             let own = (a.latent + a.rotary) * value + 2 * scale;
-            // A key for every token, and one for every group
-            let keys = |i: LatentIndex| 4 * i.dim * (KV_PAGE + KV_PAGE / i.group);
-            passes * (KV_PAGE * own + latent_index(a, shape.context).map_or(0, keys))
+            // A key for every token, and one for every group. Only the first of several runs has them.
+            let groups = |i: LatentIndex| if i.group > 1 { KV_PAGE / i.group } else { 0 };
+            let keys = |i: LatentIndex| 4 * i.dim * (KV_PAGE + groups(i));
+            passes * KV_PAGE * own + latent_index(a, shape.context).map_or(0, keys)
         }
         // Whatever format others keep, these vectors are rounded as the model demands.
         Op::VectorAttention(a) => {
@@ -134,6 +135,8 @@ fn buffer_bytes(model: &ModelRecipe, d: &Decoder, shape: &BatchShape) -> u64 {
     let mut looked_up = 0;
     // Queries, keys with the heads' weights, and picks of the largest index
     let mut indexed: Option<[usize; 3]> = None;
+    // Picks that later blocks need as well
+    let mut lasting = 0;
     let inputs = |a: Activation| if a == Activation::Swiglu { 2 } else { 1 };
     for (_, block) in blocks(model, d, shape.draft_layer) {
         match &block.op {
@@ -169,7 +172,12 @@ fn buffer_bytes(model: &ModelRecipe, d: &Decoder, shape: &BatchShape) -> u64 {
                 if let Some(i) = latent_index(a, shape.context) {
                     rope((plain(a.rope_theta), a.rotary, i.group));
                     let [q, k, n] = indexed.unwrap_or_default();
-                    let groups = i.picks / i.group - 1;
+                    let groups = if i.group > 1 {
+                        i.picks / i.group - 1
+                    } else {
+                        lasting += i.picks;
+                        1
+                    };
                     let queries = i.heads * i.dim;
                     indexed = Some([q.max(queries), k.max(i.dim + i.heads), n.max(groups)]);
                 }
@@ -228,14 +236,14 @@ fn buffer_bytes(model: &ModelRecipe, d: &Decoder, shape: &BatchShape) -> u64 {
     } else {
         0
     };
-    // What a loop started from, reads and has made so far
-    let looped = d.loops.as_ref().map_or(0, |_| 3 * h);
+    // What a loop started from, reads and has made so far, or what a run of cycles started from
+    let looped = d.loops.as_ref().map_or(0, |_| 3 * h) + d.cycles.map_or(0, |_| h);
     // The input of queries, the vectors of the index, a score per token, and the picks
     let scores = shape.context.next_multiple_of(SCORE_GROUP);
     let index = indexed.map_or(0, |sizes| h + sizes.iter().sum::<usize>() + scores);
     // Slot, position and segment, the streams with their normalized sum, and a block's output
     let mut row = 4 + (streams + 2) * h + proj + query + mixed + ropes + experts + looped + index;
-    row += latent + if early { h } else { 0 } + looked_up;
+    row += latent + if early { h } else { 0 } + looked_up + lasting;
     // Weights that streams have found for a block, until it writes
     row += match d.streams.map(|s| s.mixing) {
         Some(Mixing::Hyper { .. }) => streams,

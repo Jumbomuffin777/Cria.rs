@@ -1,6 +1,6 @@
 //! The seams of layers that run in a loop.
 //!
-//! `state` is what the loop has made of a row so far, and `input` what it started from. A pass reads
+//! In [`enter`] and [`settle`], `state` is what the loop has made of a row so far, and `input` what it started from. A pass reads
 //! the sum of both, and moves the state a part of the way to its own result.
 
 use crate::batch::{PLANES, ROWS, Step, UNITS, arg, cube_sum};
@@ -72,6 +72,38 @@ fn settle_rows(
     let gate = 1.0f32 / (1.0f32 + exp_neg_cube(logits[at] + vectors[i as usize]));
     let old = state[at];
     state[at] = old + vectors[(h + i) as usize] * gate * (x[at] - old);
+}
+
+/// Move a row a part of the way from `input` to `x`. The gate reads the normalized input and tells how far.
+/// It has a weight per channel, and then a bias.
+#[cube(launch_unchecked)]
+fn approach_rows(header: &[u32], input: &[f32], gate: &[f32], x: &mut [f32], h: u32, eps: f32) {
+    let row = CUBE_POS_X;
+    if row >= header[ROWS] {
+        terminate!();
+    }
+    let line = row * h;
+    // Two sets of sums, so a slow unit never reads those of the other sum.
+    let mut partial = Shared::<[f32]>::new_slice(2 * PLANES);
+    let mut square = 0.0f32;
+    let mut dot = 0.0f32;
+    let mut i = UNIT_POS;
+    while i < h {
+        let v = input[(line + i) as usize];
+        square += v * v;
+        dot += v * gate[i as usize];
+        i += UNITS as u32;
+    }
+    let gain = 1.0f32 / f32::sqrt(cube_sum(&mut partial, 0, square) / (h as f32) + eps);
+    let logit = cube_sum(&mut partial, PLANES, dot) * gain + gate[h as usize];
+    let share = 1.0f32 / (1.0f32 + exp_neg_cube(logit));
+    let mut i = UNIT_POS;
+    while i < h {
+        let at = (line + i) as usize;
+        let from = input[at];
+        x[at] = from + share * (x[at] - from);
+        i += UNITS as u32;
+    }
 }
 
 /// `x *= factors`, for rows of `n` values.
@@ -164,6 +196,35 @@ pub fn settle(
             arg(vectors, 2 * h),
             arg(&b.state, n),
             h as u32,
+        );
+    }
+}
+
+/// End a run of layers that started from `input`, if the state only moves a part of the way to its result.
+/// `gate` holds `h` weights and a bias.
+#[allow(clippy::too_many_arguments)]
+pub fn approach(
+    c: &Client,
+    s: &Step,
+    capacity: usize,
+    input: &Handle,
+    gate: &Handle,
+    eps: f32,
+    x: &Handle,
+    h: usize,
+) {
+    let n = s.max_rows * h;
+    unsafe {
+        approach_rows::launch_unchecked(
+            c,
+            CubeCount::Static(capacity as u32, 1, 1),
+            CubeDim::new_2d(32, PLANES as u32),
+            s.header_arg(),
+            arg(input, n),
+            arg(gate, h + 1),
+            arg(x, n),
+            h as u32,
+            eps,
         );
     }
 }

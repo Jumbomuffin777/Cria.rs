@@ -213,15 +213,17 @@ fn keep_rows(
     }
 }
 
-/// Turn the last `rotary` channels of every head by the position of its row, forwards or back. A unit
-/// takes two neighbors.
+/// Turn `rotary` channels of every head by the position of its row, forwards or back. A unit takes two
+/// neighbors.
 #[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
 fn turn_rows(
     header: &[u32],
     rope: &[f32],
     x: &mut [f32],
     heads: u32,
     dim: u32,
+    from: u32,
     rotary: u32,
     direction: f32,
 ) {
@@ -232,7 +234,7 @@ fn turn_rows(
         terminate!();
     }
     let i = pair % half;
-    let first = ((row * heads + pair / half + 1u32) * dim - rotary + 2u32 * i) as usize;
+    let first = ((row * heads + pair / half) * dim + from + 2u32 * i) as usize;
     let angle = row * rotary + i;
     let cos = rope[angle as usize];
     let sin = rope[(angle + half) as usize] * direction;
@@ -305,9 +307,23 @@ fn head_rows(
     }
 }
 
+/// A word that a token keeps, from the first run of a block or from the current one.
+#[cube]
+fn load(pages: &[u32], earlier: &[u32], at: u32, early: bool, #[comptime] again: bool) -> u32 {
+    if again && early {
+        earlier[at as usize]
+    } else {
+        pages[at as usize]
+    }
+}
+
 /// Attention of `own` heads of one row. Each plane takes every `planes`-th token in sight and keeps
 /// running softmax sums, so scores are never stored. `x` holds the queries, and in the end what they
-/// found. A row with more than `groups` groups in front of its own sees those in `selected`.
+/// found.
+///
+/// A row with enough tokens sees those in `selected`. These are `groups` groups `beside` its own one, or
+/// all that it sees. With `again`, it sees them as they are in `earlier`, and also the last `near` tokens
+/// as they are in `pages`.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn attend_rows(
@@ -316,6 +332,7 @@ fn attend_rows(
     table: &[u32],
     turned: &[f32],
     pages: &[u32],
+    earlier: &[u32],
     selected: &[u32],
     sinks: &[f32],
     x: &mut [f32],
@@ -325,13 +342,17 @@ fn attend_rows(
     rotary: u32,
     table_stride: u32,
     page_words: u32,
+    earlier_words: u32,
     window: u32,
+    near: u32,
     groups: u32,
     group: u32,
     #[comptime] format: u32,
     #[comptime] packing: usize,
     #[comptime] scaled: bool,
     #[comptime] picked: bool,
+    #[comptime] beside: bool,
+    #[comptime] again: bool,
     #[comptime] sink: bool,
     #[comptime] own: usize,
     #[comptime] loads: usize,
@@ -401,29 +422,51 @@ fn attend_rows(
     let before = pos / group;
     let mut sparse = false;
     if picked {
-        sparse = before > groups;
-        count = select(sparse, groups * group + pos % group + 1u32, count);
+        if beside {
+            sparse = before > groups;
+            count = select(sparse, groups * group + pos % group + 1u32, count);
+        } else {
+            sparse = pos >= groups * group;
+            count = select(sparse, groups * group, count);
+        }
+    }
+    let seen = count;
+    let mut recent = 0u32;
+    if again {
+        let last = select(pos < near, pos + 1u32, near);
+        recent = pos + 1u32 - last;
+        count += last;
     }
     let mut place = UNIT_POS_Y;
     while place < count {
+        let early = place < seen;
         let mut t = first + place;
         if picked {
-            // The row's own group follows those that it picked.
             let listed = place < groups * group;
             let entry = select(listed, place / group, 0u32);
-            let choice = selected[(row * groups + entry) as usize];
-            let other = before * group + place - groups * group;
-            let choice = select(listed, choice * group + place % group, other);
-            t = select(sparse, choice, t);
+            let choice = selected[(row * groups + entry) as usize] * group + place % group;
+            if beside {
+                // The row's own group follows those that it picked.
+                let other = before * group + place - groups * group;
+                let choice = select(listed, choice, other);
+                t = select(sparse, choice, t);
+            } else {
+                t = select(sparse, choice, t);
+            }
         }
-        let page = table[(slot * table_stride + t / PAGE as u32) as usize] * page_words;
+        let mut words = page_words;
+        if again {
+            t = select(early, t, recent + place - seen);
+            words = select(early, earlier_words, page_words);
+        }
+        let page = table[(slot * table_stride + t / PAGE as u32) as usize] * words;
         let entry = page + t % (PAGE as u32) * size;
         let mut latent_scale = 1.0f32;
         let mut rotary_scale = 1.0f32;
         if scaled {
             let scales = entry + latent_words + rotary_words;
-            latent_scale = f32::reinterpret(pages[scales as usize]);
-            rotary_scale = f32::reinterpret(pages[(scales + 1u32) as usize]);
+            latent_scale = f32::reinterpret(load(pages, earlier, scales, early, again));
+            rotary_scale = f32::reinterpret(load(pages, earlier, scales + 1u32, early, again));
         }
         #[unroll]
         for h in 0..own {
@@ -431,7 +474,8 @@ fn attend_rows(
         }
         #[unroll]
         for n in 0..loads {
-            let word = pages[(entry + UNIT_POS_X + 32u32 * n as u32) as usize];
+            let word = entry + UNIT_POS_X + 32u32 * n as u32;
+            let word = load(pages, earlier, word, early, again);
             #[unroll]
             for m in 0..packing {
                 let v = decode(word, m, format) * latent_scale;
@@ -447,7 +491,7 @@ fn attend_rows(
             // Lanes without a word multiply any other one with zero.
             let word = UNIT_POS_X + 32u32 * n as u32;
             let word = select(word < rotary_words, word, 0u32);
-            let word = pages[(entry + latent_words + word) as usize];
+            let word = load(pages, earlier, entry + latent_words + word, early, again);
             #[unroll]
             for m in 0..packing {
                 let v = decode(word, m, format) * rotary_scale;
@@ -541,6 +585,27 @@ pub struct LatentWeights {
     pub sinks: Handle,
 }
 
+/// Groups of tokens that an index has picked for all rows with enough of them.
+#[derive(Debug, Clone, Copy)]
+pub struct Picked<'a> {
+    /// `[rows, count]`
+    pub groups: &'a Handle,
+    pub count: usize,
+    /// Tokens per group.
+    pub size: usize,
+    /// Whether a row also sees its own group, which then is not in the list.
+    pub beside: bool,
+}
+
+/// What a later run of a block sees of the first one.
+#[derive(Debug, Clone, Copy)]
+pub struct FirstRun<'a> {
+    /// What the tokens of all slots kept then, the length of that in words, and the words of a page.
+    pub pages: (&'a Handle, usize, usize),
+    /// Tokens of its own run that a row sees beside them, itself included.
+    pub window: usize,
+}
+
 /// Buffers of one block with latent attention.
 #[derive(Debug, Clone, Copy)]
 pub struct LatentBuffers<'a> {
@@ -554,8 +619,8 @@ pub struct LatentBuffers<'a> {
     pub found: &'a Handle,
     /// What the tokens of all slots keep, and the length of that in words.
     pub pages: (&'a Handle, usize),
-    /// Groups that long rows see beside their own: `[rows, number]`, their number, and tokens per group.
-    pub picks: Option<(&'a Handle, usize, usize)>,
+    pub picks: Option<Picked<'a>>,
+    pub first_run: Option<FirstRun<'a>>,
 }
 
 /// Store the vectors of all rows. `sources` gets `[capacity, source]` normalized values for the
@@ -672,20 +737,23 @@ pub(super) fn split(c: &Client, heads: usize, n: usize) -> (usize, usize) {
     sizes.into_iter().find(fits).unwrap_or((1, 1))
 }
 
-/// Turn the last `rotary` channels of `heads` vectors per row, `[capacity, heads, dim]`, or turn them
-/// back.
-#[allow(clippy::too_many_arguments)]
-pub fn turn(
-    c: &Client,
-    s: &Step,
-    capacity: usize,
-    rope: &Handle,
-    x: &Handle,
-    heads: usize,
-    dim: usize,
-    rotary: usize,
-    back: bool,
-) {
+/// Vectors with channels that turn with the position: `[capacity, heads, dim]`.
+#[derive(Debug, Clone, Copy)]
+pub struct Turning {
+    pub heads: usize,
+    pub dim: usize,
+    /// The first channel that turns, and how many do.
+    pub from: usize,
+    pub rotary: usize,
+    /// Whether they turn back.
+    pub back: bool,
+}
+
+/// Turn the vectors in `x` by the position of their row.
+pub fn turn(c: &Client, s: &Step, capacity: usize, rope: &Handle, x: &Handle, t: Turning) {
+    let Turning {
+        heads, dim, rotary, ..
+    } = t;
     unsafe {
         turn_rows::launch_unchecked(
             c,
@@ -700,8 +768,9 @@ pub fn turn(
             arg(x, capacity * heads * dim),
             heads as u32,
             dim as u32,
+            t.from as u32,
             rotary as u32,
-            if back { -1.0 } else { 1.0 },
+            if t.back { -1.0 } else { 1.0 },
         );
     }
 }
@@ -733,11 +802,12 @@ pub fn attend(
             arg(&table.ids, table.len),
             arg(b.query, capacity * a.queries()),
             arg(b.pages.0, b.pages.1),
-            // Without picks, any other buffer can stand in for them.
-            b.picks
-                .map_or(arg(&table.ids, table.len), |(groups, n, _)| {
-                    arg(groups, capacity * n)
-                }),
+            // Any other buffer can stand in for an earlier run and for picks.
+            b.first_run
+                .map_or(arg(&table.ids, table.len), |r| arg(r.pages.0, r.pages.1)),
+            b.picks.map_or(arg(&table.ids, table.len), |p| {
+                arg(p.groups, capacity * p.count)
+            }),
             arg(&w.sinks, if a.sink { heads } else { 1 }),
             arg(b.found, capacity * a.latents()),
             heads as u32,
@@ -746,13 +816,17 @@ pub fn attend(
             a.rotary as u32,
             table.stride as u32,
             shape.words as u32,
+            b.first_run.map_or(0, |r| r.pages.2 as u32),
             a.window.map_or(u32::MAX, |w| w as u32),
-            b.picks.map_or(0, |(_, n, _)| n as u32),
-            b.picks.map_or(1, |(_, _, group)| group as u32),
+            b.first_run.map_or(0, |r| r.window as u32),
+            b.picks.map_or(0, |p| p.count as u32),
+            b.picks.map_or(1, |p| p.size as u32),
             format.code(),
             packing,
             format.scaled(),
             b.picks.is_some(),
+            b.picks.is_some_and(|p| p.beside),
+            b.first_run.is_some(),
             a.sink,
             own,
             latent / 32 / packing,
