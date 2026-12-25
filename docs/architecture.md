@@ -32,7 +32,7 @@ Initial v0.1–v0.2 backends are **`cuda` (LLVM → NVPTX)** and **`vulkan` (`wg
 | `cuda-cpp` | `cubecl-cuda/cpp` | Opts into CUDA C++ transpilation + NVRTC (requires CUDA Toolkit headers/NVRTC; used for C++ backend scaled MMA / custom CUDA C++ hooks). |
 | `cuda-ptx-wmma` | `cubecl-cuda/ptx-wmma` | Enables PTX WMMA path. |
 | `hip` / `rocm` | `cubecl-hip` | AMD ROCm/HIP runtime (`hip-cpp` and `hip-rocwmma` sub-flags). |
-| `vulkan` | alias for `wgpu-spirv` | `cubecl-wgpu` + `spirv` via `wgpu 30` + `ash`. |
+| `vulkan` | alias for `wgpu-spirv` | `cubecl-wgpu` + `spirv` via `wgpu 30` + `ash`. The kernels need subgroups of 32 or 64 lanes, which NVIDIA and AMD have. `cria` refuses other devices. |
 | `metal` | alias for `wgpu-msl` | In `0.11.4`, `metal` routes through `wgpu-msl`. |
 | `metal-native` | `cubecl-metal` | Direct Apple Metal runtime without `wgpu` overhead (renamed to `metal` in `0.12`). |
 | `webgpu` / `wgpu` | `cubecl-wgpu` | WebGPU / wgpu backend. |
@@ -118,7 +118,7 @@ cria.rs/
 │   ├── cria-planner/           # Hardware prober (cria probe), asymmetric multi-GPU PP/EP/TP + 3-tier planner
 │   ├── cria-kernels/           # Pinned cubecl=0.11.4 + cubek=0.3.1 traits & #[cube] kernels (no runtime feature)
 │   ├── cria-runtime/           # (v0.2+) Graph executor, PLE offload, 3-tier expert cache, paged KV + Radix
-│   ├── cria-server/            # (v0.4) Axum OpenAI + Anthropic HTTP/SSE API, /slots & /metrics
+│   ├── cria-server/            # Axum OpenAI + Anthropic HTTP/SSE API, /slots & /metrics
 │   └── cria-cli/               # `cria` binary — owns CubeCL backend Cargo features
 ├── tests/
 │   └── qwen4_fixture_e2e.rs    # Fast-CI 2-layer synthetic Qwen4 E2E pack/verify/GGUF/plan suite
@@ -135,7 +135,7 @@ flowchart TD
     planner["cria-planner"]
     kernels["cria-kernels (cubecl =0.11.4, no runtime)"]
     runtime["cria-runtime (v0.2+)"]
-    server["cria-server (v0.4)"]
+    server["cria-server"]
     cli["cria-cli (enables backend features)"]
 
     ocp --> recipes
@@ -340,7 +340,7 @@ Each recipe under `recipes/hardware/` captures `[meta]`, `[backend]`, `[compute]
 ### v0.4 — Autotuning, MTP Speculative Drafting, Chunked Prefill & OpenAI/Anthropic Server
 - **Deliverables:**
   - Persistent CubeCL autotuning (`persistence`).
-  - Optional Blackwell `scaled_mma` (`cuda-cpp` / PTX escape hatch).
+  - Optional Blackwell `scaled_mma` (`cuda-cpp` / PTX escape hatch). v0.4 only has the hook, `cria_kernels::ScaledMma`. It is unverified without an `sm_120` GPU.
   - MTP speculative drafting & lossless verification.
   - Continuous batching with chunked prefill.
   - `cria-server`: OpenAI (`/v1/chat/completions`) & Anthropic (`/v1/messages`) HTTP/SSE API, tool calling, reasoning-effort controls, `/slots` and `/metrics` live telemetry.
@@ -348,3 +348,4 @@ Each recipe under `recipes/hardware/` captures `[meta]`, `[backend]`, `[compute]
   - 32K prefill on Slot 0 induces **< 15% p95 ITL jitter** on decoding Slots 1–7.
   - MTP achieves **≥ 1.6× decode speedup** with lossless acceptance.
   - 16-slot 30-minute soak test passes OpenAI + Anthropic SDK conformance suites with zero VRAM leak (±1% on drain).
+- **Results:** [v0.4 benchmarks](v0.4-benchmarks.md).

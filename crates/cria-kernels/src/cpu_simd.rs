@@ -595,6 +595,64 @@ unsafe fn nv_dot_avx2(data: &[u8], scales: &[u8], x: &[f32]) -> f32 {
     }
 }
 
+/// Packed gate, up and down projections of one expert in host memory.
+#[derive(Clone, Copy)]
+pub enum CpuExpert<'a> {
+    Nvfp4([NvMatrix<'a>; 3]),
+    /// Data and scales per projection.
+    Mxfp4([(&'a [u8], &'a [u8]); 3]),
+}
+
+impl CpuExpert<'_> {
+    fn dot(&self, projection: usize, row: usize, x: &[f32], isa: CpuSimdIsa) -> f32 {
+        match self {
+            Self::Nvfp4(m) => m[projection].dot(row, x),
+            Self::Mxfp4(m) => {
+                let (data, scales) = m[projection];
+                let (d, s) = (x.len() / 2, x.len() / 32);
+                let (data, scales) = (&data[row * d..][..d], &scales[row * s..][..s]);
+                dot_mxfp4_row_isa(data, scales, x, isa)
+            }
+        }
+    }
+}
+
+/// Run several experts at once. Pick `i` applies `experts[i]` to `inputs[i]` and writes
+/// `weights[i]` times the result to row `i` of the returned `[picks, hidden]` values.
+pub fn cpu_experts(
+    experts: &[CpuExpert<'_>],
+    inputs: &[&[f32]],
+    weights: &[f32],
+    inner: usize,
+    hidden: usize,
+) -> Vec<f32> {
+    // Weight rows per task. A task takes some microseconds, which hides the scheduling cost.
+    const ROWS: usize = 32;
+    let isa = detect_cpu_simd_isa();
+    let tasks = |values: &mut Vec<f32>, width: usize, f: &(dyn Fn(usize, usize) -> f32 + Sync)| {
+        let chunks = values.par_chunks_mut(width).enumerate();
+        chunks.for_each(|(pick, row)| {
+            let parts = row.par_chunks_mut(ROWS).enumerate();
+            parts.for_each(|(part, out)| {
+                for (i, y) in out.iter_mut().enumerate() {
+                    *y = f(pick, part * ROWS + i);
+                }
+            });
+        });
+    };
+    let mut act = vec![0.0; experts.len() * inner];
+    tasks(&mut act, inner, &|pick, row| {
+        let gate = experts[pick].dot(0, row, inputs[pick], isa);
+        gate / (1.0 + (-gate).exp()) * experts[pick].dot(1, row, inputs[pick], isa)
+    });
+    let mut out = vec![0.0; experts.len() * hidden];
+    tasks(&mut out, hidden, &|pick, row| {
+        let act = &act[pick * inner..(pick + 1) * inner];
+        weights[pick] * experts[pick].dot(2, row, act, isa)
+    });
+    out
+}
+
 pub fn cpu_moe_expert_ffn_nvfp4(
     x: &[f32],
     [gate, up, down]: [NvMatrix<'_>; 3],

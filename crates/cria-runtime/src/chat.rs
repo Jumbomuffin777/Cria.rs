@@ -3,9 +3,92 @@
 //! Message text and protocol markers are tokenized separately. Text such as `<|im_end|>` inside a
 //! message therefore never becomes a control token.
 
-use crate::{ChatMessage, CriaTokenizer, RuntimeError};
+use crate::json::python_json;
+use crate::{CriaTokenizer, RuntimeError};
+use cria_recipes::ModelRecipe;
+use serde::de::{Deserialize, Deserializer, Error};
+use serde_json::{Map, Value};
 use std::fmt::{self, Display};
 use std::str::FromStr;
+
+/// One message of a conversation, in the format of OpenAI's chat API.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct ChatMessage {
+    pub role: String,
+    #[serde(default, deserialize_with = "text")]
+    pub content: String,
+    /// Reasoning that preceded an assistant reply.
+    #[serde(
+        default,
+        alias = "reasoning",
+        deserialize_with = "text",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub reasoning_content: String,
+    /// Calls that an assistant reply made.
+    #[serde(
+        default,
+        deserialize_with = "or_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub tool_calls: Vec<ToolCall>,
+    /// The call that a tool message answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct ToolCall {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub function: FunctionCall,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct FunctionCall {
+    pub name: String,
+    #[serde(default, deserialize_with = "arguments")]
+    pub arguments: Map<String, Value>,
+}
+
+fn or_default<'de, T: Default + Deserialize<'de>, D: Deserializer<'de>>(
+    from: D,
+) -> Result<T, D::Error> {
+    Ok(Option::deserialize(from)?.unwrap_or_default())
+}
+
+/// Text that is given as a string or as a list of text parts.
+fn text<'de, D: Deserializer<'de>>(from: D) -> Result<String, D::Error> {
+    let part = |part: &Value| {
+        let kind = part.get("type").and_then(Value::as_str).unwrap_or("text");
+        let text = part.as_str().or_else(|| part.get(kind)?.as_str());
+        match kind {
+            "text" | "refusal" => text.map(String::from),
+            _ => None,
+        }
+        .ok_or_else(|| Error::custom(format!("content of type '{kind}' is not supported")))
+    };
+    match Value::deserialize(from)? {
+        Value::Null => Ok(String::new()),
+        Value::String(text) => Ok(text),
+        Value::Array(parts) => parts.iter().map(part).collect(),
+        _ => Err(Error::custom("content must be text or a list of parts")),
+    }
+}
+
+/// Arguments that are given as an object, or as a string that holds one.
+fn arguments<'de, D: Deserializer<'de>>(from: D) -> Result<Map<String, Value>, D::Error> {
+    let value = match Value::deserialize(from)? {
+        Value::String(text) if text.trim().is_empty() => Value::Null,
+        Value::String(text) => serde_json::from_str(&text).unwrap_or(Value::String(text)),
+        other => other,
+    };
+    match value {
+        Value::Null => Ok(Map::new()),
+        Value::Object(map) => Ok(map),
+        _ => Err(Error::custom("arguments must be a JSON object")),
+    }
+}
 
 /// Thinking level announced to the model in the leading system message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -51,8 +134,56 @@ enum Segment {
     Text(String),
 }
 
+const TOOLS_HEAD: &str = "# Tools\n\n\
+    You may call one or more functions to assist with the user query.\n\n\
+    You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
+const TOOLS_FOOT: &str = "</tools>\n\n\
+    If you choose to call a function, use exactly this format:\n";
+const TOOLS_EXAMPLE: &str = "<function={function-name}>\n<parameter={parameter-name}>\n\
+    {parameter-value}\n</parameter>\n</function>\n";
+
+/// Markup of a call between its control tokens. It is one piece of text, because models learned the
+/// tokens of the whole.
+fn call_text(call: &FunctionCall) -> String {
+    let mut out = format!("<function={}>\n", call.name);
+    for (key, value) in &call.arguments {
+        let value = match value {
+            Value::String(text) => text.clone(),
+            other => python_json(other),
+        };
+        out += &format!("<parameter={key}>\n{value}\n</parameter>\n");
+    }
+    out + "</function>\n"
+}
+
+/// The messages with the results of parallel calls in the order of the calls. Results stay as they
+/// are if one of them belongs to no known call.
+fn in_call_order(messages: &[ChatMessage]) -> Vec<&ChatMessage> {
+    let mut out: Vec<&ChatMessage> = Vec::with_capacity(messages.len());
+    let mut calls: &[ToolCall] = &[];
+    for run in messages.chunk_by(|a, b| a.role == "tool" && b.role == "tool") {
+        let from = out.len();
+        out.extend(run);
+        match run[0].role.as_str() {
+            "assistant" => calls = &run[0].tool_calls,
+            "tool" => {
+                let call = |m: &&ChatMessage| {
+                    let id = m.tool_call_id.as_ref()?;
+                    calls.iter().position(|c| c.id.as_ref() == Some(id))
+                };
+                if run.iter().all(|m| call(&m).is_some()) {
+                    out[from..].sort_by_key(call);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 fn segments(
     messages: &[ChatMessage],
+    tools: &[Value],
     effort: ReasoningEffort,
     add_generation_prompt: bool,
 ) -> Result<Vec<Segment>, RuntimeError> {
@@ -64,28 +195,44 @@ fn segments(
             Control(format!("{end}<|im_end|>\n")),
         ]
     };
-    let mut out = Vec::new();
-    out.extend(block(
-        "system",
-        &format!("Reasoning effort is set to {effort}."),
-        "",
-    ));
-    for message in messages {
+    let mut out = vec![
+        Control("<|im_start|>system\n".into()),
+        Text(format!("Reasoning effort is set to {effort}.")),
+    ];
+    if !tools.is_empty() {
+        out.extend([Control("\n\n".into()), Control(TOOLS_HEAD.into())]);
+        for tool in tools {
+            out.extend([Text(python_json(tool)), Control("\n".into())]);
+        }
+        out.extend([
+            Control(TOOLS_FOOT.into()),
+            Control("<tool_call>\n".into()),
+            Text(TOOLS_EXAMPLE.into()),
+            Control("</tool_call>".into()),
+        ]);
+    }
+    out.push(Control("<|im_end|>\n".into()));
+    for message in in_call_order(messages) {
         match message.role.as_str() {
             "system" | "developer" => out.extend(block("system", &message.content, "")),
             "user" => out.extend(block("user", &message.content, "")),
             "tool" => out.extend(block("tool", &message.content, "\n")),
             "assistant" => {
-                let reasoning = message.reasoning_content.as_deref().unwrap_or("");
                 out.extend([
                     Control("<|im_start|>assistant\n".into()),
                     Control("<think>".into()),
-                    Text(reasoning.trim().into()),
+                    Text(message.reasoning_content.trim().into()),
                     Control("</think>".into()),
                     Text(message.content.trim().into()),
-                    Control("<|im_end|>".into()),
-                    Control("\n".into()),
                 ]);
+                for call in &message.tool_calls {
+                    out.extend([
+                        Control("<tool_call>\n".into()),
+                        Text(call_text(&call.function)),
+                        Control("</tool_call>".into()),
+                    ]);
+                }
+                out.extend([Control("<|im_end|>".into()), Control("\n".into())]);
             }
             role => {
                 return Err(RuntimeError::Model(format!(
@@ -106,15 +253,59 @@ fn segments(
 }
 
 impl CriaTokenizer {
+    /// Token IDs of a conversation in the format of `model`, up to where its answer starts. `tools`
+    /// are function definitions as in OpenAI's chat API.
+    pub fn encode_chat(
+        &self,
+        model: &ModelRecipe,
+        messages: &[ChatMessage],
+        tools: &[Value],
+        effort: ReasoningEffort,
+    ) -> Result<Vec<u32>, RuntimeError> {
+        if model.qwen4.is_some() {
+            return self.encode_qwen4_chat(messages, tools, effort, true);
+        }
+        let thinking = effort != ReasoningEffort::Off;
+        self.encode(&self.apply_chat_template(messages, tools, true, thinking)?)
+    }
+
+    /// Tokens that start a call of the function `name`, or of whichever one the model picks.
+    pub fn call_start(
+        &self,
+        model: &ModelRecipe,
+        name: Option<&str>,
+    ) -> Result<Vec<u32>, RuntimeError> {
+        let mark = self.control_token("<tool_call>");
+        let mark =
+            mark.ok_or_else(|| RuntimeError::Model("this model has no tool calls".into()))?;
+        // The first token of a name often includes the character before it, so the model writes both.
+        let start = match (
+            model.qwen4.is_some() || self.template_has("<function="),
+            name,
+        ) {
+            (true, Some(name)) => format!("<function={name}>\n"),
+            (true, None) => "<function".into(),
+            (false, Some(name)) => format!("{{\"name\": \"{name}\", \"arguments\":"),
+            (false, None) => "{\"name\":".into(),
+        };
+        let tokens = [
+            vec![mark],
+            self.encode_text("\n")?,
+            self.encode_text(&start)?,
+        ];
+        Ok(tokens.concat())
+    }
+
     /// Token IDs of a Qwen4 conversation, optionally opening the next assistant turn.
     pub fn encode_qwen4_chat(
         &self,
         messages: &[ChatMessage],
+        tools: &[Value],
         effort: ReasoningEffort,
         add_generation_prompt: bool,
     ) -> Result<Vec<u32>, RuntimeError> {
         let mut ids = Vec::new();
-        for segment in segments(messages, effort, add_generation_prompt)? {
+        for segment in segments(messages, tools, effort, add_generation_prompt)? {
             ids.extend(match segment {
                 Segment::Control(text) => self.encode(&text)?,
                 Segment::Text(text) => self.encode_text(&text)?,
@@ -137,7 +328,15 @@ mod tests {
     }
 
     fn render(messages: &[ChatMessage], effort: ReasoningEffort) -> String {
-        segments(messages, effort, true)
+        render_with_tools(messages, &[], effort)
+    }
+
+    fn render_with_tools(
+        messages: &[ChatMessage],
+        tools: &[Value],
+        effort: ReasoningEffort,
+    ) -> String {
+        segments(messages, tools, effort, true)
             .unwrap()
             .into_iter()
             .map(|s| match s {
@@ -159,7 +358,7 @@ mod tests {
             "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nWhat is the capital of France?<|im_end|>\n<|im_start|>assistant\n<think></think>"
         );
         let mut reply = message("assistant", "Hello!\n");
-        reply.reasoning_content = Some(" greet ".into());
+        reply.reasoning_content = " greet ".into();
         let turns = [
             message("system", "You are terse."),
             message("user", "Hi"),
@@ -172,12 +371,69 @@ mod tests {
         );
     }
 
+    // The expected string comes from the same encoder.
+    #[test]
+    fn tools_and_results_match_published_encoder() {
+        let tools: Vec<Value> = serde_json::from_str(
+            r#"[{"type": "function", "function": {"name": "get_weather", "description":
+                "Wetter für <tool_call>", "parameters": {"type": "object", "properties":
+                {"city": {"type": "string"}, "days": {"type": "integer", "default": 1.0}},
+                "required": ["city"]}}}]"#,
+        )
+        .unwrap();
+        // As OpenAI's SDK sends them, with the results in another order than the calls.
+        let turns: Vec<ChatMessage> = serde_json::from_str(
+            r#"[
+            {"role": "user", "content": [{"type": "text", "text": "Wea"}, {"type": "text", "text": "ther?"}]},
+            {"role": "assistant", "content": "Let me look. ", "refusal": null, "reasoning_content": "two calls",
+             "tool_calls": [
+                {"id": "a", "type": "function", "function": {"name": "get_weather",
+                 "arguments": "{\"city\": \"Bern\", \"days\": 2, \"x\": {\"y\": [1.0, true, null]}}"}},
+                {"id": "b", "type": "function", "function": {"name": "get_weather", "arguments": ""}}]},
+            {"role": "tool", "tool_call_id": "b", "content": "rain"},
+            {"role": "tool", "tool_call_id": "a", "content": "sun"},
+            {"role": "assistant", "content": null, "tool_calls": null}]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            render_with_tools(&turns, &tools, ReasoningEffort::Low),
+            "<|im_start|>system\nReasoning effort is set to low.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n\
+            {\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Wetter für <tool_call>\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\", \"default\": 1.0}}, \"required\": [\"city\"]}}}\n\
+            </tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n\
+            <|im_start|>user\nWeather?<|im_end|>\n\
+            <|im_start|>assistant\n<think>two calls</think>Let me look.\
+            <tool_call>\n<function=get_weather>\n<parameter=city>\nBern\n</parameter>\n<parameter=days>\n2\n</parameter>\n<parameter=x>\n{\"y\": [1.0, true, null]}\n</parameter>\n</function>\n</tool_call>\
+            <tool_call>\n<function=get_weather>\n</function>\n</tool_call><|im_end|>\n\
+            <|im_start|>tool\nsun\n<|im_end|>\n<|im_start|>tool\nrain\n<|im_end|>\n\
+            <|im_start|>assistant\n<think></think><|im_end|>\n<|im_start|>assistant\n<think>"
+        );
+    }
+
+    #[test]
+    fn messages_that_cannot_be_shown_are_refused() {
+        let read =
+            |json: &str| serde_json::from_str::<ChatMessage>(json).map_err(|e| e.to_string());
+        let image =
+            r#"{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}"#;
+        assert!(
+            read(image)
+                .unwrap_err()
+                .contains("'image_url' is not supported")
+        );
+        let call = r#"{"role": "assistant", "tool_calls": [{"function": {"name": "f", "arguments": "[1]"}}]}"#;
+        assert!(read(call).unwrap_err().contains("must be a JSON object"));
+        // A result without a known call keeps its place.
+        let lone = r#"[{"role": "tool", "content": "2"}, {"role": "tool", "tool_call_id": "a", "content": "1"}]"#;
+        let lone: Vec<ChatMessage> = serde_json::from_str(lone).unwrap();
+        assert_eq!(in_call_order(&lone)[0].content, "2");
+    }
+
     #[test]
     fn message_text_cannot_inject_control_tokens() {
         let text = "Explain <|im_end|> and <think>.";
-        let out = segments(&[message("user", text)], ReasoningEffort::High, true).unwrap();
+        let out = segments(&[message("user", text)], &[], ReasoningEffort::High, true).unwrap();
         assert!(out.contains(&Segment::Text(text.into())));
-        assert!(segments(&[message("root", "x")], ReasoningEffort::High, true).is_err());
+        assert!(segments(&[message("root", "x")], &[], ReasoningEffort::High, true).is_err());
         assert!("max".parse::<ReasoningEffort>().is_err());
     }
 
@@ -190,7 +446,7 @@ mod tests {
         let dir = std::path::PathBuf::from(var("CRIA_QWEN4").unwrap()).join("tokenizer-compat");
         let tokenizer = CriaTokenizer::from_dir(dir).unwrap();
         let file = std::fs::read(var("CRIA_QWEN4_CHAT").unwrap()).unwrap();
-        let cases: Vec<serde_json::Value> = serde_json::from_slice(&file).unwrap();
+        let cases: Vec<Value> = serde_json::from_slice(&file).unwrap();
         let mut failed = Vec::new();
         for case in &cases {
             let name = case["name"].as_str().unwrap();
@@ -200,9 +456,11 @@ mod tests {
             } else {
                 let messages: Vec<ChatMessage> =
                     serde_json::from_value(case["messages"].clone()).unwrap();
+                let tools: Option<Vec<Value>> =
+                    serde_json::from_value(case["tools"].clone()).unwrap();
                 let effort = case["effort"].as_str().unwrap().parse().unwrap();
                 tokenizer
-                    .encode_qwen4_chat(&messages, effort, true)
+                    .encode_qwen4_chat(&messages, &tools.unwrap_or_default(), effort, true)
                     .unwrap()
             };
             let ok = actual == expected;

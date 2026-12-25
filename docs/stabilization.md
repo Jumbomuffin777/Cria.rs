@@ -1,4 +1,4 @@
-# v0.3.5 validation and limits
+# v0.4 validation and limits
 
 ## Execution plans
 
@@ -15,11 +15,9 @@ cria run --bundle qwen3.cria --plan plan.json --backend cuda \
 
 Use UTF-8 JSON for the plan. Match the slot capacity, KV format and checkpoint limit between planning and execution. A plan can assign contiguous layers to multiple devices. Check that the ordinals match the selected backend, particularly on mixed-vendor systems. Each pipeline stage gets its own per-layer VRAM cap. Stage transfers use host memory. Tensor and expert parallel plans are unsupported by this loader.
 
-`--slots` sets capacity and defaults to one. Supply one `--extra-tokens` CSV per additional request. For example, `--slots 2 --prompt-tokens 1,42,7 --extra-tokens 1,42,9` runs two prompts. `--kv-format fp16`, `fp8` and `int8` use the paged cache even with one slot.
+`--slots` sets capacity and defaults to one. Supply one `--extra-tokens` CSV per additional request. For example, `--slots 2 --prompt-tokens 1,42,7 --extra-tokens 1,42,9` runs two prompts. Qwen4 on one device runs in [batched steps](serving.md) that keep all sequence state in VRAM. Other models keep the pages of several slots in host memory.
 
-`--checkpoint-mib` defaults to 256. It limits retained DeltaNet snapshot payloads, including convolution and PLE history. Qwen4 snapshots use VRAM. Active sequence states, KV pages and output queues have separate lifetimes. A budget smaller than a recurrent snapshot disables reuse for that model. The runtime retains complete prefix pages until eviction. Applications that step slots manually should collect finished requests with `take_outputs()`.
-
-The planner estimates tensor and cache storage. Leave room for driver allocations, temporary buffers and allocator overhead. Single-slot F32 runs keep their KV cache on the device. Qwen4 recurrent state, its snapshots and the lexical history always live there, so a single Qwen4 sequence reads back only its logits. Paged KV lives on the host, which costs one readback per attention layer. Tiered expert overflow also uses host data. Plans count total VRAM, not what other programs already use. The original tiny hybrid fixture uses its legacy reference path.
+The planner estimates tensor and cache storage, starting from the memory that is free when it runs. Leave room for driver allocations. Single-slot runs of other models keep their exact cache on the device. The original tiny hybrid fixture uses its legacy reference path. Pipeline plans over several devices run token by token.
 
 ## Reproducing checks
 
@@ -30,11 +28,13 @@ cargo test -p cria-cli --features vulkan,cuda -- --nocapture
 cargo test -p cria-planner native_adapter_reports_memory_without_cuda -- --ignored --nocapture
 ```
 
+The tests of [the server](server.md#tests) need no GPU, and CI also runs both official SDKs against it.
+
 The dual-backend suite checks MXFP4 and NVFP4 expert execution, paged and contiguous logits, repeated requests, eviction and a two-stage plan. Both stages use one physical client in the automated test. A cross-device check needs two physical GPUs. Compare greedy token IDs from the same prompt and bundle with and without a pipeline plan that assigns layers to both cards.
 
 ## Qwen4 checkpoint coverage
 
-The importer checks the full Safetensors index against shard filenames and keys. It splits fused experts into logical projections and consumes scale tensors and integer metadata separately. Decoder names and shapes are checked against the recipe before packing. Vision and MTP tensors are retained as auxiliary weights. Generation currently runs the text decoder. The independent CPU reference supports the legacy fixture only for hybrid models.
+The importer checks the full Safetensors index against shard filenames and keys. It splits fused experts into logical projections and consumes scale tensors and integer metadata separately. Decoder names and shapes are checked against the recipe before packing. Vision tensors are retained as auxiliary weights. Generation runs the text decoder, and the MTP layer drafts for it. The independent CPU reference supports the legacy fixture only for hybrid models.
 
 Validate each local [BF16](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/c93e56b88723044caa5fb44d752795e41f7a0cc8) or [FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/tree/96ea0a8503cae69ab63ba4710bce595e50d2998e) directory by setting `CRIA_QWEN4` to the directory containing the index and shards.
 
@@ -64,6 +64,19 @@ export CRIA_QWEN4_CHAT=parity/chat_cases.json
 cargo test -p cria-runtime token_ids_match -- --ignored --nocapture
 ```
 
+`batched_steps_match_reference` runs all prompts side by side in the same batched steps, in chunks of changing size. A reference made with `--mtp` also covers the draft layer. `CRIA_QWEN4_BUDGET=14` limits the VRAM to 14 GiB, so that a part of the experts runs on the CPU.
+
 The prompts cover chat turns, repeated EOS tokens that restart the n-gram history, mixed scripts, and 2,300 tokens that cross the point where sparse attention starts to drop groups. The test compares logits, the top token and the output of every mixer, expert block and layer. With `CRIA_QWEN4_GENERATE` it also writes greedy continuations as a new prompt file. Run the reference on that file to check each generated token.
 
 `--override PATTERN=KIND:DIR` takes matching tensors from another source. It attributes quantization loss to one component, for example `--weights hf:$CRIA_QWEN4 --override "experts=cria:qwen4.cria"`.
+
+## Limits
+
+- Batched steps need Qwen4 and one device. Other models and pipeline plans run token by token behind the same scheduler and server.
+- Experts that run on the CPU round differently, so answers can differ between runs where two tokens are almost equally likely. [Results do not depend on the load](serving.md#results-do-not-depend-on-the-load) has the details.
+- Vulkan last ran real weights on a [Radeon](v0.4-benchmarks.md#vulkan-on-a-radeon). On an RTX 4090, that has not been repeated since plans respect the VRAM that is free.
+- Vulkan needs subgroups of 32 or 64 lanes, as NVIDIA and AMD have them. `cria` refuses other devices, such as Intel's, because the kernels would add up wrong rows there.
+- Vulkan drivers have no subnormal numbers, so the seven smallest FP8 numbers are read as zero. In real Qwen4 weights, that is 1.6e-6 of a matrix's norm.
+- A drafter that is a second model was only tested with small synthetic models.
+- `ScaledMma` is a hook for Blackwell's block-scaled matrix units. It is unverified, and nothing implements it.
+- The server does not enforce output formats, returns no probabilities, and takes no images.

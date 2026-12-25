@@ -18,6 +18,11 @@ pub struct GpuDeviceInfo {
     pub vendor: String,
     pub vendor_id: u32,
     pub total_vram_bytes: u64,
+    /// Memory that no program uses right now, where the driver reports it.
+    #[serde(default)]
+    pub free_vram_bytes: Option<u64>,
+    #[serde(default)]
+    pub driver_version: Option<String>,
     pub compute_capability: Option<(i32, i32)>,
     pub sm_count: Option<i32>,
     pub warp_size: Option<i32>,
@@ -61,7 +66,22 @@ pub struct SystemProbe {
     pub cpu: CpuInfo,
     pub total_ram_bytes: u64,
     pub available_ram_bytes: u64,
+    /// Memory that the system can still promise to programs, where it has a hard limit.
+    #[serde(default)]
+    pub available_commit_bytes: Option<u64>,
     pub storage: Vec<StorageInfo>,
+}
+
+impl SystemProbe {
+    /// The first GPU for CUDA, or else for Vulkan. An integrated one only counts if there is no other.
+    pub fn first_gpu(&self, cuda: bool) -> Option<&GpuDeviceInfo> {
+        let fits = |gpu: &&GpuDeviceInfo| match cuda {
+            true => gpu.supports_cuda,
+            false => gpu.supports_vulkan,
+        };
+        let gpus = self.gpus.iter().filter(fits);
+        gpus.min_by_key(|gpu| gpu.is_integrated)
+    }
 }
 
 /// Probe local GPUs (CUDA + Vulkan/Metal), CPU SIMD, RAM, and disks.
@@ -159,6 +179,7 @@ pub fn probe_system(bench_io: bool) -> SystemProbe {
         },
         total_ram_bytes: sys.total_memory(),
         available_ram_bytes: sys.available_memory(),
+        available_commit_bytes: crate::commit::available_bytes(),
         storage,
     }
 }
@@ -178,6 +199,7 @@ fn probe_cuda_devices() -> Vec<GpuDeviceInfo> {
         {
             return out;
         }
+        let driver = crate::nvml::driver_version();
         for i in 0..count {
             let mut dev = 0;
             if cuDeviceGet(&mut dev, i) != cudarc::driver::sys::cudaError_enum::CUDA_SUCCESS {
@@ -250,6 +272,8 @@ fn probe_cuda_devices() -> Vec<GpuDeviceInfo> {
                 vendor: "nvidia".into(),
                 vendor_id: 0x10DE,
                 total_vram_bytes: total_mem as u64,
+                free_vram_bytes: pci_bus_id.as_deref().and_then(crate::nvml::free_bytes),
+                driver_version: driver.clone(),
                 compute_capability: cc,
                 sm_count,
                 warp_size,
@@ -322,12 +346,15 @@ fn probe_wgpu_devices() -> Vec<GpuDeviceInfo> {
             _ => "other",
         }
         .to_string();
+        let (total, free) = adapter_memory(&adapter);
         out.push(GpuDeviceInfo {
             index: i,
             name: info.name,
             vendor,
             vendor_id: info.vendor,
-            total_vram_bytes: adapter_memory(&adapter),
+            total_vram_bytes: total,
+            free_vram_bytes: free,
+            driver_version: Some(info.driver_info).filter(|d| !d.is_empty()),
             compute_capability: None,
             sm_count: None,
             warp_size: None,
@@ -447,38 +474,113 @@ fn bench_temp_io() -> (Option<std::path::PathBuf>, Option<f64>, Option<f64>) {
 
 #[cfg(test)]
 #[test]
+fn integrated_gpus_are_the_last_choice() {
+    let gpu = |index: usize, is_integrated: bool, supports_cuda: bool| GpuDeviceInfo {
+        index,
+        name: String::new(),
+        vendor: String::new(),
+        vendor_id: 0,
+        total_vram_bytes: 0,
+        free_vram_bytes: None,
+        driver_version: None,
+        compute_capability: None,
+        sm_count: None,
+        warp_size: None,
+        pci_bus_id: None,
+        supports_cuda,
+        supports_vulkan: true,
+        supports_metal: false,
+        is_integrated,
+    };
+    let first = |gpus: &[GpuDeviceInfo], cuda: bool| {
+        let probe = SystemProbe {
+            gpus: gpus.to_vec(),
+            peer_links: Vec::new(),
+            cpu: CpuInfo {
+                brand: String::new(),
+                physical_cores: 0,
+                logical_threads: 0,
+                simd_features: Vec::new(),
+            },
+            total_ram_bytes: 0,
+            available_ram_bytes: 0,
+            available_commit_bytes: None,
+            storage: Vec::new(),
+        };
+        probe.first_gpu(cuda).map(|gpu| gpu.index)
+    };
+    let [shared, amd, nvidia] = [
+        gpu(0, true, false),
+        gpu(1, false, false),
+        gpu(2, false, true),
+    ];
+    let all = [shared, amd, nvidia];
+    assert_eq!(first(&all, false), Some(1));
+    assert_eq!(first(&all, true), Some(2));
+    assert_eq!(first(&all[..1], false), Some(0));
+    assert_eq!(first(&all[..1], true), None);
+}
+
+#[cfg(test)]
+#[test]
 #[ignore = "requires a Vulkan or Metal GPU"]
 fn native_adapter_reports_memory_without_cuda() {
     let adapters = probe_wgpu_devices();
     assert!(!adapters.is_empty());
     for device in adapters {
-        eprintln!("{} reports {} bytes", device.name, device.total_vram_bytes);
+        eprintln!(
+            "{} reports {} bytes, {:?} free",
+            device.name, device.total_vram_bytes, device.free_vram_bytes
+        );
         assert!(device.total_vram_bytes > 0);
+        assert!(
+            device
+                .free_vram_bytes
+                .is_none_or(|free| free <= device.total_vram_bytes)
+        );
     }
 }
 
-fn adapter_memory(adapter: &wgpu::Adapter) -> u64 {
+/// Total device memory, and what the system lets a new process use of it.
+fn adapter_memory(adapter: &wgpu::Adapter) -> (u64, Option<u64>) {
     // SAFETY: read-only query while the adapter guard keeps the instance/device alive.
     #[cfg(not(target_vendor = "apple"))]
     unsafe {
         if let Some(vk) = adapter.as_hal::<wgpu::hal::api::Vulkan>() {
-            let mem = vk
-                .shared_instance()
-                .raw_instance()
-                .get_physical_device_memory_properties(vk.raw_physical_device());
-            return mem.memory_heaps[..mem.memory_heap_count as usize]
+            let instance = vk.shared_instance().raw_instance();
+            let device = vk.raw_physical_device();
+            let supported = instance
+                .enumerate_device_extension_properties(device)
+                .unwrap_or_default()
                 .iter()
-                .filter(|heap| heap.flags.contains(ash::vk::MemoryHeapFlags::DEVICE_LOCAL))
-                .map(|heap| heap.size)
-                .sum();
+                .any(|e| e.extension_name_as_c_str() == Ok(ash::ext::memory_budget::NAME));
+            let mut budget = ash::vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+            let mut memory = ash::vk::PhysicalDeviceMemoryProperties2::default();
+            if supported {
+                memory = memory.push_next(&mut budget);
+            }
+            instance.get_physical_device_memory_properties2(device, &mut memory);
+            let heaps = memory.memory_properties;
+            let local: Vec<usize> = (0..heaps.memory_heap_count as usize)
+                .filter(|&i| {
+                    let flags = heaps.memory_heaps[i].flags;
+                    flags.contains(ash::vk::MemoryHeapFlags::DEVICE_LOCAL)
+                })
+                .collect();
+            let total = local.iter().map(|&i| heaps.memory_heaps[i].size).sum();
+            let free = supported.then(|| {
+                let left = |&i: &usize| budget.heap_budget[i].saturating_sub(budget.heap_usage[i]);
+                local.iter().map(left).sum()
+            });
+            return (total, free);
         }
     }
     #[cfg(target_vendor = "apple")]
     unsafe {
         use objc2_metal::MTLDevice;
         if let Some(metal) = adapter.as_hal::<wgpu::hal::api::Metal>() {
-            return metal.raw_device().recommendedMaxWorkingSetSize();
+            return (metal.raw_device().recommendedMaxWorkingSetSize(), None);
         }
     }
-    0
+    (0, None)
 }

@@ -17,6 +17,9 @@ Rust implementation, so it also checks the packer.
 `prompts.json` is a list of {"name": str, "tokens": [int], "keep": [int]}. `keep` lists the
 positions whose logits and activations are stored (all positions when omitted).
 
+With `--mtp`, `NAME.mtp_logits` holds the logits of the checkpoint's draft layer after each kept
+position and the token that follows it. The last position has no known successor and is left out.
+
 `NAME.router_margin` holds, per layer and token, how far the last selected expert is ahead of the
 first rejected one. Where that is within rounding error, a correct runtime may choose differently.
 Requires torch, numpy, safetensors and transformers >= 5.27.
@@ -36,11 +39,22 @@ import torch
 from safetensors.torch import save_file
 from torch import nn
 from transformers import AutoConfig
+from transformers.cache_utils import MtpCache
+from transformers.modeling_layers import MtpModel
 from transformers.models.qwen4_moe import modeling_qwen4_moe as qwen4
 
 E4M3 = torch.arange(256, dtype=torch.uint8).view(torch.float8_e4m3fn).to(torch.float32)
 E2M1 = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6], dtype=torch.float32)
 
+
+# Published names of the draft layer's tensors, by the start of their name in `MtpLayerHC`.
+MTP_NAMES = {
+    "enorm.": "pre_fc_norm_embedding.",
+    "hnorm.": "pre_fc_norm_hidden.",
+    "e_proj.": "fc_embedding.",
+    "h_proj.": "fc_hidden.",
+    "mtp_block.": "layers.0.",
+}
 
 POOL = ThreadPoolExecutor(16)
 
@@ -231,43 +245,42 @@ class Streamer:
         self.source, self.lock = source, threading.Lock()
         self.barrier, self.seconds = threading.Barrier(prompts), 0.0
 
+    def load(self, module, prefix, renames=()):
+        """Load all weights of a module. `renames` maps starts of its names to published ones."""
+        start = time.time()
+        for name, parameter in list(module.named_parameters()):
+            old = next((old for old in renames if name.startswith(old)), "")
+            key = prefix + (renames[old] + name[len(old) :] if old else name)
+            if name.endswith("experts.gate_up_proj") or name.endswith("experts.down_proj"):
+                base, leaf = key.rsplit(".", 1)
+                count, rows, cols = parameter.shape
+                parts = ("gate", "up") if leaf == "gate_up_proj" else ("down",)
+                value = torch.empty(count, rows, cols, device=self.source.device)
+                step = rows // len(parts)
+                for i, part in enumerate(parts):
+                    for first in range(0, count, 64):
+                        group = range(first, min(first + 64, count))
+                        weights = self.source.load([f"{base}.{e}.{part}_proj.weight" for e in group])
+                        value[first : group.stop, i * step : (i + 1) * step] = weights
+            else:
+                value = self.source.load([key])[0]
+            assert value.shape == parameter.shape, (key, value.shape)
+            assign(module, name, value)
+        for name, _ in list(module.named_buffers()):
+            assign(module, name, self.source.integers(prefix + name).to(self.source.device))
+        self.seconds += time.time() - start
+
     def attach(self, module, prefix):
-        names = [name for name, _ in module.named_parameters()]
-        buffers = [name for name, _ in module.named_buffers()]
-
-        def load():
-            start = time.time()
-            for name in names:
-                key = prefix + name
-                if name.endswith("experts.gate_up_proj") or name.endswith("experts.down_proj"):
-                    base, leaf = key.rsplit(".", 1)
-                    count, rows, cols = module.get_parameter(name).shape
-                    parts = ("gate", "up") if leaf == "gate_up_proj" else ("down",)
-                    value = torch.empty(count, rows, cols, device=self.source.device)
-                    step = rows // len(parts)
-                    for i, part in enumerate(parts):
-                        for first in range(0, count, 64):
-                            group = range(first, min(first + 64, count))
-                            weights = self.source.load([f"{base}.{e}.{part}_proj.weight" for e in group])
-                            value[first : group.stop, i * step : (i + 1) * step] = weights
-                else:
-                    value = self.source.load([key])[0]
-                assert value.shape == module.get_parameter(name).shape, (key, value.shape)
-                assign(module, name, value)
-            for name in buffers:
-                assign(module, name, self.source.integers(prefix + name).to(self.source.device))
-            self.seconds += time.time() - start
-
         def enter(*_):
             if self.barrier.wait() == 0:
-                load()
+                self.load(module, prefix)
             self.barrier.wait()
             self.lock.acquire()
 
         def leave(*_):
             self.lock.release()
             if self.barrier.wait() == 0:
-                for name in names:
+                for name, _ in list(module.named_parameters()):
                     assign(module, name, torch.empty_like(module.get_parameter(name), device="meta"))
             self.barrier.wait()
 
@@ -283,6 +296,7 @@ def main():
         "--override", action="append", default=[], help="PATTERN=KIND:DIR, repeatable: tensors to take from elsewhere"
     )
     args.add_argument("--prompts", required=True)
+    args.add_argument("--mtp", action="store_true", help="also run the draft layer")
     args.add_argument("--out", required=True)
     args.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = args.parse_args()
@@ -342,6 +356,39 @@ def main():
         streamer.attach(layer, f"model.layers.{i}.")
     streamer.attach(model.model.hyper_connection_mixer, "model.hyper_connection_mixer.")
     streamer.attach(model.lm_head, "lm_head.")
+    streams = {}
+    if args.mtp:
+
+        def keep_streams(_module, _inputs, output):
+            value = output[0] if isinstance(output, tuple) else output
+            streams[context.name] = value.cpu()
+
+        model.model.layers[-1].register_forward_hook(keep_streams)
+
+    def draft():
+        """Logits after token `i + 1` for every kept position `i`, given the streams of `i`.
+
+        As in generation, only the last row of a pass counts. The official mask lets earlier rows see
+        one entry too many, which does not affect the cache.
+        """
+        with torch.device("meta"):
+            mtp = MtpModel(model, 1).eval()
+        Streamer(source, 1).load(mtp.layers[0], "mtp.", MTP_NAMES)
+        head = source.load(["lm_head.weight"])[0]
+        for prompt in prompts:
+            name, tokens = prompt["name"], torch.tensor([prompt["tokens"]], device=device)
+            hidden = streams.pop(name).to(device)
+            cache = MtpCache(config=model.config.get_mtp_config())
+            logits, start = [], 0
+            for last in result[f"{name}.keep"].tolist():
+                if last + 1 == tokens.shape[1]:
+                    break
+                rows = slice(start, last + 1)
+                positions = torch.arange(start + 1, last + 2, device=device)[None]
+                out = mtp.forward_layer(0, hidden[:, rows], positions, cache, input_ids=tokens[:, start + 1 : last + 2])
+                logits.append((out[0, -1] @ head.T).float().cpu())
+                start = last + 1
+            result[f"{name}.mtp_logits"] = torch.stack(logits)
 
     failures = []
 
@@ -370,6 +417,9 @@ def main():
         thread.join()
     if failures:
         raise failures[0]
+    if args.mtp:
+        with torch.inference_mode():
+            draft()
 
     save_file(result, args.out, metadata={"weights": kind, "dtype": "float32"})
     for prompt in prompts:

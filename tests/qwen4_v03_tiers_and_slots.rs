@@ -20,8 +20,8 @@ use cria_recipes::QuantFormat;
 use cria_recipes::{ModelRecipe, QuantRecipe};
 #[cfg(any(feature = "vulkan", feature = "cuda"))]
 use cria_runtime::{
-    ChatMessage, CriaTokenizer, GpuEngine, KvCacheFormat, Qwen4State, SlotManager,
-    TieredExpertConfig, kl_divergence, top1_argmax,
+    ChatMessage, CriaTokenizer, GpuEngine, KvCacheFormat, Limits, Qwen4State, Request,
+    SequentialExecutor, SlotConfig, SlotManager, TieredExpertConfig, kl_divergence, top1_argmax,
 };
 #[cfg(any(feature = "vulkan", feature = "cuda"))]
 use half::bf16;
@@ -272,8 +272,7 @@ fn run_tiered_expert_test(backend_name: &str, client: cubecl::client::Client) {
         let tiered_cfg = TieredExpertConfig {
             max_vram_experts_per_layer: Some(2),
             max_ram_experts_per_layer: Some(2),
-            promotion_threshold: 2,
-            prefetch_lookahead: 1,
+            ..TieredExpertConfig::default()
         };
         let tiered_eng =
             GpuEngine::load_single_with_config(ocp, client.clone(), tiered_cfg).unwrap();
@@ -325,11 +324,46 @@ fn run_tiered_expert_test(backend_name: &str, client: cubecl::client::Client) {
     }
 }
 
+/// A greedy request whose last logits are compared.
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
+fn with_logits(prompt: &[u32], max_new_tokens: usize) -> Request {
+    Request {
+        prompt: prompt.to_vec(),
+        max_new_tokens,
+        logits: true,
+        ..Request::default()
+    }
+}
+
+/// Slots over the token-by-token path, which every model supports.
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
+fn slot_manager(
+    engine: &Arc<GpuEngine>,
+    slots: usize,
+    pages: usize,
+    format: KvCacheFormat,
+    snapshots: usize,
+) -> SlotManager {
+    let limits = Limits {
+        slots,
+        rows: 16,
+        outputs: slots,
+        context: engine.model.dimensions.max_position_embeddings,
+        pages,
+        drafts: 0,
+        snapshots,
+        vocab: 0,
+        recurrent: false,
+    };
+    let executor = SequentialExecutor::new(Arc::clone(engine), format, limits);
+    SlotManager::new(Box::new(executor), SlotConfig::default())
+}
+
 #[cfg(any(feature = "vulkan", feature = "cuda"))]
 fn run_radix_8_slots_test(backend_name: &str, client: cubecl::client::Client) {
     let tmp = TempDir::new().unwrap();
     let (model, ocp) = build_tiny_qwen4_bundle(&tmp);
-    let eng = GpuEngine::load_single(ocp, client).unwrap();
+    let eng = Arc::new(GpuEngine::load_single(ocp, client).unwrap());
 
     // 256-token shared prefix (16 pages of page_size=16) + 8 distinct 16-token suffixes
     let shared_prefix: Vec<u32> = (0..256).map(|i| ((i * 7 + 3) % 120) as u32).collect();
@@ -351,22 +385,23 @@ fn run_radix_8_slots_test(backend_name: &str, client: cubecl::client::Client) {
         for &tok in p {
             last = eng.forward_token(tok, &mut st).unwrap();
         }
-        let mut generated = Vec::new();
-        for _ in 0..4 {
-            let next = top1_argmax(&last) as u32;
-            generated.push(next);
-            last = eng.forward_token(next, &mut st).unwrap();
+        let mut generated = vec![top1_argmax(&last) as u32];
+        while generated.len() < 4 {
+            last = eng
+                .forward_token(generated[generated.len() - 1], &mut st)
+                .unwrap();
+            generated.push(top1_argmax(&last) as u32);
         }
         cold_logits.push(last);
         cold_gen.push(generated);
     }
 
     // 8 concurrent slots sharing the Radix-Tree Prefix Cache
-    let mut mgr = SlotManager::new(&eng, 8, 16, 2048, KvCacheFormat::F32Exact, 1);
+    let mut mgr = slot_manager(&eng, 8, 512, KvCacheFormat::F32Exact, 16);
     for p in &prompts {
-        mgr.submit_prompt(p.clone(), 4, None, Vec::new()).unwrap();
+        mgr.submit(with_logits(p, 4)).unwrap();
     }
-    let outs = mgr.run_to_completion(&eng).unwrap();
+    let outs = mgr.run_to_completion().unwrap();
     let metrics = mgr.metrics();
 
     eprintln!(
@@ -415,7 +450,7 @@ fn run_radix_8_slots_test(backend_name: &str, client: cubecl::client::Client) {
     // Zero page leaks check
     mgr.drain_and_clear();
     assert_eq!(
-        mgr.kv_pool.allocated_pages(),
+        mgr.metrics().pages_allocated,
         0,
         "leaked KV pages after drain_and_clear"
     );
@@ -426,15 +461,15 @@ fn run_radix_8_slots_test(backend_name: &str, client: cubecl::client::Client) {
         KvCacheFormat::Fp8E4m3,
         KvCacheFormat::Int8,
     ] {
-        let mut qmgr = SlotManager::new(&eng, 2, 16, 256, fmt, 1);
-        qmgr.submit_prompt(prompts[0][..48].to_vec(), 2, None, Vec::new())
-            .unwrap();
-        qmgr.submit_prompt(prompts[0][..48].to_vec(), 2, None, Vec::new())
-            .unwrap();
-        let qouts = qmgr.run_to_completion(&eng).unwrap();
+        let mut qmgr = slot_manager(&eng, 2, 64, fmt, 4);
+        for _ in 0..2 {
+            qmgr.submit_prompt(prompts[0][..48].to_vec(), 2, Vec::new())
+                .unwrap();
+        }
+        let qouts = qmgr.run_to_completion().unwrap();
         assert_eq!(qouts[0].generated_tokens, qouts[1].generated_tokens);
         qmgr.drain_and_clear();
-        assert_eq!(qmgr.kv_pool.allocated_pages(), 0);
+        assert_eq!(qmgr.metrics().pages_allocated, 0);
     }
 }
 
@@ -505,9 +540,11 @@ fn run_hf_tokenizer_e2e_test(backend_name: &str, client: cubecl::client::Client)
                 ..Default::default()
             },
         ],
+        &[],
         true,
         false,
     );
+    let rendered = rendered.unwrap();
     assert!(rendered.contains("<|im_start|>system\nRust<|im_end|>"));
     assert!(rendered.contains("<|im_start|>assistant\n"));
 
@@ -535,7 +572,7 @@ fn run_hf_tokenizer_e2e_test(backend_name: &str, client: cubecl::client::Client)
 #[test]
 fn tiered_expert_hierarchy_constrained_budget_vulkan() {
     let client = cubecl::Device::Wgpu(
-        cubecl::device::WgpuDevice::new(cubecl::device::WgpuDeviceKind::DiscreteGpu(0))
+        cubecl::device::WgpuDevice::new(cubecl::device::WgpuDeviceKind::DefaultDevice)
             .on(cubecl::device::WgpuBackend::Vulkan),
     )
     .client();
@@ -553,7 +590,7 @@ fn tiered_expert_hierarchy_constrained_budget_cuda() {
 #[test]
 fn radix_prefix_8_slots_bit_exact_and_reuse_vulkan() {
     let client = cubecl::Device::Wgpu(
-        cubecl::device::WgpuDevice::new(cubecl::device::WgpuDeviceKind::DiscreteGpu(0))
+        cubecl::device::WgpuDevice::new(cubecl::device::WgpuDeviceKind::DefaultDevice)
             .on(cubecl::device::WgpuBackend::Vulkan),
     )
     .client();
@@ -571,7 +608,7 @@ fn radix_prefix_8_slots_bit_exact_and_reuse_cuda() {
 #[test]
 fn hf_tokenizer_and_chat_template_e2e_vulkan() {
     let client = cubecl::Device::Wgpu(
-        cubecl::device::WgpuDevice::new(cubecl::device::WgpuDeviceKind::DiscreteGpu(0))
+        cubecl::device::WgpuDevice::new(cubecl::device::WgpuDeviceKind::DefaultDevice)
             .on(cubecl::device::WgpuBackend::Vulkan),
     )
     .client();
@@ -677,9 +714,10 @@ fn stabilization(client: cubecl::client::Client) {
             expected = eng.forward_token(id, &mut cold).unwrap();
         }
         assert!(expected.iter().all(|x| x.is_finite()));
-        let mut mgr = SlotManager::with_budget(&eng, 1, 4, 12, KvCacheFormat::F32Exact, 1, 64000);
-        mgr.submit_prompt(prompt.clone(), 0, None, vec![]).unwrap();
-        let out = mgr.run_to_completion(&eng).unwrap().remove(0);
+        let eng = Arc::new(eng);
+        let mut mgr = slot_manager(&eng, 1, 3, KvCacheFormat::F32Exact, 1);
+        mgr.submit(with_logits(&prompt, 0)).unwrap();
+        let out = mgr.run_to_completion().unwrap().remove(0);
         assert!(out.last_logits.iter().all(|x| x.is_finite()));
         let max = expected
             .iter()
@@ -688,19 +726,20 @@ fn stabilization(client: cubecl::client::Client) {
             .fold(0f32, f32::max);
         eprintln!("{kind:?} resident vs paged max diff {max}");
         assert!(max < 1e-4);
-        assert_eq!(mgr.kv_pool.allocated_pages(), mgr.radix.cached_pages());
-        assert!(mgr.radix.checkpoint_count() * mgr.checkpoint_size_bytes <= 64000);
-        mgr.submit_prompt(prompt.clone(), 0, None, vec![]).unwrap();
-        let warm = mgr.run_to_completion(&eng).unwrap().remove(0);
+        let metrics = mgr.metrics();
+        assert_eq!(metrics.pages_allocated, metrics.pages_cached);
+        mgr.submit(with_logits(&prompt, 0)).unwrap();
+        let warm = mgr.run_to_completion().unwrap().remove(0);
         assert!(warm.prefix_tokens_reused > 0);
         assert_eq!(warm.last_logits, out.last_logits);
         for n in 1..=3 {
-            mgr.submit_prompt(vec![n; 21], 0, None, vec![]).unwrap();
-            assert_eq!(mgr.run_to_completion(&eng).unwrap().len(), 1);
-            assert!(mgr.kv_pool.allocated_pages() <= 12);
+            mgr.submit_prompt(vec![n; 21], 0, vec![]).unwrap();
+            assert_eq!(mgr.run_to_completion().unwrap().len(), 1);
+            assert!(mgr.metrics().snapshots <= 1);
         }
         mgr.drain_and_clear();
-        assert_eq!(mgr.kv_pool.allocated_pages(), 0);
+        assert_eq!(mgr.metrics().pages_allocated, 0);
+        drop(mgr);
         if kind == LayerKind::GqaMoe {
             drop(eng);
             let mut bundle = Arc::try_unwrap(bundle).ok().unwrap();
@@ -726,7 +765,7 @@ fn stabilization_cuda() {
 fn stabilization_vulkan() {
     stabilization(
         cubecl::Device::Wgpu(
-            cubecl::device::WgpuDevice::new(cubecl::device::WgpuDeviceKind::DiscreteGpu(0))
+            cubecl::device::WgpuDevice::new(cubecl::device::WgpuDeviceKind::DefaultDevice)
                 .on(cubecl::device::WgpuBackend::Vulkan),
         )
         .client(),

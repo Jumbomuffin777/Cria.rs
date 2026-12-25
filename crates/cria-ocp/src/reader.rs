@@ -90,6 +90,35 @@ impl OcpBundle {
         })
     }
 
+    /// Give up the memory of mapped pages that were read. They stay in the system's file cache, where
+    /// any program can take their memory, and come back when they are used again. Windows otherwise
+    /// counts everything that was ever read as memory of this process.
+    pub fn release_pages(&self) {
+        #[cfg(windows)]
+        for map in &self.mmaps {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn VirtualUnlock(address: *const std::ffi::c_void, size: usize) -> i32;
+            }
+            // SAFETY: the range is a live mapping. Unlocking pages that are not locked only takes them
+            // out of the working set, and the call then reports an error that means nothing here.
+            unsafe { VirtualUnlock(map.as_ptr().cast(), map.len()) };
+        }
+    }
+
+    /// Read a tensor's data into the system's file cache, without using memory of this process.
+    pub fn read_ahead(&self, name: &str) -> Result<(), OcpError> {
+        use std::io::{Read, Seek, SeekFrom};
+        let entry = self.tensor_view(name)?.entry;
+        let shard = &self.manifest.shards[entry.shard as usize];
+        let mut file = File::open(self.root.join(&shard.path))?;
+        file.seek(SeekFrom::Start(entry.data_offset))?;
+        let mut data = file.take(entry.data_len);
+        let mut buffer = vec![0; 1 << 20];
+        while data.read(&mut buffer)? > 0 {}
+        Ok(())
+    }
+
     pub fn expert_slice(&self, slice_id: &str) -> Option<(&ExpertSliceEntry, &[u8])> {
         let idx = *self.slice_index.get(slice_id)?;
         let entry = &self.manifest.expert_slices[idx];

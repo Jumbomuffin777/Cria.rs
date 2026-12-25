@@ -1,4 +1,7 @@
-//! `cria` CLI entrypoint (`probe`, `pack`, `inspect`, `plan`, `bench`, `run`).
+//! `cria` CLI entrypoint (`probe`, `pack`, `inspect`, `plan`, `bench`, `run`, `serve`).
+
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
+mod serve;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -14,16 +17,28 @@ use cria_kernels::{
 #[cfg(any(feature = "vulkan", feature = "cuda"))]
 use cria_ocp::dequantize_tensor;
 use cria_ocp::{OcpBundle, PackOptions, open_source, pack_bundle, quantize_tensor};
-use cria_planner::{MemoryTopology, PlanRequest, build_plan, probe_system};
-use cria_recipes::{HardwareRecipe, ModelRecipe, QuantFormat, QuantRecipe};
-use cria_runtime::{
-    ChatMessage, CriaTokenizer, Qwen4State, ReasoningEffort, ReferenceEngine, top1_argmax,
+use cria_planner::{
+    ExecutionPlan, MemoryTopology, PlanRequest, build_auto_plan, build_plan, probe_system,
 };
 #[cfg(any(feature = "vulkan", feature = "cuda"))]
-use cria_runtime::{GpuEngine, KvCacheFormat, SlotManager, TieredExpertConfig, kl_divergence};
+use cria_planner::{KvFormat, SystemProbe};
+use cria_recipes::{HardwareRecipe, ModelRecipe, QuantFormat, QuantRecipe};
+use cria_runtime::{
+    ChatMessage, CriaTokenizer, Qwen4State, ReasoningEffort, ReferenceEngine, Tuning, top1_argmax,
+};
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
+use cria_runtime::{
+    DrafterChoice, GpuEngine, PAGE_TOKENS, Request, Sampling, Serving, ServingOptions, SlotConfig,
+    SlotManager, SlotMetrics, SlotStatus, StepTimes, TieredExpertConfig, kl_divergence,
+    open_planned, open_serving,
+};
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
+
+/// Guesses per slot and step that suit most texts.
+const DRAFTS: usize = 5;
 
 #[derive(Parser)]
 #[command(
@@ -97,8 +112,21 @@ enum Commands {
         slots: usize,
         #[arg(long, default_value_t = 256)]
         checkpoint_mib: usize,
-        #[arg(long, default_value = "f32")]
+        /// `auto`, `f32`, `fp16`, `int8` or `fp8`. `auto` keeps all experts in VRAM if it can.
+        #[arg(long, default_value = "auto")]
         kv_format: String,
+        /// Tokens per batched step. Zero plans the token-by-token path.
+        #[arg(long, default_value_t = 64)]
+        rows: usize,
+        /// Tokens that all slots share. By default every slot can fill its context.
+        #[arg(long)]
+        kv_tokens: Option<usize>,
+        /// Drafted tokens per slot and step.
+        #[arg(long, default_value_t = 0)]
+        drafts: usize,
+        /// Most VRAM to use, for example `20G`. By default the engine may use all that is free.
+        #[arg(long)]
+        vram_budget: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -143,15 +171,92 @@ enum Commands {
         /// Cap Tier-2 RAM routed experts per layer.
         #[arg(long)]
         max_ram_experts: Option<usize>,
-        /// KV cache precision: `f32`, `fp16`, `fp8`, or `int8`.
-        #[arg(long, default_value = "f32")]
+        /// KV cache precision: `auto`, `f32`, `fp16`, `int8` or `fp8`.
+        #[arg(long, default_value = "auto")]
         kv_format: String,
+        /// Where the fastest kernels of this device are kept: `auto`, `off` or a file. The first start
+        /// with a new device or driver measures them.
+        #[arg(long, default_value = "auto")]
+        tuning: Tuning,
+        /// Who guesses the next tokens: `auto`, `mtp`, `ngram` or `off`. Guesses never change an answer.
+        #[arg(long, default_value = "auto")]
+        drafter: String,
+        /// Bundle of a small model with the same vocabulary that guesses instead.
+        #[arg(long)]
+        draft: Option<PathBuf>,
+        /// Most guesses per slot and step.
+        #[arg(long, default_value_t = DRAFTS)]
+        drafts: usize,
+        /// Most VRAM to use, for example `20G`. By default the engine may use all that is free.
+        #[arg(long)]
+        vram_budget: Option<String>,
         /// Execution backend: `vulkan`, `cuda`, or `reference`.
         #[arg(long, default_value = "vulkan")]
         backend: String,
         /// Optional BF16 Safetensors checkpoint to verify KL-divergence & top-1 parity against.
         #[arg(long)]
         verify_parity: Option<PathBuf>,
+    },
+    /// Serve a bundle over HTTP with the chat APIs of OpenAI and Anthropic.
+    #[cfg(any(feature = "vulkan", feature = "cuda"))]
+    Serve(serve::ServeArgs),
+    /// Measure how a long prompt slows down other slots that are decoding.
+    BenchServing {
+        #[arg(long)]
+        bundle: PathBuf,
+        /// Text to take prompts from. It must be longer than all prompts together.
+        #[arg(long)]
+        text: PathBuf,
+        #[arg(long, default_value = "cuda")]
+        backend: String,
+        /// Slots that decode during the whole measurement.
+        #[arg(long, default_value_t = 7)]
+        decoding: usize,
+        /// Tokens of the long prompt.
+        #[arg(long, default_value_t = 32768)]
+        prefill: usize,
+        /// Steps to measure before the long prompt arrives.
+        #[arg(long, default_value_t = 400)]
+        steps: usize,
+        /// Largest share of a decode step that prompt tokens may add.
+        #[arg(long, default_value_t = 0.08)]
+        max_slowdown: f64,
+        #[arg(long, default_value = "auto")]
+        kv_format: String,
+        /// Where the fastest kernels of this device are kept: `auto`, `off` or a file. The first start
+        /// with a new device or driver measures them.
+        #[arg(long, default_value = "auto")]
+        tuning: Tuning,
+        #[arg(long)]
+        vram_budget: Option<String>,
+    },
+    /// Answer typical prompts with and without guesses, and compare speed and tokens.
+    BenchDrafts {
+        #[arg(long)]
+        bundle: PathBuf,
+        #[arg(long, default_value = "cuda")]
+        backend: String,
+        /// Requests that decode side by side. More than one measures the total speed.
+        #[arg(long, default_value_t = 1)]
+        slots: usize,
+        #[arg(long, default_value_t = 256)]
+        max_tokens: usize,
+        /// Who guesses the next tokens: `auto`, `mtp`, `ngram` or `off`. Guesses never change an answer.
+        #[arg(long, default_value = "auto")]
+        drafter: String,
+        /// Bundle of a small model with the same vocabulary that guesses instead.
+        #[arg(long)]
+        draft: Option<PathBuf>,
+        /// Most guesses per slot and step.
+        #[arg(long, default_value_t = DRAFTS)]
+        drafts: usize,
+        /// Zero is greedy.
+        #[arg(long, default_value_t = 0.0)]
+        temperature: f32,
+        #[arg(long, default_value_t = 3)]
+        rounds: usize,
+        #[arg(long)]
+        vram_budget: Option<String>,
     },
     /// Standalone bandwidth & throughput microbenchmarks.
     Bench {
@@ -173,9 +278,14 @@ enum Commands {
 }
 
 fn main() -> Result<()> {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env();
+    let usual = "error,cria_runtime=warn,cria_server=info";
     tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_env_filter(filter.unwrap_or_else(|_| usual.into()))
         .with_target(false)
+        // Results go to the standard output, and some of them are read by programs.
+        .with_writer(std::io::stderr)
+        .with_ansi(std::io::stderr().is_terminal())
         .init();
 
     let cli = Cli::parse();
@@ -198,14 +308,21 @@ fn main() -> Result<()> {
                     gb(probe.total_ram_bytes),
                     gb(probe.available_ram_bytes)
                 );
+                if let Some(commit) = probe.available_commit_bytes {
+                    println!("Memory that Windows can still back: {:.1} GiB", gb(commit));
+                }
                 println!("GPUs ({}):", probe.gpus.len());
                 for g in &probe.gpus {
                     let cc = g
                         .compute_capability
                         .map(|(mj, mn)| format!("sm_{mj}{mn}"))
                         .unwrap_or_else(|| "-".into());
+                    let free = g
+                        .free_vram_bytes
+                        .map(|b| format!(" ({:.1} free)", gb(b)))
+                        .unwrap_or_default();
                     println!(
-                        "  [{}] {} | {} | {:.1} GiB VRAM | {} | cuda={} vulkan={} metal={}",
+                        "  [{}] {} | {} | {:.1} GiB VRAM{free} | {} | cuda={} vulkan={} metal={}",
                         g.index,
                         g.name,
                         g.vendor,
@@ -356,6 +473,10 @@ fn main() -> Result<()> {
             slots,
             checkpoint_mib,
             kv_format,
+            rows,
+            kv_tokens,
+            drafts,
+            vram_budget,
             json,
         } => {
             let model_recipe = ModelRecipe::from_file(&model)?;
@@ -392,14 +513,23 @@ fn main() -> Result<()> {
                     .context("checkpoint budget overflow")?,
                 int8_kv: kv_format == "int8",
                 kv_cache_dtype: match kv_format.as_str() {
-                    "f32" | "int8" => None,
+                    "auto" | "f32" | "int8" => None,
                     "fp8" => Some(QuantFormat::Fp8E4m3),
                     "fp16" => Some(QuantFormat::Fp16),
                     _ => bail!("invalid KV format"),
                 },
+                batch_rows: rows,
+                drafts,
+                kv_tokens,
+                vram_budget_override: vram_budget.as_deref().map(parse_bytes).transpose()?,
                 ..PlanRequest::default()
             };
-            let plan = build_plan(
+            let build = if kv_format == "auto" {
+                build_auto_plan
+            } else {
+                build_plan
+            };
+            let plan = build(
                 &model_recipe,
                 &quant_recipe,
                 &hw_recipe,
@@ -448,6 +578,7 @@ fn main() -> Result<()> {
                         g.headroom_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
                     );
                 }
+                print_batch_plan(&plan);
                 for w in &plan.warnings {
                     println!("  WARNING: {w}");
                 }
@@ -469,6 +600,11 @@ fn main() -> Result<()> {
             max_vram_experts,
             max_ram_experts,
             kv_format,
+            tuning,
+            drafter,
+            draft,
+            drafts,
+            vram_budget,
             backend,
             verify_parity,
         } => {
@@ -506,10 +642,8 @@ fn main() -> Result<()> {
                     .collect();
                 if raw_prompt {
                     tok.encode(text)?
-                } else if model.qwen4.is_some() {
-                    tok.encode_qwen4_chat(&msgs, reasoning_effort, true)?
                 } else {
-                    tok.encode(&tok.apply_chat_template(&msgs, true, false))?
+                    tok.encode_chat(&model, &msgs, &[], reasoning_effort)?
                 }
             } else {
                 prompt_tokens
@@ -527,7 +661,7 @@ fn main() -> Result<()> {
                 bail!("require one nonempty prompt and enough slots");
             }
             if backend == "reference" {
-                if plan.is_some() || slots != 1 || kv_format != "f32" {
+                if plan.is_some() || slots != 1 || !matches!(kv_format.as_str(), "auto" | "f32") {
                     bail!("reference backend supports only a single f32 slot without a GPU plan");
                 }
                 let mut state = Qwen4State::new(&model);
@@ -556,28 +690,77 @@ fn main() -> Result<()> {
 
             #[cfg(any(feature = "vulkan", feature = "cuda"))]
             {
-                let checkpoint_bytes = checkpoint_mib
+                let snapshot_bytes = checkpoint_mib
                     .checked_mul(1 << 20)
                     .context("checkpoint budget overflow")?;
+                let mut prompts = vec![prompt_ids.clone()];
+                for csv in extra_tokens {
+                    let ids = csv.split(',').map(|s| s.trim().parse::<u32>());
+                    prompts.push(ids.collect::<Result<Vec<_>, _>>()?);
+                }
+                let longest = prompts.iter().map(Vec::len).max().unwrap_or(0) + max_tokens;
+                let plan: Option<ExecutionPlan> = plan
+                    .map(|path| anyhow::Ok(serde_json::from_slice(&std::fs::read(path)?)?))
+                    .transpose()?;
+                if let Some(spec) = &plan
+                    && (spec.slots != slots
+                        || (kv_format != "auto" && spec.kv_format != kv_format)
+                        || spec.checkpoint_limit != snapshot_bytes
+                        || longest > spec.context_len)
+                {
+                    bail!("run settings differ from the plan or exceed its context length");
+                }
+                let t_load = Instant::now();
+                let tiered = max_vram_experts.is_some() || max_ram_experts.is_some();
+                let batched = match &plan {
+                    Some(plan) => plan.batch.is_some(),
+                    None => model.qwen4.is_some() && !tiered,
+                };
+                let format = parse_kv_format(&kv_format)?;
+                if batched || slots > 1 || !matches!(format, None | Some(KvFormat::F32)) {
+                    let pages = |p: &Vec<u32>| (p.len() + max_tokens).div_ceil(PAGE_TOKENS);
+                    let options = ServingOptions {
+                        kv_tokens: prompts.iter().map(pages).sum::<usize>() * PAGE_TOKENS,
+                        kv_format: format,
+                        // One prompt has nothing to share.
+                        snapshot_bytes: if slots == 1 { 0 } else { snapshot_bytes },
+                        vram_budget: vram_budget.as_deref().map(parse_bytes).transpose()?,
+                        tuning,
+                        drafts,
+                        drafter: parse_drafter(&drafter, draft)?,
+                        ..ServingOptions::new(slots, longest)
+                    };
+                    if tiered || (plan.is_some() && !batched) {
+                        bail!("several slots need a plan with batched steps and no expert caps");
+                    }
+                    let client = open_cubecl_client(&backend)?;
+                    let (probe, gpu) = probe_backend(&backend)?;
+                    let serving = match plan {
+                        Some(plan) => open_planned(ocp, client, &probe, gpu, plan, &options)?,
+                        None => open_serving(ocp, client, &probe, gpu, &options)?,
+                    };
+                    println!(
+                        "Loaded {} on backend={backend} in {:.2}s | prompt_tokens={}",
+                        model.meta.id,
+                        t_load.elapsed().as_secs_f64(),
+                        prompt_ids.len()
+                    );
+                    print_serving(&serving);
+                    run_slots(
+                        serving.slots,
+                        prompts,
+                        max_tokens,
+                        &eos_ids,
+                        tok_opt.as_ref(),
+                    )?;
+                    return Ok(());
+                }
                 let tiered_cfg = TieredExpertConfig {
                     max_vram_experts_per_layer: max_vram_experts,
                     max_ram_experts_per_layer: max_ram_experts,
                     ..TieredExpertConfig::default()
                 };
-                let t_load = Instant::now();
-                let eng = if let Some(path) = plan {
-                    let spec: cria_planner::ExecutionPlan =
-                        serde_json::from_slice(&std::fs::read(path)?)?;
-                    if spec.slots != slots
-                        || spec.kv_format != kv_format
-                        || spec.checkpoint_limit != checkpoint_bytes
-                        || prompt_ids.len().saturating_add(max_tokens) > spec.context_len
-                        || extra_tokens.iter().any(|s| {
-                            s.split(',').count().saturating_add(max_tokens) > spec.context_len
-                        })
-                    {
-                        bail!("run settings differ from the plan or exceed its context length");
-                    }
+                let eng = if let Some(spec) = plan {
                     GpuEngine::from_plan(
                         Arc::clone(&ocp),
                         &spec,
@@ -603,82 +786,7 @@ fn main() -> Result<()> {
                     prompt_ids.len()
                 );
 
-                let fmt = KvCacheFormat::from_cli(&kv_format)?;
-                if slots > 1 || fmt != KvCacheFormat::F32Exact {
-                    let mut prompts = vec![prompt_ids.clone()];
-                    for csv in extra_tokens {
-                        prompts.push(
-                            csv.split(',')
-                                .map(|s| s.trim().parse::<u32>())
-                                .collect::<Result<Vec<_>, _>>()?,
-                        );
-                    }
-                    let layers = (0..model.dimensions.num_layers)
-                        .filter(|&l| {
-                            model.layer_pattern.kind_at(l) != cria_recipes::LayerKind::DeltaNetMoe
-                        })
-                        .count();
-                    let max_pages = prompts
-                        .iter()
-                        .try_fold(0usize, |sum, p| {
-                            sum.checked_add(
-                                p.len()
-                                    .checked_add(max_tokens)?
-                                    .div_ceil(16)
-                                    .checked_mul(layers)?,
-                            )
-                        })
-                        .context("page capacity overflow")?;
-                    let mut mgr = SlotManager::with_budget(
-                        &eng,
-                        slots,
-                        16,
-                        max_pages,
-                        fmt,
-                        1,
-                        checkpoint_bytes,
-                    );
-                    for ids in prompts {
-                        mgr.submit_prompt(ids, max_tokens, None, eos_ids.clone())?;
-                    }
-                    let t0 = Instant::now();
-                    while mgr.is_prefilling() {
-                        mgr.step_all(&eng)?;
-                    }
-                    let prefill_s = t0.elapsed().as_secs_f64().max(1e-9);
-                    let outs = mgr.run_to_completion(&eng)?;
-                    let elapsed = t0.elapsed().as_secs_f64().max(1e-9);
-                    let m = mgr.metrics();
-                    println!(
-                        "Paged decode (capacity={slots}, kv={kv_format}) done in {:.2}s | reuse={:.1}% (warm={:.1}%) | prefill_reduction={:.2}x | pages_alloc={} peak_shared={}",
-                        elapsed,
-                        m.kv_reuse_ratio * 100.0,
-                        m.warm_kv_reuse_ratio * 100.0,
-                        m.prefill_compute_reduction,
-                        m.pages_allocated,
-                        m.peak_pages_shared
-                    );
-                    // Slots that finish their prompt early already decode during the prefill phase.
-                    let computed = m.prefix_tokens_computed;
-                    let generated: usize = outs.iter().map(|o| o.generated_tokens.len()).sum();
-                    let decode_s = (elapsed - prefill_s).max(1e-9);
-                    println!(
-                        "Timing: prefill={:.1} tok/s ({computed} tok in {prefill_s:.2}s) | decode={:.2} tok/s ({generated} tok in {decode_s:.2}s)",
-                        computed as f64 / prefill_s,
-                        generated as f64 / decode_s,
-                    );
-                    for out in outs {
-                        if let Some(tok) = &tok_opt {
-                            println!(
-                                "Slot {} output: {}",
-                                out.slot_id,
-                                tok.decode(&out.generated_tokens, true)?
-                            );
-                        } else {
-                            println!("Slot {} tokens: {:?}", out.slot_id, out.generated_tokens);
-                        }
-                    }
-                } else {
+                {
                     let mut state = Qwen4State::new(&model);
                     let t_prefill = Instant::now();
                     let mut last_logits = Vec::new();
@@ -755,6 +863,9 @@ fn main() -> Result<()> {
             {
                 let _ = (
                     plan,
+                    tuning,
+                    (drafter, draft, drafts),
+                    vram_budget,
                     checkpoint_mib,
                     ocp,
                     max_tokens,
@@ -769,6 +880,73 @@ fn main() -> Result<()> {
                     "rebuild cria-cli with `--features vulkan` or `--features cuda` to run on GPU"
                 );
             }
+        }
+        #[cfg(any(feature = "vulkan", feature = "cuda"))]
+        Commands::BenchServing {
+            bundle,
+            text,
+            backend,
+            decoding,
+            prefill,
+            steps,
+            max_slowdown,
+            kv_format,
+            tuning,
+            vram_budget,
+        } => {
+            let ids = CriaTokenizer::from_dir(&bundle)?.encode(&std::fs::read_to_string(&text)?)?;
+            // Enough answer tokens for warming up, both baselines and the prompt, which advances by at
+            // least one token in all but every 49th step.
+            let answer = 2 * steps + 1200 + prefill + prefill / 40;
+            let options = ServingOptions {
+                kv_tokens: prefill + 64 + decoding * (BENCH_PROMPT + answer + PAGE_TOKENS),
+                kv_format: parse_kv_format(&kv_format)?,
+                vram_budget: vram_budget.as_deref().map(parse_bytes).transpose()?,
+                config: SlotConfig {
+                    max_slowdown,
+                    ..SlotConfig::default()
+                },
+                tuning,
+                ..ServingOptions::new(decoding + 1, (prefill + 64).max(BENCH_PROMPT + answer))
+            };
+            let (probe, gpu) = probe_backend(&backend)?;
+            let client = open_cubecl_client(&backend)?;
+            let ocp = Arc::new(OcpBundle::open(&bundle)?);
+            let mut serving = open_serving(ocp, client, &probe, gpu, &options)?;
+            print_serving(&serving);
+            bench_serving(&mut serving.slots, &ids, decoding, prefill, steps, answer)?;
+        }
+        #[cfg(any(feature = "vulkan", feature = "cuda"))]
+        Commands::BenchDrafts {
+            bundle,
+            backend,
+            slots,
+            max_tokens,
+            drafter,
+            draft,
+            drafts,
+            temperature,
+            rounds,
+            vram_budget,
+        } => {
+            let options = ServingOptions {
+                drafts,
+                drafter: parse_drafter(&drafter, draft)?,
+                vram_budget: vram_budget.as_deref().map(parse_bytes).transpose()?,
+                snapshot_bytes: 0,
+                ..ServingOptions::new(slots, 512 + max_tokens)
+            };
+            bench_drafts(&bundle, &backend, &options, max_tokens, rounds, temperature)?;
+        }
+        #[cfg(any(feature = "vulkan", feature = "cuda"))]
+        Commands::Serve(args) => serve::run(args)?,
+        #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
+        Commands::BenchDrafts { .. } => {
+            bail!("rebuild cria-cli with `--features vulkan` or `--features cuda`");
+        }
+        #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
+        Commands::BenchServing { .. } => {
+            bail!("rebuild cria-cli with `--features vulkan` or `--features cuda`");
         }
         Commands::Bench {
             op,
@@ -895,6 +1073,474 @@ fn bench_pack(m: usize, k: usize, iters: usize) -> Result<()> {
     Ok(())
 }
 
+/// Print what [`open_serving`] decided.
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
+fn print_serving(serving: &Serving) {
+    if let Some(plan) = &serving.plan {
+        print_batch_plan(plan);
+        for warning in &plan.warnings {
+            println!("  WARNING: {warning}");
+        }
+    }
+    if let Some(report) = &serving.tuning {
+        println!(
+            "  Kernels: {} tuned now in {:.1} s, {} known from earlier starts",
+            report.measured, report.seconds, report.cached
+        );
+    }
+}
+
+/// Print the capacities and memory of batched steps, if the plan has them.
+fn print_batch_plan(plan: &ExecutionPlan) {
+    let (Some(batch), Some(gpu)) = (&plan.batch, plan.gpus.first()) else {
+        return;
+    };
+    let (shape, memory) = (&batch.shape, &batch.memory);
+    println!(
+        "Batch: {} slots | {} rows | {} tokens per slot | {} cached tokens ({}) | {} snapshots",
+        shape.slots, shape.rows, shape.context, shape.kv_tokens, plan.kv_format, shape.snapshots
+    );
+    println!(
+        "  VRAM: {:.0} MiB core + {:.0} MiB experts + {:.0} MiB state + {:.0} MiB pages + {:.0} MiB snapshots + {:.0} MiB buffers",
+        mb(gpu.core_weights_bytes),
+        mb(gpu.hot_expert_cache_bytes),
+        mb(memory.state_bytes),
+        mb(memory.page_bytes),
+        mb(memory.snapshot_bytes),
+        mb(memory.buffer_bytes),
+    );
+    if let Some(free) = gpu.free_vram_bytes {
+        let planned = gpu.core_weights_bytes + gpu.hot_expert_cache_bytes + memory.total();
+        println!(
+            "  {:.0} of {:.0} MiB were free, and {:.0} MiB stay free",
+            mb(free),
+            mb(gpu.total_vram_bytes),
+            mb(free.saturating_sub(planned)),
+        );
+    }
+    if !gpu.layer_expert_caps.is_empty() {
+        let full = plan_experts(gpu);
+        let spilled = gpu.layer_expert_caps.iter().filter(|&&c| c < full).count();
+        println!(
+            "  {} of {} experts are in VRAM. The rest run on the CPU, from {spilled} layers",
+            gpu.hot_experts_resident, gpu.total_routed_experts_assigned
+        );
+    }
+}
+
+fn plan_experts(gpu: &cria_planner::GpuAllocation) -> usize {
+    gpu.total_routed_experts_assigned / gpu.assigned_layers.len().max(1)
+}
+
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
+fn parse_kv_format(name: &str) -> Result<Option<KvFormat>> {
+    Ok(match name {
+        "auto" => None,
+        "f32" => Some(KvFormat::F32),
+        "fp16" => Some(KvFormat::Fp16),
+        "int8" => Some(KvFormat::Int8),
+        "fp8" => Some(KvFormat::Fp8),
+        other => bail!("unknown KV format '{other}'"),
+    })
+}
+
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
+fn parse_drafter(name: &str, model: Option<PathBuf>) -> Result<DrafterChoice> {
+    match model {
+        Some(path) => Ok(DrafterChoice::Model(path)),
+        None => name.parse().map_err(|e: String| anyhow::anyhow!(e)),
+    }
+}
+
+/// Probe the system and find the first device of `backend` in it.
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
+fn probe_backend(backend: &str) -> Result<(SystemProbe, usize)> {
+    let probe = probe_system(false);
+    let gpu = probe
+        .first_gpu(backend == "cuda")
+        .with_context(|| format!("no {backend} device found"))?
+        .index;
+    Ok((probe, gpu))
+}
+
+/// Answer all prompts at once and print the outputs with timings.
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
+fn run_slots(
+    mut slots: SlotManager,
+    prompts: Vec<Vec<u32>>,
+    max_tokens: usize,
+    stop: &[u32],
+    tokenizer: Option<&CriaTokenizer>,
+) -> Result<()> {
+    for prompt in prompts {
+        slots.submit_prompt(prompt, max_tokens, stop.to_vec())?;
+    }
+    let start = Instant::now();
+    while slots.is_prefilling() {
+        slots.step_all()?;
+    }
+    let prefill_s = start.elapsed().as_secs_f64().max(1e-9);
+    let early = slots.metrics().generated_tokens;
+    let outs = slots.run_to_completion()?;
+    let decode_s = (start.elapsed().as_secs_f64() - prefill_s).max(1e-9);
+    let m = slots.metrics();
+    println!(
+        "Slots: {} | {} steps | reuse={:.1}% (warm={:.1}%) | prefill_reduction={:.2}x | pages={} of {} | peak_shared={}",
+        m.max_slots,
+        m.steps,
+        m.kv_reuse_ratio * 100.0,
+        m.warm_kv_reuse_ratio * 100.0,
+        m.prefill_compute_reduction,
+        m.pages_allocated,
+        m.pages_total,
+        m.peak_pages_shared
+    );
+    let (computed, decoded) = (m.prefix_tokens_computed, m.generated_tokens - early);
+    println!(
+        "Timing: prefill={:.1} tok/s ({computed} tok in {prefill_s:.2}s) | decode={:.2} tok/s ({decoded} tok in {decode_s:.2}s)",
+        computed as f64 / prefill_s,
+        decoded as f64 / decode_s,
+    );
+    for out in outs {
+        match tokenizer {
+            Some(t) => println!(
+                "Slot {} output: {}",
+                out.slot_id,
+                t.decode(&out.generated_tokens, true)?
+            ),
+            None => println!("Slot {} tokens: {:?}", out.slot_id, out.generated_tokens),
+        }
+    }
+    Ok(())
+}
+
+/// Prompts of the drafting benchmark: free text, new code, an edit that repeats its input, structured
+/// output, and step-by-step reasoning.
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
+const DRAFT_PROMPTS: [(&str, &str); 5] = [
+    (
+        "essay",
+        "Explain in a few paragraphs how the invention of the printing press changed Europe.",
+    ),
+    (
+        "code",
+        "Write a Python class for an LRU cache with get and put in O(1), with type hints and docstrings.",
+    ),
+    (
+        "edit",
+        "Rename the variable `d` to `distances` in this function and return only the full code:\n\n\
+         def shortest_paths(graph, start):\n    d = {node: float('inf') for node in graph}\n    \
+         d[start] = 0\n    queue = [(0, start)]\n    while queue:\n        cost, node = \
+         heapq.heappop(queue)\n        if cost > d[node]:\n            continue\n        for \
+         neighbor, weight in graph[node].items():\n            new_cost = cost + weight\n            \
+         if new_cost < d[neighbor]:\n                d[neighbor] = new_cost\n                \
+         heapq.heappush(queue, (new_cost, neighbor))\n    return d\n",
+    ),
+    (
+        "json",
+        "List the eight planets as a JSON array of objects with name, radius_km, moons and type.",
+    ),
+    (
+        "math",
+        "A train leaves at 9:40 and travels 210 km at 84 km/h, waits 25 minutes, and then travels \
+         96 km at 72 km/h. When does it arrive? Show every step.",
+    ),
+];
+
+/// Answer [`DRAFT_PROMPTS`] by turns without and with guesses, on the same engine. Other programs
+/// then disturb both sides alike.
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
+fn bench_drafts(
+    bundle: &PathBuf,
+    backend: &str,
+    options: &ServingOptions,
+    max_tokens: usize,
+    rounds: usize,
+    temperature: f32,
+) -> Result<()> {
+    let tokenizer = CriaTokenizer::from_dir(bundle)?;
+    let ocp = Arc::new(OcpBundle::open(bundle)?);
+    let model = ocp.manifest.model_recipe.clone();
+    let (probe, gpu) = probe_backend(backend)?;
+    let client = open_cubecl_client(backend)?;
+    let mut serving = open_serving(ocp, client, &probe, gpu, options)?;
+    print_serving(&serving);
+    let slots = &mut serving.slots;
+    println!(
+        "Drafter: {}",
+        slots.drafter().context("nothing to compare")?
+    );
+    let side_by_side = options.slots;
+    let prompts = DRAFT_PROMPTS.map(|(name, prompt)| {
+        let message = ChatMessage {
+            role: "user".into(),
+            content: prompt.into(),
+            ..Default::default()
+        };
+        let tokens = tokenizer.encode_chat(&model, &[message], &[], ReasoningEffort::Off);
+        (name, tokens)
+    });
+    let mut groups = Vec::new();
+    if side_by_side == 1 {
+        for (name, tokens) in prompts {
+            groups.push((name, vec![tokens?]));
+        }
+    } else {
+        let all = prompts
+            .into_iter()
+            .map(|p| p.1)
+            .collect::<Result<Vec<_>, _>>()?;
+        let mixed = all.iter().cycle().take(side_by_side).cloned().collect();
+        groups.push(("mixed", mixed));
+    }
+    let median = |mut times: Vec<f64>| {
+        times.sort_by(f64::total_cmp);
+        times[times.len() / 2]
+    };
+    println!("Decoding {side_by_side} side by side, median of {rounds} rounds:");
+    let (mut plain_s, mut drafted_s, mut tokens, mut wrong) = (0.0, 0.0, 0, 0);
+    for (name, prompts) in groups {
+        let mut times = [Vec::new(), Vec::new()];
+        let mut answers = [Vec::new(), Vec::new()];
+        let (mut counts, mut early) = (SlotMetrics::default(), 0);
+        for round in 0..=rounds {
+            // The first round moves the prompts' experts to the device. Then they stay, because
+            // moving them changes how sums are rounded.
+            slots.keep_experts_in_place(round > 0);
+            for drafted in [false, true] {
+                slots.set_drafting(drafted);
+                for (seed, prompt) in prompts.iter().enumerate() {
+                    slots.submit(Request {
+                        prompt: prompt.clone(),
+                        max_new_tokens: max_tokens,
+                        stop: tokenizer.eos_token_ids(),
+                        sampling: Sampling {
+                            temperature,
+                            top_k: 20,
+                            top_p: 0.95,
+                            seed: seed as u64,
+                        },
+                        ..Request::default()
+                    })?;
+                }
+                // Finished prompts wait for the others, so all answers start together.
+                let first = slots.metrics().generated_tokens;
+                while slots.is_prefilling() {
+                    slots.step_all()?;
+                    for slot in slots.slots() {
+                        let waits = slot.status == SlotStatus::Decoding && slots.is_prefilling();
+                        slots.set_paused(slot.id, waits);
+                    }
+                }
+                let (before, start) = (slots.metrics(), Instant::now());
+                let outputs = slots.run_to_completion()?;
+                if round > 0 {
+                    times[usize::from(drafted)].push(start.elapsed().as_secs_f64());
+                }
+                early = before.generated_tokens - first;
+                let now = slots.metrics();
+                counts = SlotMetrics {
+                    steps: now.steps - before.steps,
+                    drafted_tokens: now.drafted_tokens - before.drafted_tokens,
+                    accepted_tokens: now.accepted_tokens - before.accepted_tokens,
+                    ..now
+                };
+                let answer = outputs.into_iter().map(|o| o.generated_tokens);
+                answers[usize::from(drafted)] = answer.collect::<Vec<_>>();
+            }
+        }
+        let [plain, drafted] = times.map(median);
+        let n = answers[0].iter().map(Vec::len).sum::<usize>() - early;
+        let pairs = answers[0].iter().zip(&answers[1]);
+        let different = pairs.filter(|(a, b)| a != b).count();
+        println!(
+            "  {name:<6} {n:4} tokens | {:6.1} -> {:6.1} tok/s | {:.2}x | {:.2} tokens per step | {} of {} guesses right{}",
+            n as f64 / plain,
+            n as f64 / drafted,
+            plain / drafted,
+            n as f64 / counts.steps as f64,
+            counts.accepted_tokens,
+            counts.drafted_tokens,
+            match different {
+                0 => String::new(),
+                n => format!(" | {n} DIFFERENT ANSWERS"),
+            }
+        );
+        wrong += different;
+        plain_s += plain;
+        drafted_s += drafted;
+        tokens += n;
+    }
+    if side_by_side == 1 {
+        println!(
+            "  all    {tokens:4} tokens | {:6.1} -> {:6.1} tok/s | {:.2}x",
+            tokens as f64 / plain_s,
+            tokens as f64 / drafted_s,
+            plain_s / drafted_s
+        );
+    }
+    if wrong > 0 {
+        bail!("guesses changed {wrong} answers");
+    }
+    Ok(())
+}
+
+/// Prompt tokens of every decoding slot in the serving benchmark.
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
+const BENCH_PROMPT: usize = 256;
+
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
+fn print_host_times(from: StepTimes, to: StepTimes, steps: usize) {
+    let ms = |a: f64, b: f64| (b - a) * 1e3 / steps.max(1) as f64;
+    println!(
+        "Host time per step in ms: inputs {:.2} | launch {:.2} | picks {:.2} | experts {:.2} | swaps {:.2} | logits {:.2} | drafts {:.2}",
+        ms(from.inputs, to.inputs),
+        ms(from.launch, to.launch),
+        ms(from.picks, to.picks),
+        ms(from.experts, to.experts),
+        ms(from.swaps, to.swaps),
+        ms(from.logits, to.logits),
+        ms(from.drafts, to.drafts),
+    );
+}
+
+/// Time between tokens of `decoding` slots, first alone and then beside a prompt of `prefill` tokens.
+#[cfg(any(feature = "vulkan", feature = "cuda"))]
+fn bench_serving(
+    slots: &mut SlotManager,
+    text: &[u32],
+    decoding: usize,
+    prefill: usize,
+    steps: usize,
+    answer: usize,
+) -> Result<()> {
+    if text.len() < prefill + decoding * BENCH_PROMPT {
+        bail!("the text has only {} tokens", text.len());
+    }
+    let (long, rest) = text.split_at(prefill);
+    for prompt in rest.as_chunks::<BENCH_PROMPT>().0.iter().take(decoding) {
+        slots.submit_prompt(prompt.to_vec(), answer, vec![])?;
+    }
+    // Finished prompts wait for the others, so all answers start together.
+    while slots.is_prefilling() {
+        slots.step_all()?;
+        for slot in slots.slots() {
+            slots.set_paused(slot.id, slot.status == SlotStatus::Decoding);
+        }
+    }
+    for slot in slots.slots() {
+        slots.set_paused(slot.id, false);
+    }
+    // Every decoding slot gets one token per step, so step times are the times between tokens.
+    let measure_step = |slots: &mut SlotManager| {
+        let start = Instant::now();
+        slots.step_all()?;
+        anyhow::Ok(start.elapsed().as_secs_f64() * 1e3)
+    };
+    let measure = |slots: &mut SlotManager, go: &mut dyn FnMut(&SlotManager) -> bool| {
+        let mut times = Vec::new();
+        let host = slots.executor().times();
+        while go(slots) {
+            times.push(measure_step(slots)?);
+        }
+        print_host_times(host, slots.executor().times(), times.len());
+        anyhow::Ok(times)
+    };
+    let count = |n: usize| {
+        let mut left = n + 1;
+        move |_: &SlotManager| {
+            left -= 1;
+            left > 0
+        }
+    };
+    // Often used experts move to the device first. Until then steps are slower than they will be, and
+    // a baseline from that time would hide a part of the slowdown.
+    let mut last = f64::INFINITY;
+    for _ in 0..20 {
+        let times = measure(slots, &mut count(100))?;
+        let mean = times.iter().sum::<f64>() / times.len() as f64;
+        if mean > 0.98 * last {
+            break;
+        }
+        last = mean;
+    }
+    let before = measure(slots, &mut count(steps))?;
+    let id = slots.submit_prompt(long.to_vec(), 1, vec![])?;
+    let position = |s: &SlotManager| {
+        let prompt = s.slots().into_iter().find(|s| s.id == id);
+        prompt.map_or(prefill, |s| s.processed_tokens)
+    };
+    // Now and then, the scheduler takes a step without prompt tokens to compare with. The other slots
+    // have grown as much in it as in the steps around it, so these steps are the fair baseline.
+    let (mut beside, mut between, mut done) = (Vec::new(), Vec::new(), 0);
+    let start = Instant::now();
+    while slots.active_count() > decoding && slots.is_prefilling() {
+        let time = measure_step(slots)?;
+        let now = position(slots);
+        if now == done {
+            between.push(time);
+        }
+        beside.push(time);
+        done = now;
+    }
+    let seconds = start.elapsed().as_secs_f64();
+    if done < prefill {
+        println!("The answers ended after {done} of {prefill} prompt tokens.");
+    }
+    if slots.metrics().preempted > 0 {
+        bail!("pages ran out, so the measurement is not valid");
+    }
+    let after = match done < prefill {
+        true => Vec::new(),
+        false => measure(slots, &mut count(steps))?,
+    };
+
+    let quantile = |times: &[f64], q: f64| {
+        let mut sorted = times.to_vec();
+        sorted.sort_by(f64::total_cmp);
+        sorted[((sorted.len() - 1) as f64 * q).round() as usize]
+    };
+    println!("Time between tokens of {decoding} decoding slots, in ms:");
+    for (name, times) in [
+        ("alone before", &before),
+        ("beside the prompt", &beside),
+        ("alone in between", &between),
+        ("alone after", &after),
+    ] {
+        if times.is_empty() {
+            println!("  {name:<18} not measured");
+            continue;
+        }
+        println!(
+            "  {name:<18} p50 {:6.2} | p95 {:6.2} | p99 {:6.2} | max {:7.2} | {} steps",
+            quantile(times, 0.5),
+            quantile(times, 0.95),
+            quantile(times, 0.99),
+            quantile(times, 1.0),
+            times.len()
+        );
+    }
+    // A short prompt has too few steps in between, but the other slots hardly grow meanwhile.
+    let alone = match between.len() < 100 {
+        true => [before, after].concat(),
+        false => between,
+    };
+    let jitter = |q| quantile(&beside, q) / quantile(&alone, q) - 1.0;
+    println!(
+        "Slowdown: p50 {:+.1}% | p95 {:+.1}% | prompt: {done} tokens in {seconds:.1} s, {:.0} tok/s, {:.1} per step",
+        jitter(0.5) * 100.0,
+        jitter(0.95) * 100.0,
+        done as f64 / seconds,
+        done as f64 / beside.len() as f64
+    );
+    println!(
+        "Decode throughput: {:.0} tok/s alone, {:.0} tok/s beside the prompt",
+        decoding as f64 * 1e3 * alone.len() as f64 / alone.iter().sum::<f64>(),
+        decoding as f64 * beside.len() as f64 / seconds
+    );
+    Ok(())
+}
+
 #[cfg(any(feature = "vulkan", feature = "cuda"))]
 fn open_cubecl_client(backend: &str) -> Result<cubecl::client::Client> {
     open_device(backend, 0)
@@ -902,20 +1548,32 @@ fn open_cubecl_client(backend: &str) -> Result<cubecl::client::Client> {
 
 #[cfg(any(feature = "vulkan", feature = "cuda"))]
 fn open_device(backend: &str, index: usize) -> Result<cubecl::client::Client> {
-    match backend {
+    let client = match backend {
         #[cfg(feature = "vulkan")]
-        "vulkan" => Ok(cubecl::Device::Wgpu(
-            cubecl::device::WgpuDevice::new(cubecl::device::WgpuDeviceKind::DiscreteGpu(index))
-                .on(cubecl::device::WgpuBackend::Vulkan),
-        )
-        .client()),
+        "vulkan" => {
+            use cubecl::device::{WgpuBackend, WgpuDevice, WgpuDeviceKind};
+            // The default is the first discrete GPU, or an integrated one if there is no other.
+            let kind = match index {
+                0 => WgpuDeviceKind::DefaultDevice,
+                _ => WgpuDeviceKind::DiscreteGpu(index),
+            };
+            cubecl::Device::Wgpu(WgpuDevice::new(kind).on(WgpuBackend::Vulkan)).client()
+        }
         #[cfg(feature = "cuda")]
-        "cuda" => Ok(cubecl::Device::Cuda(cubecl::device::CudaDevice::new(index)).client()),
+        "cuda" => cubecl::Device::Cuda(cubecl::device::CudaDevice::new(index)).client(),
         other => bail!(
             "backend '{other}' is not enabled in this build (compiled: {:?})",
             compiled_backends()
         ),
+    };
+    let hardware = &client.properties().hardware;
+    let (least, most) = (hardware.plane_size_min, hardware.plane_size_max);
+    if !cria_kernels::supports_lanes(least, most) {
+        bail!(
+            "this device has {least} to {most} lanes per subgroup, but the kernels need 32 or 64"
+        );
     }
+    Ok(client)
 }
 
 #[cfg(any(feature = "vulkan", feature = "cuda"))]

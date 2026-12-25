@@ -1,6 +1,6 @@
 # cria.rs
 
-> **v0.3.5 stabilization** adds NVFP4 experts, bounded prefix checkpoints, streaming checkpoint conversion and pipeline plans. See [validation and limits](docs/stabilization.md) for Qwen4 support and GPU checks.
+> **v0.4** serves many requests at once and speaks the chat APIs of OpenAI and Anthropic. It adds batched steps, chunked prompts, guesses from the model's own draft layer, tuned kernels and recorded steps. See [the server](docs/server.md), [how it schedules and plans](docs/serving.md), [the measurements](docs/v0.4-benchmarks.md) and [validation and limits](docs/stabilization.md).
 
 **cria.rs** is a Rust-native universal **OCP Microscaling** (`MXFP4` / `MXFP6` / `MXFP8` / `NVFP4` / `BF16`) intake, asymmetric multi-GPU & 3-tier memory planner, and cross-vendor LLM inference runtime powered by **CubeCL**.
 
@@ -39,13 +39,13 @@ Host: NVIDIA GeForce RTX 4090 (SM 8.9, 24 GiB, 1008 GB/s GDDR6X peak, **no CUDA 
 
 | Crate | Status | Responsibility |
 |-------|--------|----------------|
-| `cria-recipes` | **v0.3.5** | Declarative TOML/JSON schemas for Model Graph (`Qwen4-35B-A3B`, `Qwen3-30B-A3B`, `Qwen3-0.6B`), OCP Quantization, and Hardware/Multi-GPU recipes |
-| `cria-ocp` | **v0.3.5** | Streaming Safetensors & GGUF intake, OCP MX/NVFP4 packer, zero-copy `mmap` reader & SHA-256 verifier |
-| `cria-planner` | **v0.3.5** | Hardware probing (`cria probe` with volume-matched I/O bench), asymmetric multi-GPU PP/EP/TP planner |
-| `cria-kernels` | **v0.3.5** | Fused MXFP4/MXFP8/BF16 CubeCL GEMV, 2-dispatch MXFP4/NVFP4 grouped MoE, native CPU SIMD (`avx2+fma` / `neon` / optional `avx512`) overflow runner, zero-copy `MmapPleTable`, `PinnedHostRingCollective` |
-| `cria-runtime` | **v0.3.5** | `GpuEngine` + `ReferenceEngine`, 3-tier adaptive expert cache + async NVMe prefetcher, Paged KV (`F32Exact`/`Fp16`/`Fp8`/`Int8`), Radix-Tree Prefix Cache, `SlotManager`, `tokenizers 1.0` + `minijinja` chat templates |
-| `cria-server` | Planned for v0.4 | OpenAI (`/v1/chat/completions`) and Anthropic (`/v1/messages`) HTTP/SSE API with `/slots` & `/metrics` telemetry |
-| `cria-cli` | **v0.3.5** | `cria` CLI (`probe`, `pack`, `inspect`, `plan`, `run`, `bench`) — owns backend Cargo feature flags (`vulkan`, `cuda`) |
+| `cria-recipes` | **v0.4.0** | Declarative TOML/JSON schemas for Model Graph (`Qwen4-35B-A3B`, `Qwen3-30B-A3B`, `Qwen3-0.6B`), OCP Quantization, and Hardware/Multi-GPU recipes |
+| `cria-ocp` | **v0.4.0** | Streaming Safetensors & GGUF intake, OCP MX/NVFP4 packer, zero-copy `mmap` reader & SHA-256 verifier |
+| `cria-planner` | **v0.4.0** | Hardware probing (`cria probe` with volume-matched I/O bench), asymmetric multi-GPU PP/EP/TP planner |
+| `cria-kernels` | **v0.4.0** | Fused MXFP4/MXFP8/BF16 CubeCL GEMV, 2-dispatch MXFP4/NVFP4 grouped MoE, native CPU SIMD (`avx2+fma` / `neon` / optional `avx512`) overflow runner, zero-copy `MmapPleTable`, `PinnedHostRingCollective` |
+| `cria-runtime` | **v0.4.0** | `GpuEngine` + `ReferenceEngine`, 3-tier adaptive expert cache + async NVMe prefetcher, Paged KV (`F32Exact`/`Fp16`/`Fp8`/`Int8`), Radix-Tree Prefix Cache, `SlotManager` with chunked prompts and speculative drafters, recorded and tuned batched steps, `tokenizers 1.0` + `minijinja` chat templates |
+| `cria-server` | **v0.4.0** | OpenAI (`/v1/chat/completions`) and Anthropic (`/v1/messages`) HTTP/SSE API with tool calls, reasoning effort, `/slots` & `/metrics` telemetry |
+| `cria-cli` | **v0.4.0** | `cria` CLI (`probe`, `pack`, `inspect`, `plan`, `run`, `serve`, `bench`) — owns backend Cargo feature flags (`vulkan`, `cuda`) |
 
 ## Quick Start
 
@@ -73,6 +73,14 @@ cargo run --release -p cria-cli --features vulkan,cuda -- run \
   --max-tokens 32 --backend cuda
 ```
 
+Serve a packed model to any client of the OpenAI or Anthropic SDKs:
+
+```bash
+cria serve /path/to/qwen4-35b-a3b.cria --backend cuda
+curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" \
+  -d '{"messages": [{"role": "user", "content": "What is the capital of France?"}]}'
+```
+
 Use `--slots 2 --extra-tokens 1,42,7` to submit a second independent token sequence. The slot count sets capacity. A single prompt runs once.
 
 ## Roadmap
@@ -80,7 +88,7 @@ Use `--slots 2 --extra-tokens 1,42,7` to submit a second independent token seque
 - **v0.1** — Hardware probe, recipes, streaming Safetensors/GGUF → `.ocp` packer, static asymmetric multi-GPU planner, and pinned `cubecl = "=0.11.4"` / `cubek = "=0.3.1"` kernel boundary.
 - **v0.2** — Fused MXFP4/MXFP8/BF16 CubeCL kernels, 2-dispatch grouped MoE, Gated DeltaNet + QSA + 4-branch gated residual, zero-copy `mmap` PLE offload, dual CUDA (LLVM→NVPTX) + Vulkan (`wgpu-spirv`) bring-up, and `cria run` / `cria bench`.
 - **v0.3** — 3-tier VRAM/RAM/NVMe expert caching with async NVMe prefetch, native AVX2+FMA/NEON/AVX-512 CPU SIMD overflow runner, Paged KV & Radix prefix-cached multi-agent slots, and real HF `tokenizer.json` + Jinja2 chat templates verified on `Qwen/Qwen3-0.6B`.
-- **v0.4** — Persistent runtime autotuning, MTP speculative drafting, chunked prefill, and OpenAI/Anthropic HTTP server with `/slots` telemetry.
+- **v0.4** — Continuous batching with chunked prompts, persistent kernel tuning, recorded steps on CUDA and Vulkan, lossless speculative decoding (draft layer, n-grams or a small model), and an OpenAI/Anthropic HTTP server with `/slots` and `/metrics`.
 
 ## License
 

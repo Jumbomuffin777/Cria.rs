@@ -6,6 +6,7 @@ use cria_kernels::{MmapPleTable, PleLookupOp};
 use cria_ocp::OcpBundle;
 use cria_recipes::{AttentionConfig, ModelRecipe};
 use cubecl::prelude::Client;
+use rayon::prelude::*;
 use std::sync::Arc;
 
 pub(crate) fn linear(w: &[f32], x: &[f32]) -> Vec<f32> {
@@ -29,6 +30,8 @@ pub(crate) struct Lexical {
     multipliers: Vec<i64>,
     pub key: GpuQuantMatrix,
     pub value: GpuQuantMatrix,
+    /// `[key, value]` as one matrix.
+    pub joined: Option<GpuQuantMatrix>,
     pub weights: LexicalWeights,
 }
 impl Lexical {
@@ -48,8 +51,7 @@ impl Lexical {
                 .ok_or_else(|| RuntimeError::Model(format!("missing PLE metadata {name}")))
         };
         let mut tables = Vec::new();
-        for i in 0..q.ple_shards {
-            let name = format!("{prefix}.ple_embedding.ngram_embedding.shard_{i}.weight");
+        for name in Self::table_names(model) {
             if bundle.tensor_view(&name)?.entry.format != cria_recipes::QuantFormat::Fp8E4m3 {
                 return Err(RuntimeError::Model("PLE requires FP8 E4M3".into()));
             }
@@ -72,15 +74,16 @@ impl Lexical {
         }
         let read = |k: &str| bundle.dequantize(&format!("{prefix}.{k}.weight"));
         let upload = |v: Vec<f32>| client.create_from_slice(bytemuck::cast_slice(&v));
-        let matrix =
-            |k: &str| GpuQuantMatrix::upload(client, bundle, &format!("{prefix}.{k}.weight"));
+        let names = ["key_proj", "value_proj"].map(|k| format!("{prefix}.{k}.weight"));
+        let (joined, [key, value]) = GpuQuantMatrix::upload_group(client, bundle, names)?;
         Ok(Self {
             tables,
             offsets,
             sizes,
             multipliers,
-            key: matrix("key_proj")?,
-            value: matrix("value_proj")?,
+            key,
+            value,
+            joined,
             weights: LexicalWeights {
                 conv: upload(read("conv1d")?),
                 key_norm: upload(offset_norm(read("norm_key")?)),
@@ -96,6 +99,34 @@ impl Lexical {
 
     /// Concatenated n-gram rows of the newest token. An earlier EOS ends the visible history.
     pub fn embedding(&self, model: &ModelRecipe, tokens: &[u32]) -> Result<Vec<f32>, RuntimeError> {
+        let mut embedding = vec![0.; model.ple.embed_dim];
+        let dim = self.tables[0].embed_dim();
+        let window = Self::window(model, tokens);
+        for (i, row) in embedding.chunks_exact_mut(dim).enumerate() {
+            self.lookup(model, &window, i, row)?;
+        }
+        Ok(embedding)
+    }
+
+    /// Rows of several tokens, one after another. A lookup may have to wait for the disk, so many of
+    /// them run at once.
+    pub fn embeddings(
+        &self,
+        model: &ModelRecipe,
+        histories: &[Vec<u32>],
+    ) -> Result<Vec<f32>, RuntimeError> {
+        let (width, dim) = (model.ple.embed_dim, self.tables[0].embed_dim());
+        let heads = width / dim;
+        let windows: Vec<_> = histories.iter().map(|t| Self::window(model, t)).collect();
+        let mut rows = vec![0.; histories.len() * width];
+        rows.par_chunks_exact_mut(dim)
+            .enumerate()
+            .try_for_each(|(i, row)| self.lookup(model, &windows[i / heads], i % heads, row))?;
+        Ok(rows)
+    }
+
+    /// The newest three tokens, newest first.
+    fn window(model: &ModelRecipe, tokens: &[u32]) -> [u32; 3] {
         let q = model.qwen4.as_ref().unwrap();
         let mut window = [q.eos; 3];
         for (i, &token) in tokens.iter().rev().take(3).enumerate() {
@@ -104,20 +135,36 @@ impl Lexical {
             }
             window[i] = token;
         }
-        let mut embedding = vec![0.; model.ple.embed_dim];
+        window
+    }
+
+    fn lookup(
+        &self,
+        model: &ModelRecipe,
+        window: &[u32; 3],
+        head: usize,
+        row: &mut [f32],
+    ) -> Result<(), RuntimeError> {
+        let q = model.qwen4.as_ref().unwrap();
+        let order = model.ple.ngram_orders[head / q.ple_heads_per_order];
+        let hash = window
+            .iter()
+            .zip(&self.multipliers)
+            .take(order)
+            .fold(0i64, |x, (&t, &m)| x ^ (t as i64).wrapping_mul(m));
+        let idx = (hash.rem_euclid(self.sizes[head]) + self.offsets[head]) as usize;
         let rows = self.tables[0].table_entries();
-        let dim = self.tables[0].embed_dim();
-        for (i, row) in embedding.chunks_exact_mut(dim).enumerate() {
-            let order = model.ple.ngram_orders[i / q.ple_heads_per_order];
-            let hash = window
-                .iter()
-                .zip(&self.multipliers)
-                .take(order)
-                .fold(0i64, |x, (&t, &m)| x ^ (t as i64).wrapping_mul(m));
-            let idx = (hash.rem_euclid(self.sizes[i]) + self.offsets[i]) as usize;
-            self.tables[idx / rows].lookup_rows(&[(idx % rows) as u64], row)?;
-        }
-        Ok(embedding)
+        self.tables[idx / rows].lookup_rows(&[(idx % rows) as u64], row)?;
+        Ok(())
+    }
+
+    /// Names of the mapped tables.
+    pub fn table_names(model: &ModelRecipe) -> Vec<String> {
+        let shards = model.qwen4.as_ref().map_or(0, |q| q.ple_shards);
+        let prefix = format!("model.layers.{}.ple", model.ple.inject_layer);
+        (0..shards)
+            .map(|i| format!("{prefix}.ple_embedding.ngram_embedding.shard_{i}.weight"))
+            .collect()
     }
 }
 

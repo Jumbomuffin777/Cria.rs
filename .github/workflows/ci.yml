@@ -11,4 +11,9 @@ jobs:
         with:
           components: clippy
       - run: cargo test --workspace --locked
+      # The tests above built the scripted server that the SDKs talk to.
+      - run: |
+          python3 -m venv "$RUNNER_TEMP/sdk"
+          "$RUNNER_TEMP/sdk/bin/pip" install -q -r crates/cria-server/tests/sdk/requirements.txt
+          "$RUNNER_TEMP/sdk/bin/python" -m pytest crates/cria-server/tests/sdk
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings

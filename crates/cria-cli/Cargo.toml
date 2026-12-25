@@ -1,6 +1,6 @@
 [package]
 name = "cria-cli"
-description = "CLI frontend for cria.rs (`cria probe`, `cria pack`, `cria inspect`, `cria plan`, `cria run`, `cria bench`). Owns CubeCL backend Cargo features."
+description = "CLI frontend for cria.rs (`cria probe`, `cria pack`, `cria inspect`, `cria plan`, `cria run`, `cria serve`, `cria bench`). Owns CubeCL backend Cargo features."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -31,18 +31,28 @@ name = "qwen4_v04_device_state"
 path = "../../tests/qwen4_v04_device_state.rs"
 
 [[test]]
+name = "qwen4_v04_batch"
+path = "../../tests/qwen4_v04_batch.rs"
+
+[[test]]
+name = "qwen4_v04_slots"
+path = "../../tests/qwen4_v04_slots.rs"
+
+[[test]]
 name = "qwen4_real_parity"
 path = "../../tests/qwen4_real_parity.rs"
 
 [features]
 default = []
-vulkan = ["dep:cubecl", "cubecl/vulkan"]
-cuda = ["dep:cubecl", "cubecl/cuda"]
+vulkan = ["dep:cubecl", "cubecl/vulkan", "server"]
+cuda = ["dep:cubecl", "cubecl/cuda", "server"]
 cuda-cpp = ["dep:cubecl", "cubecl/cuda", "cubecl/cuda-cpp"]
 hip = ["dep:cubecl", "cubecl/hip"]
 metal-native = ["dep:cubecl", "cubecl/metal-native"]
 cpu = ["dep:cubecl", "cubecl/cpu"]
 persistence = ["dep:cubecl", "cubecl/persistence"]
+# `cria serve`, which needs one of the GPU backends
+server = ["dep:cria-server", "dep:tokio"]
 
 [dependencies]
 anyhow = { workspace = true }
@@ -53,9 +63,11 @@ cria-ocp = { workspace = true }
 cria-planner = { workspace = true }
 cria-recipes = { workspace = true }
 cria-runtime = { workspace = true }
+cria-server = { workspace = true, optional = true }
 cubecl = { workspace = true, optional = true }
 pollster = { workspace = true }
 serde_json = { workspace = true }
+tokio = { workspace = true, features = ["signal"], optional = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 

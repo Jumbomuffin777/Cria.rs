@@ -274,8 +274,12 @@ fn qwen4_35b_a3b_single_4090_and_asymmetric_multi_gpu_plans() {
 
     // 1. Single RTX 4090 (24 GiB) + 64 GiB RAM
     let topo_single = MemoryTopology::from_simulated_vram(&[24 * gib], 64 * gib, 0.0);
-    let plan_single =
-        build_plan(&model, &quant, &hw, &topo_single, &PlanRequest::default(), None).unwrap();
+    let one_chat = PlanRequest {
+        context_len: 4096,
+        slots: 1,
+        ..PlanRequest::default()
+    };
+    let plan_single = build_plan(&model, &quant, &hw, &topo_single, &one_chat, None).unwrap();
     assert!(
         plan_single.fits_core_in_vram,
         "expected Qwen4-35B-A3B core MXFP4/MXFP8 weights to fit in 24 GiB RTX 4090"
@@ -283,6 +287,13 @@ fn qwen4_35b_a3b_single_4090_and_asymmetric_multi_gpu_plans() {
     assert_eq!(plan_single.tiers.ple_tier, TierHint::Ram);
     assert!(plan_single.tiers.ple_bytes > 18 * gib);
     assert!(plan_single.gpus[0].headroom_bytes >= 0);
+
+    // Four exact 32K caches take 5 GiB. They displace some experts and never overcommit the card.
+    let plan_large =
+        build_plan(&model, &quant, &hw, &topo_single, &PlanRequest::default(), None).unwrap();
+    assert!(!plan_large.fits_core_in_vram && plan_large.warnings.is_empty());
+    assert!(plan_large.gpus[0].headroom_bytes >= 0);
+    assert!(plan_large.tiers.ram_expert_bytes > 0 && plan_large.tiers.ram_expert_bytes < 6 * gib);
 
     // 2. Asymmetric 24G + 12G (2:1 ratio)
     let topo_2gpu = MemoryTopology::from_simulated_vram(&[24 * gib, 12 * gib], 64 * gib, 16.0);

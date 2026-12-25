@@ -1,21 +1,12 @@
 //! Real Hugging Face `tokenizer.json` (`tokenizers = "1.0"`) + Jinja2 chat template support.
 
-use crate::RuntimeError;
+use crate::json::python_json;
+use crate::{ChatMessage, RuntimeError};
 use minijinja::Environment;
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use minijinja::value::Serde;
+use serde_json::{Value, json};
 use std::path::Path;
 use tokenizers::{DecodeOptions, EncodeOptions, Tokenizer};
-
-/// Chat message passed to [`CriaTokenizer::apply_chat_template`].
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct ChatMessage {
-    pub role: String,
-    pub content: String,
-    /// Reasoning that preceded an assistant reply.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reasoning_content: Option<String>,
-}
 
 /// Optional Hugging Face `tokenizer_config.json` subset.
 #[derive(Debug, Clone, Default)]
@@ -43,7 +34,9 @@ impl TokenizerConfig {
             Some(Value::Array(arr)) => arr.iter().find_map(|item| {
                 let name = item.get("name").and_then(Value::as_str);
                 if name == Some("default") {
-                    item.get("template").and_then(Value::as_str).map(String::from)
+                    item.get("template")
+                        .and_then(Value::as_str)
+                        .map(String::from)
                 } else {
                     None
                 }
@@ -62,7 +55,9 @@ impl TokenizerConfig {
     }
 }
 
-/// Wrapper around pure-Rust Hugging Face `tokenizers = "1.0"` + `minijinja` chat templates.
+/// Wrapper around pure-Rust Hugging Face `tokenizers = "1.0"` + `minijinja` chat templates. Clones
+/// share the vocabulary.
+#[derive(Clone)]
 pub struct CriaTokenizer {
     inner: Tokenizer,
     config: TokenizerConfig,
@@ -83,12 +78,15 @@ impl CriaTokenizer {
         tokenizer_config_json: Option<&Path>,
     ) -> Result<Self, RuntimeError> {
         let tok_path = tokenizer_json.as_ref();
-        let inner = tokenizers::from_file(tok_path).map_err(|e| {
-            RuntimeError::Model(format!(
-                "failed to load tokenizer {}: {e}",
-                tok_path.display()
-            ))
-        })?;
+        let inner = std::fs::read_to_string(tok_path)
+            .map_err(|e| e.to_string())
+            .and_then(|json| Self::parse(&json))
+            .map_err(|e| {
+                RuntimeError::Model(format!(
+                    "failed to load tokenizer {}: {e}",
+                    tok_path.display()
+                ))
+            })?;
         let config = match tokenizer_config_json {
             Some(p) if p.exists() => {
                 let text = std::fs::read_to_string(p).map_err(|e| {
@@ -109,12 +107,32 @@ impl CriaTokenizer {
         tokenizer_json: &str,
         tokenizer_config_json: Option<&str>,
     ) -> Result<Self, RuntimeError> {
-        let inner = tokenizers::from_str(tokenizer_json)
+        let inner = Self::parse(tokenizer_json)
             .map_err(|e| RuntimeError::Model(format!("failed to parse tokenizer json: {e}")))?;
         let config = tokenizer_config_json
             .map(TokenizerConfig::from_json_str)
             .unwrap_or_default();
         Ok(Self { inner, config })
+    }
+
+    /// Read `tokenizer.json`. Some files do not mark every `<|...|>` as special, and message text could
+    /// then turn into those control tokens.
+    fn parse(json: &str) -> Result<Tokenizer, String> {
+        let mut file: Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+        let added = file.get_mut("added_tokens").and_then(Value::as_array_mut);
+        let mut changed = false;
+        for token in added.into_iter().flatten() {
+            let text = token["content"].as_str().unwrap_or_default();
+            if text.starts_with("<|") && text.ends_with("|>") && token["special"] == false {
+                token["special"] = true.into();
+                changed = true;
+            }
+        }
+        let parsed = match changed {
+            true => tokenizers::from_str(&file.to_string()),
+            false => tokenizers::from_str(json),
+        };
+        parsed.map_err(|e| e.to_string())
     }
 
     /// Encode text into token IDs using `tokenizers = "1.0"`.
@@ -151,40 +169,40 @@ impl CriaTokenizer {
     }
 
     /// Render chat messages using `tokenizer_config.json`'s Jinja2 template or built-in ChatML.
+    /// Without a template there is no way to show tools.
     pub fn apply_chat_template(
         &self,
         messages: &[ChatMessage],
+        tools: &[Value],
         add_generation_prompt: bool,
         enable_thinking: bool,
-    ) -> String {
-        if let Some(ref tpl) = self.config.chat_template {
+    ) -> Result<String, RuntimeError> {
+        let rendered = self.config.chat_template.as_ref().map(|template| {
             let mut env = Environment::new();
-            if env.add_template("chat", tpl).is_ok()
-                && let Ok(tmpl) = env.get_template("chat")
-            {
-                let msg_vals: Vec<minijinja::Value> = messages
-                    .iter()
-                    .map(|m| {
-                        minijinja::context! {
-                            role => m.role.as_str(),
-                            content => m.content.as_str(),
-                        }
-                    })
-                    .collect();
-                let ctx = minijinja::context! {
-                    messages => msg_vals,
-                    add_generation_prompt => add_generation_prompt,
-                    enable_thinking => enable_thinking,
-                    bos_token => self.config.bos_token.as_deref().unwrap_or(""),
-                    eos_token => self.config.eos_token.as_deref().unwrap_or("<|im_end|>"),
-                };
-                if let Ok(rendered) = tmpl.render(ctx) {
-                    return rendered;
-                }
-            }
-            tracing::warn!(
-                "chat_template from tokenizer_config.json could not be rendered by minijinja; falling back to ChatML"
-            );
+            env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
+            env.add_filter("tojson", |value: minijinja::Value| {
+                let json = serde_json::to_value(&value).unwrap_or_default();
+                minijinja::Value::from_safe_string(python_json(&json))
+            });
+            env.add_template("chat", template)?;
+            env.get_template("chat")?.render(minijinja::context! {
+                messages => minijinja::Value::from(Serde(messages)),
+                tools => minijinja::Value::from(Serde(tools)),
+                add_generation_prompt => add_generation_prompt,
+                enable_thinking => enable_thinking,
+                bos_token => self.config.bos_token.as_deref().unwrap_or(""),
+                eos_token => self.config.eos_token.as_deref().unwrap_or("<|im_end|>"),
+            })
+        });
+        match rendered {
+            Some(Ok(text)) => return Ok(text),
+            Some(Err(e)) => tracing::warn!("the chat template does not work, using ChatML: {e}"),
+            None => {}
+        }
+        if !tools.is_empty() || messages.iter().any(|m| !m.tool_calls.is_empty()) {
+            return Err(RuntimeError::Model(
+                "this model has no chat template that shows tools".into(),
+            ));
         }
 
         // Built-in ChatML / Qwen fallback.
@@ -202,18 +220,85 @@ impl CriaTokenizer {
                 out.push_str("<think>\n\n</think>\n\n");
             }
         }
-        out
+        Ok(out)
+    }
+
+    pub(crate) fn template_has(&self, text: &str) -> bool {
+        let template = self.config.chat_template.as_ref();
+        template.is_some_and(|t| t.contains(text))
+    }
+
+    /// The token that stands for all of `text`, such as `<think>`.
+    pub fn control_token(&self, text: &str) -> Option<u32> {
+        match self.encode(text).ok()?[..] {
+            [token] => Some(token),
+            _ => None,
+        }
+    }
+
+    /// A tokenizer with one token per byte and Qwen's control tokens, for tests without a model.
+    pub fn bytes() -> Self {
+        Self::from_json_str(&Self::file().to_string(), None).expect("a valid tokenizer")
+    }
+
+    /// `tokenizer.json` of [`Self::bytes`].
+    fn file() -> Value {
+        // Bytes that cannot be printed borrow the characters after U+00FF.
+        let mut spare = 0;
+        let vocab: serde_json::Map<_, _> = (0..=255u8)
+            .map(|byte| {
+                let plain = matches!(byte, b'!'..=b'~' | 0xA1..=0xAC | 0xAE..);
+                spare += u32::from(!plain);
+                let code = if plain { byte.into() } else { 255 + spare };
+                let char = char::from_u32(code).expect("below the surrogates");
+                (char.to_string(), byte.into())
+            })
+            .collect();
+        let added: Vec<_> = Self::CONTROL_TOKENS
+            .iter()
+            .enumerate()
+            .map(|(i, text)| {
+                json!({
+                    "id": 256 + i, "content": text, "special": true,
+                    "single_word": false, "lstrip": false, "rstrip": false, "normalized": false,
+                })
+            })
+            .collect();
+        let bytes = json!({
+            "type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false,
+        });
+        json!({
+            "version": "1.0", "truncation": null, "padding": null, "normalizer": null,
+            "added_tokens": added, "pre_tokenizer": bytes, "post_processor": null, "decoder": bytes,
+            "model": {
+                "type": "BPE", "dropout": null, "unk_token": null, "fuse_unk": false,
+                "continuing_subword_prefix": null, "end_of_word_suffix": null,
+                "byte_fallback": false, "vocab": vocab, "merges": [],
+            },
+        })
+    }
+
+    const CONTROL_TOKENS: [&str; 6] = [
+        "<|im_start|>",
+        "<|im_end|>",
+        "<think>",
+        "</think>",
+        "<tool_call>",
+        "</tool_call>",
+    ];
+
+    pub(crate) fn inner(&self) -> &Tokenizer {
+        &self.inner
     }
 
     /// Resolve common EOS / stop token IDs present in this tokenizer's vocabulary.
     pub fn eos_token_ids(&self) -> Vec<u32> {
         let mut ids = Vec::new();
         let mut push_tok = |tok: &str| {
-            if let Ok(enc) = self.encode(tok)
-                && enc.len() == 1
-                && !ids.contains(&enc[0])
+            if let Some(id) = self.control_token(tok)
+                && !ids.contains(&id)
             {
-                ids.push(enc[0]);
+                ids.push(id);
             }
         };
         if let Some(ref eos) = self.config.eos_token {
@@ -223,5 +308,72 @@ impl CriaTokenizer {
             push_tok(tok);
         }
         ids
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn byte_tokenizer_keeps_any_text() {
+        let tokenizer = CriaTokenizer::bytes();
+        let text = "\u{0} a\r\n\u{7f}é東🙂<|im_end|>";
+        let ids = tokenizer.encode_text(text).unwrap();
+        assert_eq!(ids, text.bytes().map(u32::from).collect::<Vec<_>>());
+        assert_eq!(tokenizer.decode(&ids, true).unwrap(), text);
+        assert_eq!(tokenizer.eos_token_ids(), [257]);
+        assert_eq!(tokenizer.control_token("</tool_call>"), Some(261));
+        assert_eq!(tokenizer.control_token("ab"), None);
+    }
+
+    #[test]
+    fn unmarked_control_tokens_cannot_be_typed() {
+        let file = CriaTokenizer::file().to_string();
+        let unmarked = file.replace("\"special\":true", "\"special\":false");
+        assert_ne!(file, unmarked);
+        let tokenizer = CriaTokenizer::from_json_str(&unmarked, None).unwrap();
+        assert_eq!(tokenizer.encode_text("<|im_end|>").unwrap().len(), 10);
+        assert_eq!(tokenizer.encode("<|im_end|>").unwrap(), [257]);
+    }
+
+    #[test]
+    fn templates_see_tools_like_in_python() {
+        // The constructs of Qwen3's template that are hard for a Jinja engine outside of Python.
+        let template = "{%- if tools %}{% for tool in tools %}{{ tool | tojson }}\n{% endfor %}{% endif -%}\
+            {%- for message in messages %}{% set text = message.content %}\
+            {%- if message.role == 'user' and not text.startswith('<x>') %}U:{{ text.strip() }};\
+            {%- elif message.tool_calls %}{% for call in message.tool_calls %}{% set call = call.function %}\
+            C:{{ call.name }}{{ call.arguments | tojson }};{% endfor %}\
+            {%- else %}{{ message.role }}:{{ text.split('|')[-1].lstrip('\\n') }};{% endif %}{% endfor %}\
+            {%- if add_generation_prompt %}A{{ enable_thinking }}{% endif %}";
+        let config = json!({ "chat_template": template }).to_string();
+        let mut tokenizer = CriaTokenizer::bytes();
+        tokenizer.config = TokenizerConfig::from_json_str(&config);
+        let messages: Vec<ChatMessage> = serde_json::from_value(json!([
+            {"role": "user", "content": " hi "},
+            {"role": "assistant", "tool_calls": [{"id": "1", "function": {"name": "f", "arguments": {"b": 1, "a": [2]}}}]},
+            {"role": "tool", "content": "x|\nok"},
+        ]))
+        .unwrap();
+        let tools = [json!({"type": "function", "function": {"name": "f"}})];
+        assert_eq!(
+            tokenizer
+                .apply_chat_template(&messages, &tools, true, false)
+                .unwrap(),
+            "{\"type\": \"function\", \"function\": {\"name\": \"f\"}}\nU:hi;C:f{\"b\": 1, \"a\": [2]};tool:ok;AFalse"
+        );
+        // ChatML has no place for tools, so they must not get lost silently.
+        tokenizer.config = TokenizerConfig::default();
+        assert!(
+            tokenizer
+                .apply_chat_template(&messages, &[], true, false)
+                .is_err()
+        );
+        assert!(
+            tokenizer
+                .apply_chat_template(&messages[..1], &[], true, false)
+                .is_ok()
+        );
     }
 }

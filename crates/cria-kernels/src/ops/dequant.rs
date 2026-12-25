@@ -51,6 +51,23 @@ pub fn e4m3_byte_to_f32_cube(byte: u32) -> f32 {
     f32::reinterpret(val_bits)
 }
 
+/// Decode byte `n` of a word of four `E4M3FN` values with four integer operations.
+///
+/// The code's exponent and mantissa are moved to their place in an `f32`, and the product corrects
+/// the exponent bias. It also normalizes codes without an implicit leading bit. A device that
+/// flushes subnormals reads those as zero, which is below 1/28,000 of the largest value.
+#[cube]
+pub fn e4m3_lane_to_f32_cube(word: u32, #[comptime] n: u32) -> f32 {
+    let top = if comptime!(n == 3) {
+        word
+    } else {
+        word << (24 - 8 * n)
+    };
+    let bits = (top & 0x8000_0000u32) | ((top >> 4u32) & 0x07F0_0000u32);
+    // 2^120
+    f32::reinterpret(bits) * 1.329_228e36f32
+}
+
 /// Decode a `BF16` value stored in the low 16 bits of `bits` to `f32`.
 #[cube]
 pub fn bf16_u16_to_f32_cube(bits: u32) -> f32 {

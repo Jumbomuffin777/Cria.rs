@@ -33,7 +33,8 @@ stages = 4
 num_planes = 4
 
 [memory]
-vram_reserve_mb = 768
+# Desktop programs come and go. An overcommitted card is several times slower.
+vram_reserve_mb = 1536
 peak_bandwidth_gbps = 1792.0
 alignment_bytes = 4096
 kv_cache_dtype = "fp8_e4m3"
