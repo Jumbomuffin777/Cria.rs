@@ -262,9 +262,11 @@ pub fn build_plan(
     };
 
     if let Some(m) = manifest {
+        let format = |name: &str| m.tensors.iter().find(|t| t.name == name).map(|t| t.format);
         for t in &m.tensors {
             let values = t.logical_shape.iter().product();
-            let bytes = crate::blocks::weight_bytes(&t.name, values, t.data_len + t.scale_len);
+            let bytes = t.data_len + t.scale_len;
+            let bytes = crate::blocks::weight_bytes(&t.name, values, bytes, format);
             if mapped_only(&t.name) {
                 auxiliary_bytes += bytes;
                 continue;
@@ -296,12 +298,13 @@ pub fn build_plan(
         }
     } else {
         let matcher = quant.compile()?;
+        let format = |name: &str| Some(matcher.resolve(name).format);
         for spec in model.expected_tensor_specs() {
             let rule = matcher.resolve(&spec.name);
             let packed = rule.format.packed_sizes(spec.rows(), spec.cols());
             let bytes = (packed.data_bytes + packed.scale_bytes) as u64;
             let values = spec.rows() * spec.cols();
-            let bytes = crate::blocks::weight_bytes(&spec.name, values, bytes);
+            let bytes = crate::blocks::weight_bytes(&spec.name, values, bytes, format);
             if mapped_only(&spec.name) {
                 auxiliary_bytes += bytes;
                 continue;

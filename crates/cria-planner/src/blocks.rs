@@ -3,7 +3,7 @@
 use crate::batch::{BatchMemory, BatchShape, KV_PAGE, PICK_PARTS};
 use cria_recipes::{
     Activation, Attention, Block, Decoder, Index, LatentAttention, LatentIndex, Mixing,
-    ModelRecipe, Op, Positions,
+    ModelRecipe, Op, Positions, QuantFormat,
 };
 
 /// Scores of an index are written in groups of this many tokens.
@@ -35,9 +35,18 @@ fn latent_index(a: &LatentAttention, context: usize) -> Option<LatentIndex> {
 }
 
 /// Device memory of a weight with `values` values that takes `bytes` in a bundle. The matrices that make
-/// keys and values from kept vectors are always BF16 there.
-pub(crate) fn weight_bytes(name: &str, values: usize, bytes: u64) -> u64 {
-    if name.ends_with(".kv_up_proj.weight") {
+/// keys and values from kept vectors are always BF16 there, and so is the one for the keys of an index if
+/// its neighbor is. `format` tells how other weights are stored.
+pub(crate) fn weight_bytes(
+    name: &str,
+    values: usize,
+    bytes: u64,
+    format: impl Fn(&str) -> Option<QuantFormat>,
+) -> u64 {
+    let neighbor = name.strip_suffix(".index.k_proj.weight");
+    let neighbor = neighbor.map(|start| format!("{start}.index.head_proj.weight"));
+    let widened = neighbor.is_some_and(|name| format(&name) == Some(QuantFormat::Bf16));
+    if widened || name.ends_with(".kv_up_proj.weight") {
         2 * values as u64
     } else {
         bytes

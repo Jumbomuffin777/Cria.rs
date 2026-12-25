@@ -26,6 +26,11 @@ pub(super) struct Linear {
     pub(super) m: usize,
 }
 
+/// A value of a BF16 or MXFP8 matrix as BF16, which holds all of them exactly.
+fn bf16_bits(value: &f32) -> u16 {
+    (value.to_bits() >> 16) as u16
+}
+
 /// Rows and columns of a matrix that the kernels can read.
 fn shape(v: &TensorView<'_>) -> Result<(usize, usize), RuntimeError> {
     let e = v.entry;
@@ -131,7 +136,7 @@ pub(super) fn load_stack(
 
 /// The matrices with which heads make keys and values from a kept vector, `[heads * (plain + value),
 /// latent]`, for [`attend`](cria_kernels::blocks::latent::attend): first those of the keys, transposed, and
-/// then those of the values. BF16 holds the values of both formats exactly.
+/// then those of the values, as BF16.
 pub(super) fn load_heads(
     client: &Client,
     bundle: &OcpBundle,
@@ -149,7 +154,6 @@ pub(super) fn load_heads(
             "{name} has to be BF16 or MXFP8"
         )));
     }
-    let bits = |v: &f32| (v.to_bits() >> 16) as u16;
     let (mut keys, mut values) = (Vec::new(), Vec::new());
     for head in bundle
         .dequantize(name)?
@@ -157,9 +161,10 @@ pub(super) fn load_heads(
     {
         let (own, rest) = head.split_at(plain * latent);
         for channel in 0..latent {
-            keys.extend(own.iter().skip(channel).step_by(latent).map(bits));
+            let column = own.iter().skip(channel).step_by(latent);
+            keys.extend(column.map(bf16_bits));
         }
-        values.extend(rest.iter().map(bits));
+        values.extend(rest.iter().map(bf16_bits));
     }
     let matrices = |all: Vec<u16>, m, k| HeadMatrices {
         data: client.create_from_slice(bytemuck::cast_slice(&all)),
@@ -212,6 +217,34 @@ impl Linear {
             .map(|name| Ok(bundle.tensor_view(name)?))
             .collect::<Result<Vec<_>, RuntimeError>>()?;
         let k = shape(&views[0])?.1;
+        for (view, name) in views.iter().zip(names) {
+            if shape(view)?.1 != k {
+                return Err(RuntimeError::Model(format!(
+                    "{name} does not fit the input of {}",
+                    names[0]
+                )));
+            }
+        }
+        let format = |v: &TensorView<'_>| v.entry.format;
+        let wide = |v| matches!(format(v), QuantFormat::Bf16 | QuantFormat::Mxfp8E4m3);
+        if views.iter().any(|v| format(v) != format(&views[0])) && views.iter().all(wide) {
+            // No product reads both formats.
+            let mut values = Vec::new();
+            for name in names {
+                values.extend(bundle.dequantize(name)?.iter().map(bf16_bits));
+            }
+            let m = values.len() / k;
+            let matrix = Matrix {
+                data: client.create_from_slice(bytemuck::cast_slice(&values)),
+                scales: None,
+                m,
+                k,
+            };
+            return Ok(Self {
+                parts: vec![(Weights::Wide(matrix), 0)],
+                m,
+            });
+        }
         let mut parts = Vec::new();
         let mut m = 0;
         let same = |a: &TensorView<'_>, b: &TensorView<'_>| {
@@ -220,14 +253,6 @@ impl Linear {
             kind(a) == kind(b)
         };
         for group in views.chunk_by(same) {
-            for view in group {
-                if shape(view)?.1 != k {
-                    return Err(RuntimeError::Model(format!(
-                        "{} does not fit the input of {}",
-                        view.entry.name, names[0]
-                    )));
-                }
-            }
             parts.push((upload(client, group)?, m));
             m += group
                 .iter()
