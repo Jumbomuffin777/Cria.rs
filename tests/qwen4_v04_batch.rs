@@ -8,6 +8,7 @@ use cria_kernels::batch::attention::{
     AttentionBuffers, AttentionStep, PAGE, PageFormat, PageLayout, TAIL, attention_columns,
     attention_step, query_columns,
 };
+use cria_kernels::batch::gemm::{Fuse, Geometry, Matrix, RowCount, gemm};
 use cria_kernels::batch::{ROW_WORDS, SEGMENT_WORDS, Step};
 use cria_kernels::sparse_attention::QsaShape;
 use cria_ocp::OcpBundle;
@@ -125,6 +126,55 @@ fn draft_rounds(
         }
         pos += accept + 1;
         replay = accept;
+    }
+}
+
+/// Matrices are read as they were packed. Only the seven smallest FP8 numbers may become zero, where a
+/// device has no subnormal numbers.
+fn fp8_codes_are_read_right(c: &Client) {
+    // Row `code` of the matrix has that code in one column and zeros in the others.
+    const COLUMNS: usize = 32;
+    let mut codes = vec![0u8; 256 * COLUMNS];
+    for code in 0..256 {
+        codes[code * COLUMNS + code % COLUMNS] = code as u8;
+    }
+    let up = |bytes: &[u8]| c.create_from_slice(bytes);
+    let w = Matrix {
+        data: up(&codes),
+        // One block per row, with a scale of one.
+        scales: Some(up(&[127; 256])),
+        m: 256,
+        k: COLUMNS,
+    };
+    let rows = RowCount {
+        step: up(&1u32.to_ne_bytes()),
+        len: 1,
+        at: 0,
+        capacity: 1,
+    };
+    for (run, split) in [(1, false), (4, false), (2, true)] {
+        let x = up(bytemuck::cast_slice(&[1.0f32; COLUMNS]));
+        let out = c.empty(256 * 4);
+        let geometry = Geometry {
+            tile: 1,
+            run,
+            split,
+        };
+        gemm(c, &w, x, out.clone(), &rows, geometry, Fuse::None);
+        let read = c.read_one(out).unwrap();
+        let values: &[f32] = bytemuck::cast_slice(&read);
+        let mut zeros = 0;
+        for (code, &value) in values.iter().enumerate() {
+            let size = code & 0x7F;
+            let exact = cria_ocp::e4m3_to_f32(code as u8);
+            if size == 0x7F || value == exact {
+                continue;
+            }
+            let small = (1..8).contains(&size) && value == 0.0;
+            assert!(small, "FP8 code {code} is {exact}, not {value}");
+            zeros += 1;
+        }
+        assert!([0, 14].contains(&zeros), "{zeros} codes are read as zero");
     }
 }
 
@@ -656,6 +706,7 @@ fn run(client: Client) {
         }
     }
     pages_round_to_nearest(&client);
+    fp8_codes_are_read_right(&client);
 }
 
 #[cfg(feature = "cuda")]
