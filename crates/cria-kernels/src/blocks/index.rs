@@ -181,14 +181,12 @@ fn prepare_vectors(
             let mut i = UNIT_POS_X;
             while i < n {
                 let mut v = key_channel(keys, factors, at, i, n, mean, gain);
-                if turned {
-                    if i < rotary {
-                        let other = key_channel(keys, factors, at, i ^ 1u32, n, mean, gain);
-                        let angle = row * rotary + i / 2u32;
-                        let cos = rope[angle as usize];
-                        let sin = rope[(angle + rotary / 2u32) as usize];
-                        v = v * cos + select(i % 2u32 == 1u32, 1.0f32, -1.0f32) * other * sin;
-                    }
+                if turned && i < rotary {
+                    let other = key_channel(keys, factors, at, i ^ 1u32, n, mean, gain);
+                    let angle = row * rotary + i / 2u32;
+                    let cos = rope[angle as usize];
+                    let sin = rope[(angle + rotary / 2u32) as usize];
+                    v = v * cos + select(i % 2u32 == 1u32, 1.0f32, -1.0f32) * other * sin;
                 }
                 pages[(to + i) as usize] = u32::reinterpret(v);
                 i += 32u32;
