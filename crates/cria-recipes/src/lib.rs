@@ -136,6 +136,7 @@ mod tests {
         for (kind, family) in [
             ("qwen3_moe", "qwen3_moe"),
             ("qwen4_moe", "qwen4_moe"),
+            ("muse_glimmer", "muse_glimmer"),
         ] {
             let found = arch::detect(&serde_json::json!({ "model_type": kind })).unwrap();
             assert!(found.families().contains(&family), "{kind}");
@@ -160,6 +161,30 @@ mod tests {
         assert_eq!(recipe.meta.id, "qwen4-35b-a3b");
         assert_eq!(recipe.engine(), Engine::Qwen4);
         config["text_config"]["num_hidden_layers"] = 41.into();
+        assert!(family.recipe(&config).is_err());
+    }
+
+    /// The recipe file for reading and planning says the same as the published configuration.
+    #[test]
+    fn muse_glimmer_recipe_matches_its_configuration() {
+        let config = include_str!("../../cria-ocp/tests/headers/muse-glimmer-1.5-30b-nvfp4.json");
+        let mut config: serde_json::Value = serde_json::from_str(config).unwrap();
+        let family = arch::detect(&config).unwrap();
+        let read = family.recipe(&config).unwrap();
+        read.validate().unwrap();
+        let path = recipes_root().join("models/muse-glimmer-1.5-30b.toml");
+        let written = ModelRecipe::from_file(path).unwrap();
+        assert_eq!(read.engine(), Engine::Blocks);
+        assert_eq!(
+            read.expected_tensor_specs(),
+            written.expected_tensor_specs()
+        );
+        let (read, written) = (read.decoder.unwrap(), written.decoder.unwrap());
+        assert!(read.sequence(52).eq(written.sequence(52)));
+        assert_eq!(read.input_norm, written.input_norm);
+        assert_eq!(read.output, written.output);
+        // A setting that changes results is never ignored.
+        config["text_config"]["attention_bias"] = true.into();
         assert!(family.recipe(&config).is_err());
     }
 

@@ -1,0 +1,56 @@
+schema_version = 1
+
+[meta]
+id = "muse-glimmer-1.5-30b"
+family = "muse_glimmer"
+display_name = "Muse Glimmer 1.5 30B"
+
+[dimensions]
+vocab_size = 202048
+hidden_size = 6656
+num_layers = 52
+intermediate_size = 19968
+rms_norm_eps = 1e-5
+tie_word_embeddings = false
+max_position_embeddings = 1048576
+
+[decoder]
+layers = [["local", "mlp"], ["local", "mlp"], ["local", "mlp"], ["global", "mlp"]]
+input_norm = { eps = 1e-5, weight = false }
+
+[decoder.output]
+norm = { eps = 1e-5 }
+scale = 0.19611613513818404
+cap = 20.0
+
+[decoder.blocks.local]
+type = "attention"
+norm = { eps = 1e-5, offset = 1.0 }
+output_norm = { eps = 1e-8, offset = 1.0 }
+heads = 32
+kv_heads = 2
+head_dim = 128
+rope_theta = 500000.0
+window = 2048
+head_norm = { eps = 1e-5, weight = false }
+query_scale = 3.87
+gate = true
+
+# Sees all tokens, but not where they are.
+[decoder.blocks.global]
+type = "attention"
+norm = { eps = 1e-5, offset = 1.0 }
+output_norm = { eps = 1e-8, offset = 1.0 }
+heads = 32
+kv_heads = 2
+head_dim = 128
+head_norm = { eps = 1e-5, weight = false }
+query_scale = 3.87
+gate = true
+
+[decoder.blocks.mlp]
+type = "mlp"
+norm = { eps = 1e-5, offset = 1.0 }
+output_norm = { eps = 1e-8, offset = 1.0 }
+hidden = 19968
+activation = "swiglu"

@@ -4,11 +4,14 @@
 //! what each of their tensors is for. Everything after that works on recipes and on the tensor names
 //! of bundles. To support a new family, add it to [`FAMILIES`].
 
+mod muse_glimmer;
 mod qwen;
 
+pub use muse_glimmer::MuseGlimmer;
 pub use qwen::Qwen;
 
 use crate::{LogicalTensorSpec, ModelRecipe, RecipeError};
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::path::Path;
 
@@ -74,7 +77,7 @@ pub trait ModelArchitecture: Sync {
 }
 
 /// All known families.
-pub const FAMILIES: &[&dyn ModelArchitecture] = &[&Qwen];
+pub const FAMILIES: &[&dyn ModelArchitecture] = &[&Qwen, &MuseGlimmer];
 
 /// The family of a recipe. Unknown names stand for standard decoders.
 pub fn of(model: &ModelRecipe) -> &'static dyn ModelArchitecture {
@@ -115,4 +118,24 @@ pub fn standard_source(name: &str) -> Source {
 
 pub(crate) fn invalid<T>(why: impl Into<String>) -> Result<T, RecipeError> {
     Err(RecipeError::Validation(why.into()))
+}
+
+/// Read the fields that a family uses. A missing field is an error that names it.
+fn read<T: DeserializeOwned>(config: &Value) -> Result<T, RecipeError> {
+    Ok(serde_json::from_value(config.clone())?)
+}
+
+/// Refuse settings that would change results without the engine knowing them.
+fn require(holds: bool, what: &str) -> Result<(), RecipeError> {
+    if holds {
+        Ok(())
+    } else {
+        invalid(format!("unsupported configuration: {what}"))
+    }
+}
+
+/// Split `layers.12.rest` into the layer and the rest.
+fn layer_of(name: &str) -> Option<(usize, &str)> {
+    let (layer, rest) = name.strip_prefix("layers.")?.split_once('.')?;
+    Some((layer.parse().ok()?, rest))
 }
