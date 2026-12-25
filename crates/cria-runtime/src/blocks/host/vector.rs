@@ -16,9 +16,15 @@ const GROUP_BLOCK: usize = 16;
 const E4M3_MAX: f32 = 448.0;
 const E2M1_MAX: f32 = 6.0;
 
-/// The least power of two that is not smaller than `x`, which has to be a normal number.
-fn power_above(x: f32) -> f32 {
-    f32::from_bits((x.to_bits() + 0x007F_FFFF) & 0x7F80_0000)
+/// The least power of two that scales numbers up to `high` into a format, whose largest number is `most`. The
+/// kernels for GPUs find it in the same way.
+fn fitting_power(high: f32, most: f32) -> f32 {
+    let mantissa = |x: f32| x.to_bits() & 0x007F_FFFF;
+    let exponent = |x: f32| x.to_bits() >> 23;
+    let places = exponent(most) - exponent(1.0);
+    let over = u32::from(mantissa(high) > mantissa(most));
+    let fitting = (exponent(high) + over).saturating_sub(places);
+    f32::from_bits(fitting.max(1) << 23)
 }
 
 fn largest(x: &[f32]) -> f32 {
@@ -28,7 +34,7 @@ fn largest(x: &[f32]) -> f32 {
 /// Round to E4M3 with a power of two as scale.
 fn round_e4m3(x: &mut [f32]) {
     for block in x.chunks_mut(BLOCK) {
-        let scale = power_above(largest(block).max(1e-4) * (1.0 / E4M3_MAX));
+        let scale = fitting_power(largest(block).max(1e-4), E4M3_MAX);
         for v in block {
             let scaled = (*v / scale).clamp(-E4M3_MAX, E4M3_MAX);
             *v = e4m3_to_f32(f32_to_e4m3_rne(scaled)) * scale;
@@ -50,9 +56,7 @@ fn round_e2m1(x: &mut [f32], size: usize, scale: impl Fn(f32) -> f32) {
 /// Round keys and queries of an index. The scales are powers of two.
 fn round_key(x: &mut [f32]) {
     let least = E2M1_MAX * f32::MIN_POSITIVE;
-    round_e2m1(x, BLOCK, |high| {
-        power_above(high.max(least) * (1.0 / E2M1_MAX))
-    });
+    round_e2m1(x, BLOCK, |high| fitting_power(high.max(least), E2M1_MAX));
 }
 
 /// Round the vector of a group. The scales are E4M3 themselves, and never zero.
@@ -341,5 +345,25 @@ impl Picker {
             left_out.for_each(|(_, score)| *score = f32::NEG_INFINITY);
         }
         shared.picks = best(&scores, i.picks);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn scales_are_those_of_the_published_code() {
+    // It takes the least power of two that is not smaller than this product.
+    let published = |high: f32, most: f32| {
+        let least = high * (1.0 / most);
+        f32::from_bits((least.to_bits() + 0x007F_FFFF) & 0x7F80_0000)
+    };
+    for most in [E4M3_MAX, E2M1_MAX] {
+        for mantissa in 0..1 << 23 {
+            let high = f32::from_bits(most.to_bits() & 0x7F80_0000 | mantissa);
+            assert_eq!(fitting_power(high, most), published(high, most), "{high}");
+        }
+        for exponent in 10..240 {
+            let high = f32::from_bits(exponent << 23 | most.to_bits() & 0x007F_FFFF);
+            assert_eq!(fitting_power(high, most), published(high, most), "{high}");
+        }
     }
 }
