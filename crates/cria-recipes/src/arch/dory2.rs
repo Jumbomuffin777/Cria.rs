@@ -97,6 +97,7 @@ impl ModelArchitecture for Dory2 {
                         kernel: c.linear_conv_kernel_dim,
                         order: StepOrder::StepsFirst,
                         eps: c.rms_norm_eps,
+                        floor: None,
                     }),
                 ),
                 "full_attention" => (
@@ -110,6 +111,7 @@ impl ModelArchitecture for Dory2 {
                         head_norm: None,
                         query_scale: 1.0,
                         gate: false,
+                        index: None,
                     }),
                 ),
                 "mlp" => (
@@ -117,6 +119,7 @@ impl ModelArchitecture for Dory2 {
                     Op::Mlp(Mlp {
                         hidden: c.intermediate_size,
                         activation: Activation::SquaredRelu,
+                        limit: None,
                     }),
                 ),
                 other => return invalid(format!("unknown layer type {other}")),
@@ -133,6 +136,7 @@ impl ModelArchitecture for Dory2 {
             layers: names,
             blocks,
             input_norm: None,
+            streams: None,
             loops: Some(Loops {
                 first: c.n_input_layers,
                 layers: c.n_recurrent_layers,
@@ -148,6 +152,7 @@ impl ModelArchitecture for Dory2 {
                 scale: 1.0,
                 cap: None,
             },
+            draft: None,
         };
         let meta = ModelMeta {
             id: format!("dory2-{layers}x{}", c.hidden_size),

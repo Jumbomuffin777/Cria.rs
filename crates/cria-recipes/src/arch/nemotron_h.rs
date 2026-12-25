@@ -126,6 +126,7 @@ impl ModelArchitecture for NemotronH {
                         head_norm: None,
                         query_scale: 1.0,
                         gate: false,
+                        index: None,
                     }),
                 ),
                 '-' => (
@@ -133,6 +134,7 @@ impl ModelArchitecture for NemotronH {
                     Op::Mlp(Mlp {
                         hidden: c.intermediate_size,
                         activation: Activation::SquaredRelu,
+                        limit: None,
                     }),
                 ),
                 'E' => {
@@ -144,12 +146,16 @@ impl ModelArchitecture for NemotronH {
                         picks: c.num_experts_per_tok,
                         hidden: c.moe_intermediate_size,
                         activation: Activation::SquaredRelu,
+                        limit: None,
                         router: Router {
                             bias: true,
+                            bias_logits: false,
                             normalize: c.norm_topk_prob,
                             scale: c.routed_scaling_factor,
                         },
                         shared: Some(c.moe_shared_expert_intermediate_size),
+                        latent: None,
+                        early: false,
                     };
                     ("experts", Op::Moe(moe))
                 }
@@ -167,12 +173,14 @@ impl ModelArchitecture for NemotronH {
             layers: names,
             blocks,
             input_norm: None,
+            streams: None,
             loops: None,
             output: Output {
                 norm,
                 scale: 1.0,
                 cap: None,
             },
+            draft: None,
         };
         let meta = ModelMeta {
             id: format!("nemotron-h-{layers}x{}", c.hidden_size),

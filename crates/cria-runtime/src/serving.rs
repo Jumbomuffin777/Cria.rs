@@ -104,7 +104,10 @@ pub struct Serving {
 /// Decide between the drafters. Without room for guesses there is nothing to draft.
 fn choose_drafter(bundle: &OcpBundle, o: &ServingOptions) -> Result<DrafterChoice, RuntimeError> {
     let model = &bundle.manifest.model_recipe;
-    let layer = model.qwen4.is_some() && bundle.tensor_view("mtp.fc_hidden.weight").is_ok();
+    let layer = match &model.decoder {
+        Some(decoder) => decoder.draft.is_some(),
+        None => model.qwen4.is_some() && bundle.tensor_view("mtp.fc_hidden.weight").is_ok(),
+    };
     let loops = model.decoder.as_ref().and_then(|d| d.loops.as_ref());
     // Then the tokens of a step see each other's keys of the same pass, and later steps those of the
     // last pass. So guesses would change answers.

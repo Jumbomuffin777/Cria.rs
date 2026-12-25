@@ -1,11 +1,12 @@
 //! What feed-forward blocks do between their two products.
 
 use crate::batch::{ROWS, Step, UNITS, arg};
-use crate::ops::dequant::silu_f32_cube;
+use crate::ops::dequant::{exp_neg_cube, silu_f32_cube};
 use cubecl::{prelude::*, server::Handle};
 
 const SWIGLU: u32 = 0;
 const SQUARED_RELU: u32 = 1;
+const BENT_RELU: u32 = 2;
 
 /// Function of the hidden channels.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -14,6 +15,8 @@ pub enum Activation {
     Swiglu,
     /// `max(up, 0)²`
     SquaredRelu,
+    /// `max(y, 0)²` of `y = limit * tanh(up / limit)`
+    BentRelu { limit: f32 },
 }
 
 impl Activation {
@@ -21,6 +24,14 @@ impl Activation {
         match self {
             Self::Swiglu => SWIGLU,
             Self::SquaredRelu => SQUARED_RELU,
+            Self::BentRelu { .. } => BENT_RELU,
+        }
+    }
+
+    pub(crate) fn limit(self) -> f32 {
+        match self {
+            Self::BentRelu { limit } => limit,
+            _ => 1.0,
         }
     }
 
@@ -28,18 +39,32 @@ impl Activation {
     pub fn inputs(self) -> usize {
         match self {
             Self::Swiglu => 2,
-            Self::SquaredRelu => 1,
+            Self::SquaredRelu | Self::BentRelu { .. } => 1,
         }
     }
 }
 
-/// A hidden channel. `gate` only counts for gated activations.
+/// `tanh` of a value that is not negative, without device math libraries.
 #[cube]
-pub(crate) fn activated(gate: f32, up: f32, #[comptime] kind: u32) -> f32 {
+fn tanh_positive(x: f32) -> f32 {
+    // Near zero, the quotient below would lose digits. There, five terms of the series are exact.
+    let s = x * x;
+    let series = 1.0f32
+        + s * (-0.33333334f32 + s * (0.13333334f32 + s * (-0.053968254f32 + s * 0.021869488f32)));
+    let rest = exp_neg_cube(2.0f32 * x);
+    select(x < 0.25f32, x * series, (1.0f32 - rest) / (1.0f32 + rest))
+}
+
+/// A hidden channel. `gate` only counts for gated activations, and `limit` for bent ones.
+#[cube]
+pub(crate) fn activated(gate: f32, up: f32, limit: f32, #[comptime] kind: u32) -> f32 {
     if comptime!(kind == SWIGLU) {
         silu_f32_cube(gate) * up
     } else {
-        let positive = select(up > 0.0f32, up, 0.0f32);
+        let mut positive = select(up > 0.0f32, up, 0.0f32);
+        if comptime!(kind == BENT_RELU) {
+            positive = limit * tanh_positive(positive / limit);
+        }
         positive * positive
     }
 }
@@ -51,6 +76,7 @@ fn activate_rows(
     out: &mut [f32],
     n: u32,
     inputs: u32,
+    limit: f32,
     #[comptime] kind: u32,
 ) {
     let row = CUBE_POS_Y;
@@ -62,7 +88,7 @@ fn activate_rows(
     let line = row * inputs * n + i;
     let gate = input[line as usize];
     let up = input[(line + (inputs - 1u32) * n) as usize];
-    out[(row * n + i) as usize] = activated(gate, up, kind);
+    out[(row * n + i) as usize] = activated(gate, up, limit, kind);
 }
 
 /// Write `[capacity, n]` activated values.
@@ -86,6 +112,7 @@ pub fn activate(
             arg(out, capacity * n),
             n as u32,
             inputs as u32,
+            kind.limit(),
             kind.code(),
         );
     }

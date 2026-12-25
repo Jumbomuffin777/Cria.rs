@@ -547,10 +547,15 @@ pub fn validate_text_tensors(
     source: &dyn TensorSource,
     model: &ModelRecipe,
 ) -> Result<usize, OcpError> {
+    // Recipes with a decoder section describe every tensor, also those of draft layers.
+    let auxiliary = |name: &str| {
+        let extra = name.starts_with("model.visual.") || name.starts_with("mtp.");
+        extra && model.decoder.is_none()
+    };
     let mut shapes: std::collections::HashMap<_, _> = source
         .tensors()
         .iter()
-        .filter(|t| !t.name.starts_with("model.visual.") && !t.name.starts_with("mtp."))
+        .filter(|t| !auxiliary(&t.name))
         .map(|t| (t.name.as_str(), t.shape.as_slice()))
         .collect();
     let count = shapes.len();

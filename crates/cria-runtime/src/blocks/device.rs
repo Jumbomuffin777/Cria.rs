@@ -5,11 +5,15 @@
 
 use super::linear::{Linear, load_stack};
 use super::{
-    Passes, decoder, delta_convolution, embedding, ends, finish_logits, norm_factors, rotation,
+    Mix, Passes, decoder, delta_convolution, embedding, ends, finish_logits, norm_factors,
+    normalize, rotation,
 };
 use crate::RuntimeError;
 use crate::executor::{DeviceMemory, Executor, Limits, Output, StepTimes};
-use crate::gpu_engine::{BatchConfig, Cleanup, Outputs, Segment, device_memory};
+use crate::gpu_engine::{
+    BatchConfig, Cleanup, DRAFT_VOCAB, DraftSegment, Outputs, Prediction, Segment, Wanted,
+    device_memory,
+};
 use crate::paged_kv::PageId;
 use crate::recording::Recorder;
 use cria_kernels::batch::attention::PAGE;
@@ -22,10 +26,13 @@ use cria_kernels::batch::{
 use cria_kernels::blocks::activate::{Activation, activate};
 use cria_kernels::blocks::attention::{AttentionBuffers, Heads, PageShape, PageTable, attention};
 use cria_kernels::blocks::delta::{DeltaShape, DeltaWeights, delta_product};
+use cria_kernels::blocks::draft::join;
 use cria_kernels::blocks::experts::{Choice, ExpertStacks, choose, collect, run_experts};
 use cria_kernels::blocks::gate::{Gates, GroupNorm, gate};
+use cria_kernels::blocks::index::{IndexBuffers, IndexPages, IndexShape, index_tokens};
 use cria_kernels::blocks::loops::{LoopBuffers, add, enter, scale, settle};
 use cria_kernels::blocks::mamba::{MambaShape, MambaWeights, mamba};
+use cria_kernels::blocks::norm::{layer_norm, rms_norm};
 use cria_kernels::blocks::stream::{Added, NormWeights, Stream};
 use cria_ocp::OcpBundle;
 use cria_recipes::{Decoder, ModelRecipe, Op, StepOrder};
@@ -45,6 +52,29 @@ struct Shape {
     rows: usize,
     /// Zero, or room for all logits a step can return.
     outputs: usize,
+    /// Length up to which sequences are searched for tokens to attend to. Zero if every row still sees
+    /// all of its sequence.
+    reach: usize,
+    /// Whether this is a pass of the draft layers.
+    draft: bool,
+}
+
+/// Rows to work on: those of a step, or of a pass of the draft layers.
+#[derive(Clone, Copy)]
+struct Track<'a> {
+    step: &'a Step,
+    stream: &'a Stream,
+}
+
+/// Picks the tokens that a block attends to.
+struct DeviceIndex {
+    shape: IndexShape,
+    /// Factors and offsets of the norms of the queries' input, and of the keys.
+    input_norm: Handle,
+    key_norm: Handle,
+    queries: Linear,
+    /// Keys and the weights of the heads as one projection.
+    keys: Linear,
 }
 
 struct DeviceAttention {
@@ -57,6 +87,8 @@ struct DeviceAttention {
     rope: Option<usize>,
     /// Keys and values for each pass of a loop, or one set for all of them.
     caches: Vec<Handle>,
+    /// Left out if no sequence can become long enough to need it.
+    index: Option<DeviceIndex>,
     out: Linear,
 }
 
@@ -92,6 +124,8 @@ struct DeviceMoe {
     choice: Choice,
     stacks: ExpertStacks,
     shared: Option<DeviceMlp>,
+    /// Matrices to and from the channels of the experts, and the norm of their sum.
+    latent: Option<([Linear; 2], NormWeights)>,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -124,6 +158,10 @@ struct DeviceBlock {
     /// Factors of the output, for each pass that the block knows.
     gains: Vec<Handle>,
     adapter: Option<Adapter>,
+    /// How the block writes to several streams.
+    mix: Option<Handle>,
+    /// Norm of what the router and the experts read before the block in front of this one writes.
+    early: Option<NormWeights>,
     op: DeviceOp,
 }
 
@@ -145,6 +183,26 @@ struct DeviceLoop {
     buffers: LoopBuffers,
 }
 
+/// Layers that guess tokens. Their blocks follow those of the model.
+struct DeviceDraft {
+    blocks: Range<usize>,
+    step: Step,
+    stream: Stream,
+    /// The row of the last step or pass that each row continues.
+    sources: Handle,
+    /// Factors and epsilon of the norm of embeddings, which the host applies.
+    embed_norm: (Vec<f32>, f32),
+    tokens: Handle,
+    state_norm: NormWeights,
+    joined: Handle,
+    inputs: Linear,
+    norm: NormWeights,
+    /// Hidden states of all rows of the last step or pass.
+    states: Handle,
+    /// The first rows of the output matrix, if it has more than guesses are chosen from.
+    head: Option<Linear>,
+}
+
 /// Row buffers. Blocks run one after another, so they share them.
 struct Buffers {
     proj: Handle,
@@ -154,9 +212,12 @@ struct Buffers {
     delta: Handle,
     /// Output of the expert that every token uses.
     shared: Handle,
-    /// Inside of an adapter.
+    /// Inside of an adapter, or the input and then the sum of experts with fewer channels.
     latent: Handle,
+    /// What a block reads before the one in front of it writes.
+    early: Handle,
     experts: Option<ExpertBuffers>,
+    index: Option<IndexBuffers>,
     logits: Handle,
     picks: Handle,
 }
@@ -176,8 +237,13 @@ pub struct BlockEngine {
     model: ModelRecipe,
     config: BatchConfig,
     bundle: Arc<OcpBundle>,
+    /// Blocks of the model, and then those of the draft layers.
     blocks: Vec<DeviceBlock>,
+    main: usize,
     repeated: Option<DeviceLoop>,
+    draft: Option<DeviceDraft>,
+    /// Fewest tokens that an index picks.
+    fewest_picks: usize,
     final_norm: NormWeights,
     head: Linear,
     step: Step,
@@ -191,7 +257,7 @@ pub struct BlockEngine {
     table: PageTable,
     ids: Vec<u32>,
     ids_changed: bool,
-    /// Blocks behind which the stream is kept, with room for its rows: `[blocks, rows, hidden]`.
+    /// Blocks behind which the streams are kept, with room for all rows: `[blocks, rows, streams]`.
     watched: Option<(Vec<usize>, Handle)>,
     /// Rows of the last step.
     active: usize,
@@ -206,25 +272,31 @@ fn floats(c: &Client, values: &[f32]) -> Handle {
     c.create_from_slice(bytemuck::cast_slice(values))
 }
 
-fn activation(a: cria_recipes::Activation) -> Activation {
-    match a {
-        cria_recipes::Activation::Swiglu => Activation::Swiglu,
-        cria_recipes::Activation::SquaredRelu => Activation::SquaredRelu,
-    }
+fn activation(a: cria_recipes::Activation, limit: Option<f64>) -> Result<Activation, RuntimeError> {
+    use cria_recipes::Activation as Recipe;
+    Ok(match (a, limit) {
+        (Recipe::Swiglu, None) => Activation::Swiglu,
+        (Recipe::SquaredRelu, None) => Activation::SquaredRelu,
+        (Recipe::SquaredRelu, Some(limit)) => Activation::BentRelu {
+            limit: limit as f32,
+        },
+        (Recipe::Swiglu, Some(_)) => {
+            return Err(RuntimeError::Model("unknown activation".into()));
+        }
+    })
 }
 
 fn load_mlp(
     c: &Client,
     bundle: &OcpBundle,
     prefix: &str,
-    kind: cria_recipes::Activation,
+    activation: Activation,
     hidden: usize,
 ) -> Result<DeviceMlp, RuntimeError> {
     let name = |part: &str| format!("{prefix}.{part}_proj.weight");
-    let activation = activation(kind);
     let inputs = match activation {
         Activation::Swiglu => vec![name("gate"), name("up")],
-        Activation::SquaredRelu => vec![name("up")],
+        _ => vec![name("up")],
     };
     Ok(DeviceMlp {
         activation,
@@ -250,13 +322,13 @@ impl BlockEngine {
         config: BatchConfig,
     ) -> Result<Self, RuntimeError> {
         let model = &bundle.manifest.model_recipe;
-        decoder(model)?;
+        let d = decoder(model)?;
         if config.slots == 0
             || config.rows == 0
             || config.outputs == 0
             || config.context == 0
             || config.context > model.dimensions.max_position_embeddings
-            || config.draft_layer
+            || (config.draft_layer && (d.draft.is_none() || config.outputs < config.slots))
         {
             return Err(RuntimeError::Model("invalid batch configuration".into()));
         }
@@ -282,9 +354,21 @@ impl BlockEngine {
         };
         let norm = |name: String, norm: &cria_recipes::Norm, n: usize| {
             Ok::<_, RuntimeError>(NormWeights {
+                mix: None,
                 factors: floats(&c, &norm_factors(&bundle, &name, norm, n)?),
                 shift: None,
                 eps: norm.eps as f32,
+            })
+        };
+        // What a norm reads of several streams
+        let reading = |name: String, norm: NormWeights| {
+            let mix = d
+                .streams
+                .map(|_| Mix::weights(&bundle, &name))
+                .transpose()?;
+            Ok::<_, RuntimeError>(NormWeights {
+                mix: mix.map(|mix| floats(&c, &mix)),
+                ..norm
             })
         };
         let passes = d.loops.as_ref().map(|l| Passes::load(&bundle, l));
@@ -293,12 +377,22 @@ impl BlockEngine {
         let mut ropes: Vec<Rope> = Vec::new();
         let mut blocks = Vec::new();
         let (mut proj, mut query, mut mixed) = (1, 1, 1);
-        // Picks per row, and hidden channels of all picks of a row.
-        let (mut picks, mut hidden) = (0, 0);
+        // Picks per row, and hidden channels and outputs of all picks of a row.
+        let (mut picks, mut hidden, mut picked) = (0, 0, 0);
+        let mut latent = d.loops.as_ref().map_or(0, |l| l.adapter);
+        let mut early_reads = false;
+        // Largest sizes of the indexes: channels of the queries, columns of keys and weights, picks.
+        let mut indexed: Option<(usize, usize, usize)> = None;
+        let mut fewest_picks = usize::MAX;
         let mut stride = 0;
-        for (layer, block) in d.sequence(model.dimensions.num_layers) {
-            let prefix = Decoder::prefix(layer, block);
-            let runs = d.passes(layer);
+        let main = d.sequence(model.dimensions.num_layers);
+        let main = main.map(|(l, block)| (Some(l), Decoder::prefix(l, block), block));
+        // Without a draft layer in the plan, its weights stay on the disk.
+        let draft = config.draft_layer.then(|| d.draft_sequence());
+        let draft = draft.into_iter().flatten();
+        let draft = draft.map(|(l, block)| (None, Decoder::draft_prefix(l, block), block));
+        for (layer, prefix, block) in main.chain(draft) {
+            let runs = layer.map_or(1, |layer| d.passes(layer));
             // The state of every pass follows that of the last one. `stride` is not known yet.
             let mut places = |matrices: usize, windows: usize| -> Vec<Place> {
                 let place = |_| {
@@ -359,7 +453,43 @@ impl BlockEngine {
                             ropes.len() - 1
                         })
                     });
-                    let pages = PageShape::new(&heads, config.format);
+                    // Shorter sequences are never searched.
+                    let index = a.index.filter(|i| config.context > i.picks);
+                    let index = index.map(|i| {
+                        let shape = IndexShape {
+                            heads: i.heads,
+                            dim: i.dim,
+                            picks: i.picks,
+                            eps: i.eps as f32,
+                            rounded: i.rounded,
+                        };
+                        if !shape.is_supported() {
+                            return Err(RuntimeError::Model(format!(
+                                "{prefix}.index has sizes that the kernels cannot divide"
+                            )));
+                        }
+                        let (q, k, n) = indexed.unwrap_or_default();
+                        let q = q.max(shape.queries());
+                        indexed = Some((q, k.max(shape.columns()), n.max(shape.picks)));
+                        fewest_picks = fewest_picks.min(shape.picks);
+                        let norm = |name: &str| {
+                            let read = |part: &str| {
+                                bundle.dequantize(&format!("{prefix}.index.{name}.{part}"))
+                            };
+                            let values = [read("weight")?, read("bias")?].concat();
+                            Ok::<_, RuntimeError>(floats(&c, &values))
+                        };
+                        Ok(DeviceIndex {
+                            shape,
+                            input_norm: norm("q_norm")?,
+                            key_norm: norm("k_norm")?,
+                            queries: linear(&["index.q"])?,
+                            keys: linear(&["index.k", "index.head"])?,
+                        })
+                    });
+                    let index = index.transpose()?;
+                    let pages =
+                        PageShape::new(&heads, config.format, index.as_ref().map(|i| &i.shape));
                     proj = proj.max(heads.columns());
                     query = query.max(heads.queries());
                     mixed = mixed.max(heads.queries());
@@ -374,6 +504,7 @@ impl BlockEngine {
                         caches: (0..caches)
                             .map(|_| room(config.pages * pages.words))
                             .collect(),
+                        index,
                         out: linear(&["o"])?,
                     })
                 }
@@ -386,6 +517,7 @@ impl BlockEngine {
                         steps: p.steps,
                         taps: p.kernel,
                         heads_first: p.order == StepOrder::HeadsFirst,
+                        most_fading: p.floor.map(|floor| -floor as f32),
                     };
                     if !shape.is_supported() {
                         return Err(RuntimeError::Model(format!(
@@ -456,7 +588,8 @@ impl BlockEngine {
                     })
                 }
                 Op::Mlp(m) => {
-                    let mlp = load_mlp(&c, &bundle, &prefix, m.activation, m.hidden)?;
+                    let activation = activation(m.activation, m.limit)?;
+                    let mlp = load_mlp(&c, &bundle, &prefix, activation, m.hidden)?;
                     proj = proj.max(mlp.activation.inputs() * m.hidden);
                     mixed = mixed.max(m.hidden);
                     DeviceOp::Mlp(mlp)
@@ -465,10 +598,11 @@ impl BlockEngine {
                     let router = format!("{prefix}.gate.weight");
                     let bias = || bundle.dequantize(&format!("{prefix}.gate.bias"));
                     let bias = m.router.bias.then(bias).transpose()?;
+                    let activation = activation(m.activation, m.limit)?;
                     let shared = format!("{prefix}.shared_expert");
                     let shared = m
                         .shared
-                        .map(|n| load_mlp(&c, &bundle, &shared, m.activation, n));
+                        .map(|n| load_mlp(&c, &bundle, &shared, activation, n));
                     let shared = shared.transpose()?;
                     if let Some(mlp) = &shared {
                         proj = proj.max(mlp.activation.inputs() * mlp.hidden);
@@ -477,11 +611,29 @@ impl BlockEngine {
                     proj = proj.max(m.experts);
                     picks = picks.max(m.picks);
                     hidden = hidden.max(m.picks * m.hidden);
+                    let channels = m.channels(h);
+                    picked = picked.max(m.picks * channels);
+                    early_reads |= m.early;
+                    let inner = m.latent.map(|l| {
+                        latent = latent.max(l.channels);
+                        let matrix = |part: &str| {
+                            Linear::load(&c, &bundle, &[format!("{prefix}.latent_{part}.weight")])
+                        };
+                        let norm = NormWeights {
+                            mix: None,
+                            factors: floats(
+                                &c,
+                                &bundle.dequantize(&format!("{prefix}.latent_norm.weight"))?,
+                            ),
+                            shift: None,
+                            eps: l.eps as f32,
+                        };
+                        Ok::<_, RuntimeError>(([matrix("down")?, matrix("up")?], norm))
+                    });
                     let stack = |part: &str| {
                         let name = |e| format!("{prefix}.experts.{e}.{part}_proj.weight");
                         load_stack(&c, &bundle, (0..m.experts).map(name).collect())
                     };
-                    let activation = activation(m.activation);
                     let (format, up) = stack("up")?;
                     let (other, down) = stack("down")?;
                     let gated = activation == Activation::Swiglu;
@@ -497,6 +649,7 @@ impl BlockEngine {
                             experts: m.experts,
                             picks: m.picks,
                             bias: bias.map(|bias| floats(&c, &bias)),
+                            bias_logits: m.router.bias_logits,
                             normalize: m.router.normalize,
                             scale: m.router.scale as f32,
                         },
@@ -507,17 +660,33 @@ impl BlockEngine {
                             up,
                             down,
                             count: m.experts,
-                            hidden: h,
+                            hidden: channels,
                             inner: m.hidden,
                         },
                         shared,
+                        latent: inner.transpose()?,
                     })
                 }
             };
             let output_norm = block.output_norm.as_ref();
-            let conditions = match (&passes, &d.loops) {
-                (Some(passes), Some(l)) => passes.conditions(&bundle, l, layer)?,
+            let conditions = match (&passes, &d.loops, layer) {
+                (Some(passes), Some(l), Some(layer)) => passes.conditions(&bundle, l, layer)?,
                 _ => Vec::new(),
+            };
+            // The draft layers have a single stream.
+            let streams = d.streams.filter(|_| layer.is_some());
+            let mix = streams
+                .map(|s| Mix::load(&bundle, &prefix, &s))
+                .transpose()?;
+            let early = match &block.op {
+                Op::Moe(m) if m.early => {
+                    let own = norm(format!("{prefix}.early_norm.weight"), &block.norm, h)?;
+                    Some(match streams {
+                        Some(_) => reading(format!("{prefix}.early_read_mix"), own)?,
+                        None => own,
+                    })
+                }
+                _ => None,
             };
             let name = format!("{prefix}.input_norm.weight");
             let mut norms = Vec::new();
@@ -526,15 +695,20 @@ impl BlockEngine {
                 let scales = factors.iter_mut().zip(&condition.scale);
                 scales.for_each(|(factor, scale)| *factor *= scale);
                 norms.push(NormWeights {
+                    mix: None,
                     factors: floats(&c, &factors),
                     shift: Some(floats(&c, &condition.shift)),
                     eps: block.norm.eps as f32,
                 });
             }
             if norms.is_empty() {
-                norms.push(norm(name, &block.norm, h)?);
+                norms.push(NormWeights {
+                    mix: mix.as_ref().map(|m| floats(&c, &m.read)),
+                    ..norm(name, &block.norm, h)?
+                });
             }
             let adapter = |name: &str| {
+                let layer = layer.unwrap_or_default();
                 let name = format!("model.layers.{layer}.condition.{name}.weight");
                 Linear::load(&c, &bundle, &[name])
             };
@@ -553,6 +727,8 @@ impl BlockEngine {
                         up: adapter("up")?,
                     })
                 },
+                mix: mix.map(|m| floats(&c, &[m.keep, m.write].concat())),
+                early,
                 op,
             });
             // The device has its copy, so do not collect all weights in host memory.
@@ -567,6 +743,52 @@ impl BlockEngine {
         };
         let head = Linear::load(&c, &bundle, &[head.to_string()])?;
         let final_norm = norm("model.norm.weight".into(), &d.output.norm, h)?;
+        let final_norm = reading("model.read_mix".into(), final_norm)?;
+        let describe = |rows: usize, outputs: usize| Step {
+            header: room(HEADER_WORDS),
+            rows: room(rows * ROW_WORDS),
+            segments: room(config.slots * SEGMENT_WORDS),
+            outputs: room(outputs),
+            max_rows: rows,
+            max_segments: config.slots,
+            max_outputs: outputs,
+        };
+        let count = d.streams.map_or(1, |s| s.count);
+        let stream = Stream {
+            x: room(rows * count * h),
+            count,
+            normed: room(rows * h),
+            unused: room(4),
+            hidden: h,
+        };
+        let main = d.sequence(model.dimensions.num_layers).count();
+        let draft = d
+            .draft
+            .as_ref()
+            .filter(|_| config.draft_layer)
+            .map(|draft| {
+                let name = |part: &str| format!("{}.{part}.weight", Decoder::DRAFT);
+                let factors = norm_factors(&bundle, &name("embed_norm"), &draft.norm, h)?;
+                Ok::<_, RuntimeError>(DeviceDraft {
+                    blocks: main..blocks.len(),
+                    step: describe(rows, config.slots.next_power_of_two()),
+                    // A pass starts when nobody needs the streams of the last step anymore.
+                    stream: Stream {
+                        count: 1,
+                        ..stream.clone()
+                    },
+                    sources: room(rows),
+                    embed_norm: (factors, draft.norm.eps as f32),
+                    tokens: room(rows * h),
+                    state_norm: norm(name("state_norm"), &draft.norm, h)?,
+                    joined: room(rows * 2 * h),
+                    inputs: Linear::load(&c, &bundle, &[name("in_proj")])?,
+                    norm: norm(name("norm"), &draft.norm, h)?,
+                    states: room(rows * h),
+                    head: head.first_rows(DRAFT_VOCAB),
+                })
+            });
+        let draft = draft.transpose()?;
         for block in &mut blocks {
             let places = match &mut block.op {
                 DeviceOp::Delta(d) => &mut d.places,
@@ -599,7 +821,6 @@ impl BlockEngine {
             })
         });
         let repeated = repeated.transpose()?;
-        let rank = d.loops.as_ref().map_or(0, |l| l.adapter);
         let state_len = config.slots * stride;
         if state_len.max(config.snapshots * stride) > u32::MAX as usize {
             return Err(RuntimeError::Model("too many slots or snapshots".into()));
@@ -611,34 +832,33 @@ impl BlockEngine {
             weights: room(rows * picks),
             tiles: room(tile_words(rows * picks)),
             act: room(rows * hidden),
-            picked: room(rows * picks * h),
+            picked: room(rows * picked),
         });
         let pages = config.context.div_ceil(PAGE);
         let engine = Self {
             recorder: Recorder::new(config.capture),
-            step: Step {
-                header: room(HEADER_WORDS),
-                rows: room(rows * ROW_WORDS),
-                segments: room(config.slots * SEGMENT_WORDS),
-                outputs: room(outputs),
-                max_rows: rows,
-                max_segments: config.slots,
-                max_outputs: outputs,
-            },
-            stream: Stream {
-                x: room(rows * h),
-                normed: room(rows * h),
-                unused: room(4),
-                hidden: h,
-            },
+            step: describe(rows, outputs),
+            stream,
             buffers: Buffers {
                 proj: room(rows * proj),
                 query: room(rows * query),
                 mixed: room(rows * mixed),
                 delta: room(rows * h),
                 shared: room(if picks > 0 { rows * h } else { 1 }),
-                latent: room((rows * rank).max(1)),
+                latent: room((rows * latent).max(1)),
+                early: room(if early_reads { rows * h } else { 1 }),
                 experts,
+                index: indexed.map(|(queries, columns, picks)| {
+                    let stride = IndexBuffers::stride(config.context);
+                    IndexBuffers {
+                        input: room(rows * h),
+                        queries: room(rows * queries),
+                        keys: room(rows * columns),
+                        scores: room(rows * stride),
+                        stride,
+                        selected: room(rows * picks),
+                    }
+                }),
                 logits: room(outputs * head.m),
                 picks: room(outputs * PICK_WORDS),
             },
@@ -662,7 +882,10 @@ impl BlockEngine {
             times: StepTimes::default(),
             _cleanup: Cleanup(c.clone()),
             blocks,
+            main,
             repeated,
+            draft,
+            fewest_picks,
             final_norm,
             head,
             ropes,
@@ -727,16 +950,20 @@ impl BlockEngine {
         let mut described = Vec::new();
         let mut outputs = Vec::new();
         let mut greedy = Vec::new();
-        let mut stream = Vec::new();
-        let mut turns = vec![Vec::new(); self.ropes.len()];
+        let mut stream: Vec<f32> = Vec::new();
+        let mut turns: Vec<Vec<f32>> = vec![Vec::new(); self.ropes.len()];
         let d = decoder(&self.model)?;
+        let mut longest = 0;
         for (index, s) in segments.iter().enumerate() {
             let first = (rows.len() / ROW_WORDS) as u32;
             let n = s.tokens.len();
+            longest = longest.max(s.pos + n);
             for (i, &token) in s.tokens.iter().enumerate() {
                 let pos = s.pos + i;
                 rows.extend([s.slot as u32, pos as u32, index as u32, 0]);
-                stream.extend(embedding(&self.bundle, d, token)?);
+                let embedding = embedding(&self.bundle, d, token)?;
+                // All streams start the same.
+                (0..self.stream.count).for_each(|_| stream.extend(&embedding));
                 for (table, rope) in turns.iter_mut().zip(&self.ropes) {
                     table.extend(rotation(rope.theta, rope.dim, pos));
                 }
@@ -783,15 +1010,28 @@ impl BlockEngine {
         let shape = Shape {
             rows: n.next_power_of_two(),
             outputs: if count > 0 { self.step.max_outputs } else { 0 },
+            reach: self.reach(longest),
+            draft: false,
         };
         Ok((shape, greedy))
     }
 
+    /// How far sequences have to be searched if the longest one has this many tokens.
+    fn reach(&self, longest: usize) -> usize {
+        match &self.buffers.index {
+            Some(index) if longest > self.fewest_picks => {
+                longest.next_power_of_two().min(index.stride)
+            }
+            _ => 0,
+        }
+    }
+
     /// Run one block on `normed` and leave its output in `delta`.
-    fn run(&self, block: &DeviceBlock, pass: usize, rows: usize) {
-        let (c, s, b) = (&self.client, &self.step, &self.buffers);
+    fn run(&self, t: Track<'_>, block: &DeviceBlock, pass: usize, shape: Shape) {
+        let (c, s, b, rows) = (&self.client, t.step, &self.buffers, shape.rows);
         let count = s.count(ROWS, rows);
-        let input = &self.stream.normed;
+        let input = &t.stream.normed;
+        let h = t.stream.hidden;
         if let Some(a) = &block.adapter {
             a.down.run(c, input, &b.latent, &count);
             scale(c, s, rows, &a.gates[pass], &b.latent, a.down.m);
@@ -801,14 +1041,36 @@ impl BlockEngine {
         let out = match &block.op {
             DeviceOp::Attention(a) => {
                 a.proj.run(c, input, &b.proj, &count);
-                let rope = a.rope.map_or(&self.stream.unused, |i| &self.ropes[i].table);
-                let pages = self.config.pages * a.pages.words;
+                let rope = a.rope.map_or(&t.stream.unused, |i| &self.ropes[i].table);
+                let cache = a.caches.get(pass).unwrap_or(&a.caches[0]);
+                let len = self.config.pages * a.pages.words;
+                let mut picks = None;
+                if let Some(i) = &a.index {
+                    let x = b.index.as_ref().expect("allocated for this block");
+                    i.keys.run(c, input, &x.keys, &count);
+                    if shape.reach > 0 {
+                        let (norm, eps) = (&i.input_norm, i.shape.eps);
+                        layer_norm(c, s, rows, norm, eps, input, &x.input, h);
+                        i.queries.run(c, &x.input, &x.queries, &count);
+                        picks = Some((&x.selected, i.shape.picks));
+                    }
+                    let table = (&self.table.ids, self.table.len, self.table.stride);
+                    let pages = IndexPages {
+                        data: cache,
+                        len,
+                        words: a.pages.words,
+                        first: a.pages.index,
+                    };
+                    let (norm, reach) = (&i.key_norm, shape.reach);
+                    index_tokens(c, s, rows, &i.shape, norm, table, pages, x, reach);
+                }
                 let buffers = AttentionBuffers {
                     factors: &a.factors,
                     rope,
                     proj: &b.proj,
                     query: &b.query,
-                    pages: (a.caches.get(pass).unwrap_or(&a.caches[0]), pages),
+                    pages: (cache, len),
+                    picks,
                     out: &b.mixed,
                 };
                 attention(c, s, rows, &a.heads, &a.pages, &self.table, buffers);
@@ -853,32 +1115,57 @@ impl BlockEngine {
             }
             DeviceOp::Moe(m) => {
                 let e = b.experts.as_ref().expect("allocated for this block");
-                m.router.run(c, input, &b.proj, &count);
+                let routed = block.early.as_ref().map_or(input, |_| &b.early);
+                m.router.run(c, routed, &b.proj, &count);
                 choose(c, s, rows, &m.choice, &b.proj, e);
+                let x = match &m.latent {
+                    Some(([down, _], _)) => {
+                        down.run(c, routed, &b.latent, &count);
+                        &b.latent
+                    }
+                    None => routed,
+                };
                 let k = m.choice.picks;
-                run_experts(c, s, rows, &m.stacks, k, input, e, expert_geometry(rows));
+                run_experts(c, s, rows, &m.stacks, k, x, e, expert_geometry(rows));
                 if let Some(m) = &m.shared {
                     m.inputs.run(c, input, &b.proj, &count);
                     activate(c, s, rows, m.activation, &b.proj, &b.mixed, m.hidden);
                     m.down.run(c, &b.mixed, &b.shared, &count);
                 }
                 let shared = m.shared.as_ref().map(|_| &b.shared);
-                let h = m.stacks.hidden;
-                collect(c, s, rows, k, &e.picked, shared, &b.delta, h);
+                let Some(([_, up], norm)) = &m.latent else {
+                    collect(c, s, rows, k, &e.picked, shared, &b.delta, h);
+                    return;
+                };
+                let n = m.stacks.hidden;
+                collect(c, s, rows, k, &e.picked, None, &b.latent, n);
+                rms_norm(c, s, rows, &norm.factors, norm.eps, &b.latent, n);
+                up.run(c, &b.latent, &b.delta, &count);
+                if let Some(shared) = shared {
+                    add(c, s, rows, shared, &b.delta, h);
+                }
                 return;
             }
         };
         out.run(c, &b.mixed, &b.delta, &count);
     }
 
-    /// Run neighboring blocks on the stream. With `last`, the end of the model follows, which reads the
+    /// Run neighboring blocks on the streams. With `last`, the end of the model follows, which reads the
     /// output rows from `normed`.
-    fn chain(&self, blocks: Range<usize>, pass: usize, shape: Shape, last: bool) {
-        let (c, s, b) = (&self.client, &self.step, &self.buffers);
-        let (rows, stream) = (shape.rows, &self.stream);
+    fn chain(&self, t: Track<'_>, blocks: Range<usize>, pass: usize, shape: Shape, last: bool) {
+        let (c, b, rows) = (&self.client, &self.buffers, shape.rows);
+        let Track { step: s, stream } = t;
         let end = (last && shape.outputs > 0).then_some(&self.final_norm);
+        // A part of a block can read the streams as the block in front of it does.
+        let read_early = |i: usize| {
+            let block = blocks.contains(&i).then(|| &self.blocks[i]);
+            if let Some(norm) = block.and_then(|block| block.early.as_ref()) {
+                stream.read(c, s, rows, norm, &b.early);
+            }
+        };
         if let Some(first) = self.blocks[blocks.clone()].first() {
             stream.advance(c, s, rows, None, Some(first.norm(pass)), false);
+            read_early(blocks.start + 1);
         } else if end.is_some() {
             stream.advance(c, s, shape.outputs, None, end, true);
         }
@@ -893,15 +1180,17 @@ impl BlockEngine {
             if unread && !block.op.has_state() {
                 return;
             }
-            self.run(block, pass, rows);
+            self.run(t, block, pass, shape);
             let added = Some(Added {
                 delta: &b.delta,
                 norm: block.output_norm.as_ref(),
                 gain: block.gains.get(pass),
+                mix: block.mix.as_ref(),
             });
             match (next, end) {
                 (Some(next), _) => {
                     stream.advance(c, s, rows, added, Some(next.norm(pass)), false);
+                    read_early(i + 2);
                 }
                 // Watchers want all rows, also those without logits.
                 (None, Some(_)) if place.is_some() => {
@@ -913,9 +1202,10 @@ impl BlockEngine {
                 (None, None) => stream.advance(c, s, rows, added, None, false),
             }
             if let (Some(place), Some((ends, room))) = (place, &self.watched) {
-                let n = s.max_rows * stream.hidden;
+                let width = stream.count * stream.hidden;
+                let n = s.max_rows * width;
                 let to = (room, ends.len() * n, place * n);
-                copy_range(c, (&stream.x, n, 0), to, rows * stream.hidden);
+                copy_range(c, (&stream.x, n, 0), to, rows * width);
             }
         }
     }
@@ -923,41 +1213,84 @@ impl BlockEngine {
     /// Launch every kernel of a step. Nothing here waits for the device or depends on more than
     /// `shape`.
     fn launch(&self, shape: Shape) {
+        if shape.draft {
+            return self.launch_draft(shape);
+        }
         let (c, s, b) = (&self.client, &self.step, &self.buffers);
-        let (rows, stream, all) = (shape.rows, &self.stream, self.blocks.len());
+        let (rows, stream, all) = (shape.rows, &self.stream, self.main);
+        let t = Track { step: s, stream };
+        // The draft layers continue from the end of every row.
+        let last = self.draft.is_none();
         if let Some(l) = &self.repeated {
             let h = stream.hidden;
             let n = s.max_rows * h;
             let copy = |from: &Handle, to: &Handle| {
                 copy_range(c, (from, n, 0), (to, n, 0), rows * h);
             };
-            self.chain(0..l.blocks.start, 0, shape, false);
+            self.chain(t, 0..l.blocks.start, 0, shape, false);
             copy(&stream.x, &l.buffers.input);
             copy(&stream.x, &l.buffers.state);
             for (pass, step) in l.steps.iter().enumerate() {
                 let entry = (pass > 0).then(|| &l.entries[pass]);
                 enter(c, s, rows, &l.buffers, entry, &stream.x, h, l.eps);
-                self.chain(l.blocks.clone(), pass, shape, false);
+                self.chain(t, l.blocks.clone(), pass, shape, false);
                 let count = s.count(ROWS, rows);
                 l.update.run(c, &l.buffers.sum, &b.delta, &count);
                 settle(c, s, rows, &l.buffers, &b.delta, step, &stream.x, h);
             }
             copy(&l.buffers.state, &stream.x);
-            self.chain(l.blocks.end..all, 0, shape, true);
+            self.chain(t, l.blocks.end..all, 0, shape, last);
         } else {
-            self.chain(0..all, 0, shape, true);
+            self.chain(t, 0..all, 0, shape, last);
         }
-        if shape.outputs > 0 {
-            let count = s.count(OUTPUTS, shape.outputs);
-            self.head.run(c, &stream.normed, &b.logits, &count);
-            pick(c, s, shape.outputs, &b.logits, self.head.m, &b.picks);
+        if let Some(d) = &self.draft {
+            stream.read(c, s, rows, &self.final_norm, &d.states);
         }
+        self.finish(t, &self.final_norm, &self.head, shape, last);
     }
 
-    /// Read the best token of greedy rows, and the logits of all others.
-    fn read(&self, greedy: &[bool]) -> Result<Vec<Output>, RuntimeError> {
+    /// Continue hidden states with the tokens that follow them.
+    fn launch_draft(&self, shape: Shape) {
+        let d = self.draft.as_ref().expect("checked before");
+        let (c, s, stream) = (&self.client, &d.step, &d.stream);
+        let (rows, h) = (shape.rows, stream.hidden);
+        let t = Track { step: s, stream };
+        let norm = (&d.state_norm.factors, d.state_norm.eps);
+        join(
+            c, s, rows, &d.sources, &d.tokens, &d.states, norm, &d.joined, h,
+        );
+        let count = s.count(ROWS, rows);
+        d.inputs.run(c, &d.joined, &stream.x, &count);
+        self.chain(t, d.blocks.clone(), 0, shape, false);
+        // The next pass may continue any of these rows.
+        stream.read(c, s, rows, &d.norm, &d.states);
+        let head = d.head.as_ref().unwrap_or(&self.head);
+        self.finish(t, &d.norm, head, shape, false);
+    }
+
+    /// Turn the output rows into logits. `ready` tells whether `normed` already holds them.
+    fn finish(&self, t: Track<'_>, norm: &NormWeights, head: &Linear, shape: Shape, ready: bool) {
+        let (c, s, b, outputs) = (&self.client, t.step, &self.buffers, shape.outputs);
+        if outputs == 0 {
+            return;
+        }
+        if !ready {
+            t.stream.advance(c, s, outputs, None, Some(norm), true);
+        }
+        let count = s.count(OUTPUTS, outputs);
+        head.run(c, &t.stream.normed, &b.logits, &count);
+        pick(c, s, outputs, &b.logits, head.m, &b.picks);
+    }
+
+    /// Read the best token of every output row with its probability, and the logits of rows that are not
+    /// greedy.
+    #[allow(clippy::type_complexity)]
+    fn read(
+        &self,
+        vocab: usize,
+        greedy: &[bool],
+    ) -> Result<Vec<(u32, f32, Option<Vec<f32>>)>, RuntimeError> {
         crate::recording::ignore_other_recordings();
-        let vocab = self.head.m;
         let part = |buffer: &Handle, from: usize, words: usize| {
             let rest = buffer.size_in_used() as usize - (from + words) * 4;
             let start = buffer.clone().offset_start((from * 4) as u64);
@@ -974,16 +1307,97 @@ impl BlockEngine {
         let rows = greedy.iter().zip(picks.as_chunks::<PICK_WORDS>().0);
         Ok(rows
             .map(|(&best, words)| {
-                if best {
-                    // Scaling and bending logits keeps their order.
-                    return Output::Best(merge(words).0);
-                }
-                let logits = read.next().expect("one buffer per row");
-                let mut logits: Vec<f32> = bytemuck::cast_slice(logits).to_vec();
-                finish_logits(output, &mut logits);
-                Output::Logits(logits)
+                let (token, chance) = merge(words);
+                let logits = (!best).then(|| {
+                    let logits = read.next().expect("one buffer per row");
+                    let mut logits: Vec<f32> = bytemuck::cast_slice(logits).to_vec();
+                    finish_logits(output, &mut logits);
+                    logits
+                });
+                (token, chance, logits)
             })
             .collect())
+    }
+
+    /// Run what a prepared step or pass needs, or replay it.
+    fn submit(&mut self, shape: Shape) {
+        let mut recorder = std::mem::take(&mut self.recorder);
+        recorder.run(&self.client, shape, &|| self.launch(shape));
+        self.recorder = recorder;
+    }
+
+    /// Write the description of a pass of the draft layers, and the embeddings of its tokens.
+    fn prepare_draft(
+        &mut self,
+        segments: &[DraftSegment<'_>],
+    ) -> Result<(Shape, Vec<bool>), RuntimeError> {
+        let fail = |why: &str| Err(RuntimeError::Model(why.into()));
+        let Some(d) = &self.draft else {
+            return fail("the engine was opened without draft layers");
+        };
+        let count: usize = segments.iter().map(|s| s.tokens.len()).sum();
+        if segments.is_empty() || count > d.step.max_rows || segments.len() > d.step.max_segments {
+            return fail("a draft pass needs one to all rows of a step");
+        }
+        let (mut rows, mut described, mut tokens) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut sources, mut outputs, mut greedy) = (Vec::new(), Vec::new(), Vec::new());
+        let mut turns = vec![Vec::new(); self.ropes.len()];
+        let mut longest = 0;
+        for (index, s) in segments.iter().enumerate() {
+            let (first, n) = (sources.len() as u32, s.tokens.len());
+            if n == 0
+                || s.slot >= self.config.slots
+                || s.source + n > self.active
+                || s.pos + n > self.config.context
+            {
+                return fail("invalid draft segment");
+            }
+            longest = longest.max(s.pos + n);
+            for (i, &token) in s.tokens.iter().enumerate() {
+                let pos = s.pos + i;
+                rows.extend([s.slot as u32, pos as u32, index as u32, 0]);
+                sources.push((s.source + i) as u32);
+                let mut row = embedding(&self.bundle, decoder(&self.model)?, token)?;
+                normalize(&mut row, Some(&d.embed_norm.0), d.embed_norm.1);
+                tokens.extend(row);
+                for (table, rope) in turns.iter_mut().zip(&self.ropes) {
+                    table.extend(rotation(rope.theta, rope.dim, pos));
+                }
+            }
+            let n = n as u32;
+            described.extend([s.slot as u32, first, n, s.pos as u32, 0, n, 0, 0]);
+            if s.wanted != Wanted::Nothing {
+                outputs.push(first + n - 1);
+                greedy.push(s.wanted == Wanted::Best);
+            }
+        }
+        let header = [count, segments.len(), outputs.len(), 0].map(|n| n as u32);
+        self.refresh(&d.step.header, &header);
+        self.refresh(&d.step.rows, &rows);
+        self.refresh(&d.step.segments, &described);
+        self.refresh(&d.sources, &sources);
+        self.refresh(&d.tokens, &tokens);
+        if !outputs.is_empty() {
+            self.refresh(&d.step.outputs, &outputs);
+        }
+        for (table, rope) in turns.iter().zip(&self.ropes) {
+            self.refresh(&rope.table, table);
+        }
+        let shape = Shape {
+            rows: count.next_power_of_two(),
+            outputs: if outputs.is_empty() {
+                0
+            } else {
+                d.step.max_outputs
+            },
+            reach: self.reach(longest),
+            draft: true,
+        };
+        if std::mem::take(&mut self.ids_changed) {
+            self.refresh(&self.table.ids, &self.ids);
+        }
+        self.active = count;
+        Ok((shape, greedy))
     }
 }
 
@@ -1041,17 +1455,44 @@ impl Executor for BlockEngine {
         let (shape, greedy) = self.prepare(segments)?;
         self.times.inputs += start.elapsed().as_secs_f64();
         let start = Instant::now();
-        let mut recorder = std::mem::take(&mut self.recorder);
-        recorder.run(&self.client, shape, &|| self.launch(shape));
-        self.recorder = recorder;
+        self.submit(shape);
         self.times.launch += start.elapsed().as_secs_f64();
         if greedy.is_empty() {
             return Ok(Vec::new());
         }
         let start = Instant::now();
-        let outputs = self.read(&greedy)?;
+        let outputs = self.read(self.head.m, &greedy)?;
         self.times.logits += start.elapsed().as_secs_f64();
-        Ok(outputs)
+        // Scaling and bending logits keeps their order.
+        let output = |(token, _, logits): (u32, f32, Option<Vec<f32>>)| match logits {
+            Some(logits) => Output::Logits(logits),
+            None => Output::Best(token),
+        };
+        Ok(outputs.into_iter().map(output).collect())
+    }
+
+    fn draft_pass(
+        &mut self,
+        segments: &[DraftSegment<'_>],
+    ) -> Result<Vec<Prediction>, RuntimeError> {
+        let start = Instant::now();
+        let (shape, greedy) = self.prepare_draft(segments)?;
+        self.submit(shape);
+        let mut predictions: Vec<Prediction> = Vec::new();
+        if !greedy.is_empty() {
+            let own = self.draft.as_ref().and_then(|d| d.head.as_ref());
+            let vocab = own.unwrap_or(&self.head).m;
+            let read = self.read(vocab, &greedy)?;
+            predictions.extend(
+                read.into_iter()
+                    .map(|(token, chance, logits)| match logits {
+                        Some(logits) => Prediction::Logits(logits),
+                        None => Prediction::Best(token, chance),
+                    }),
+            );
+        }
+        self.times.drafts += start.elapsed().as_secs_f64();
+        Ok(predictions)
     }
 
     fn watch(&mut self, layers: &[usize]) -> Result<(), RuntimeError> {
@@ -1061,7 +1502,8 @@ impl Executor for BlockEngine {
         }
         // Recorded steps do not copy anything yet.
         self.recorder = Recorder::new(self.config.capture);
-        let n = ends.len() * self.step.max_rows * self.stream.hidden;
+        let width = self.stream.count * self.stream.hidden;
+        let n = ends.len() * self.step.max_rows * width;
         self.watched = (n > 0).then(|| (ends, self.client.empty(n * 4)));
         Ok(())
     }
@@ -1070,7 +1512,7 @@ impl Executor for BlockEngine {
         let Some((ends, room)) = &self.watched else {
             return Ok(Vec::new());
         };
-        let h = self.stream.hidden;
+        let h = self.stream.count * self.stream.hidden;
         let all = crate::expert_cache::read_f32_handle(&self.client, room.clone())?;
         let layers = all.chunks(self.step.max_rows * h).take(ends.len());
         let rows = layers.flat_map(|layer| layer.chunks(h).take(self.active));

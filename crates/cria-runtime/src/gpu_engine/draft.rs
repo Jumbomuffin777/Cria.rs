@@ -17,7 +17,7 @@ use std::time::Instant;
 
 /// Vocabulary rows that guesses are chosen from. Tokenizers number frequent tokens first, so this
 /// quarter of the output matrix holds nearly every token that is worth guessing.
-const HEAD_ROWS: usize = 1 << 16;
+pub(crate) const DRAFT_VOCAB: usize = 1 << 16;
 
 /// Consecutive rows of one slot in a pass of the draft layer.
 #[derive(Debug, Clone, Copy)]
@@ -138,7 +138,7 @@ impl DraftLayer {
             experts: experts.planes(),
             partial: None,
         };
-        let head_rows = HEAD_ROWS.min(lm_head.m);
+        let head_rows = DRAFT_VOCAB.min(lm_head.m);
         let first = |data: &Handle, per_row: usize| {
             let rest = data.size_in_used() - (head_rows * per_row) as u64;
             data.clone().offset_end(rest)

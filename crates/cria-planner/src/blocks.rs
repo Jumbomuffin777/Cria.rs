@@ -1,17 +1,44 @@
 //! Memory of the block engine. It allocates exactly this much at start, and nothing later.
 
 use crate::batch::{BatchMemory, BatchShape, KV_PAGE, PICK_PARTS};
-use cria_recipes::{Activation, Decoder, ModelRecipe, Op};
+use cria_recipes::{Activation, Attention, Block, Decoder, Index, ModelRecipe, Op};
+
+/// Scores of an index are written in groups of this many tokens.
+const SCORE_GROUP: usize = 8;
+
+/// Every block with the number of its passes. The draft layers count if they are loaded.
+fn blocks<'a>(
+    model: &ModelRecipe,
+    d: &'a Decoder,
+    draft_layer: bool,
+) -> impl Iterator<Item = (usize, &'a Block)> {
+    let main = d.sequence(model.dimensions.num_layers);
+    let main = main.map(|(layer, block)| (d.passes(layer), block));
+    let draft = draft_layer
+        .then(|| d.draft_sequence())
+        .into_iter()
+        .flatten();
+    main.chain(draft.map(|(_, block)| (1, block)))
+}
+
+/// The index of an attention block, if a sequence can become long enough to need it.
+fn index(a: &Attention, context: usize) -> Option<Index> {
+    a.index.filter(|i| context > i.picks)
+}
 
 /// Bytes of one slot's sequence state beside its pages, which is also the size of a snapshot.
-pub(crate) fn state_bytes(model: &ModelRecipe, d: &Decoder, drafts: usize) -> u64 {
-    let blocks = d.sequence(model.dimensions.num_layers);
+pub(crate) fn state_bytes(
+    model: &ModelRecipe,
+    d: &Decoder,
+    drafts: usize,
+    draft_layer: bool,
+) -> u64 {
     // Heads have copies of the inputs they share, and room for the inputs of drafts, which are `more`
     // values longer.
     let windows = |heads: usize, kernel: usize, channels: usize, more: usize| {
         heads * ((kernel - 1) * channels + drafts * (channels + more))
     };
-    let values = blocks.map(|(layer, block)| {
+    let values = blocks(model, d, draft_layer).map(|(passes, block)| {
         let values = match &block.op {
             Op::DeltaProduct(p) => {
                 let channels = (p.steps + 1) * p.key_dim + p.steps * p.value_dim;
@@ -26,7 +53,7 @@ pub(crate) fn state_bytes(model: &ModelRecipe, d: &Decoder, drafts: usize) -> u6
             Op::Attention(_) | Op::Mlp(_) | Op::Moe(_) => 0,
         };
         // Every pass of a loop has a state of its own.
-        values * d.passes(layer)
+        values * passes
     });
     values.sum::<usize>() as u64 * 4
 }
@@ -34,12 +61,14 @@ pub(crate) fn state_bytes(model: &ModelRecipe, d: &Decoder, drafts: usize) -> u6
 /// Bytes of `shape.kv_tokens` tokens of keys and values over all blocks, in whole pages.
 fn page_bytes(model: &ModelRecipe, d: &Decoder, shape: &BatchShape) -> u64 {
     let (value, scale) = shape.kv_format.bytes();
-    let blocks = d.sequence(model.dimensions.num_layers);
     let shared = d.loops.as_ref().is_some_and(|l| l.share_keys);
-    let page = blocks.map(|(layer, block)| match &block.op {
+    let page = blocks(model, d, shape.draft_layer).map(|(passes, block)| match &block.op {
         Op::Attention(a) => {
-            let caches = if shared { 1 } else { d.passes(layer) };
-            caches * KV_PAGE * 2 * a.kv_heads * (a.head_dim * value + scale)
+            let caches = if shared { 1 } else { passes };
+            let own = 2 * a.kv_heads * (a.head_dim * value + scale);
+            // Rounded keys have a byte per channel and a scale.
+            let key = |i: Index| if i.rounded { i.dim + 4 } else { 4 * i.dim };
+            caches * KV_PAGE * (own + index(a, shape.context).map_or(0, key))
         }
         Op::DeltaProduct(_) | Op::Mamba2(_) | Op::Mlp(_) | Op::Moe(_) => 0,
     });
@@ -54,9 +83,13 @@ fn buffer_bytes(model: &ModelRecipe, d: &Decoder, shape: &BatchShape) -> u64 {
     // Blocks run one after another and share buffers of the largest size.
     let (mut proj, mut query, mut mixed) = (1, 1, 1);
     let mut ropes: Vec<(u64, usize)> = Vec::new();
-    let (mut picks, mut hidden) = (0, 0);
+    let (mut picks, mut hidden, mut picked) = (0, 0, 0);
+    let mut latent = d.loops.as_ref().map_or(0, |l| l.adapter);
+    let mut early = false;
+    // Queries, keys with the heads' weights, and picks of the largest index
+    let mut indexed: Option<[usize; 3]> = None;
     let inputs = |a: Activation| if a == Activation::Swiglu { 2 } else { 1 };
-    for (_, block) in d.sequence(model.dimensions.num_layers) {
+    for (_, block) in blocks(model, d, shape.draft_layer) {
         match &block.op {
             Op::Attention(a) => {
                 let queries = a.heads * a.head_dim;
@@ -65,6 +98,11 @@ fn buffer_bytes(model: &ModelRecipe, d: &Decoder, shape: &BatchShape) -> u64 {
                 query = query.max(queries);
                 mixed = mixed.max(queries);
                 ropes.extend(a.rope_theta.map(|theta| (theta.to_bits(), a.head_dim)));
+                if let Some(i) = index(a, shape.context) {
+                    let [q, k, n] = indexed.unwrap_or_default();
+                    let (heads, dim) = (i.heads, i.dim);
+                    indexed = Some([q.max(heads * dim), k.max(dim + heads), n.max(i.picks)]);
+                }
             }
             Op::DeltaProduct(p) => {
                 proj = proj.max(p.inputs());
@@ -86,6 +124,9 @@ fn buffer_bytes(model: &ModelRecipe, d: &Decoder, shape: &BatchShape) -> u64 {
                 mixed = mixed.max(shared);
                 picks = picks.max(m.picks);
                 hidden = hidden.max(m.picks * m.hidden);
+                picked = picked.max(m.picks * m.channels(h));
+                latent = latent.max(m.latent.map_or(0, |l| l.channels));
+                early |= m.early;
             }
         }
     }
@@ -94,29 +135,40 @@ fn buffer_bytes(model: &ModelRecipe, d: &Decoder, shape: &BatchShape) -> u64 {
     let ropes: usize = ropes.iter().map(|(_, dim)| dim).sum();
     // The choice of experts with its tiles, their hidden channels and outputs, and the shared expert
     let experts = if picks > 0 {
-        picks * (2 + 9 + h) + hidden + h
+        picks * (2 + 9) + hidden + picked + h
     } else {
         0
     };
-    // The inside of adapters, and what a loop started from, reads and has made so far
-    let looped = d.loops.as_ref().map_or(0, |l| l.adapter + 3 * h);
-    // Slot, position and segment, the stream with its normalized copy, and a block's output
-    let row = 4 + 3 * h + proj + query + mixed + ropes + experts + looped;
+    // What a loop started from, reads and has made so far
+    let looped = d.loops.as_ref().map_or(0, |_| 3 * h);
+    // The input of queries, the vectors of the index, a score per token, and the picks
+    let scores = shape.context.next_multiple_of(SCORE_GROUP);
+    let index = indexed.map_or(0, |sizes| h + sizes.iter().sum::<usize>() + scores);
+    // Slot, position and segment, the streams with their normalized sum, and a block's output
+    let streams = d.streams.map_or(1, |s| s.count);
+    let mut row = 4 + (streams + 2) * h + proj + query + mixed + ropes + experts + looped + index;
+    row += latent + if early { h } else { 0 };
     // Row number, logits, and the search result for each part of the vocabulary
     let output = 1 + model.dimensions.vocab_size + PICK_PARTS * 3;
     let slot = 8 + shape.context.div_ceil(KV_PAGE);
     // The step header, a buffer for unused bindings, the number of tiles, and placeholders for
     // buffers that the model does not need
-    let recurrent = state_bytes(model, d, shape.drafts) > 0;
+    let recurrent = state_bytes(model, d, shape.drafts, shape.draft_layer) > 0;
     let mut fixed = 4 + 4;
     fixed += if picks > 0 { 2 } else { 1 };
-    fixed += usize::from(d.loops.is_none());
+    fixed += usize::from(latent == 0) + usize::from(!early);
     fixed += usize::from(!recurrent) + usize::from(!recurrent || shape.snapshots == 0);
+    if shape.draft_layer {
+        // A step description of their own, with the rows to continue. Then the tokens' embeddings, the
+        // joined input, and the hidden states of all rows.
+        row += 4 + 1 + 4 * h;
+        fixed += 4 + shape.slots * 8 + shape.slots.next_power_of_two();
+    }
     ((rows * row + outputs * output + shape.slots * slot + fixed) * 4) as u64
 }
 
 pub(crate) fn memory(model: &ModelRecipe, d: &Decoder, shape: &BatchShape) -> BatchMemory {
-    let slot = state_bytes(model, d, shape.drafts);
+    let slot = state_bytes(model, d, shape.drafts, shape.draft_layer);
     BatchMemory {
         state_bytes: shape.slots as u64 * slot,
         snapshot_bytes: shape.snapshots as u64 * slot,

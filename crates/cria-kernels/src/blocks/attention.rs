@@ -1,9 +1,11 @@
-//! Attention over paged keys and values, for blocks that see all earlier tokens or the last few.
+//! Attention over paged keys and values, for blocks that see all earlier tokens, the last few, or those
+//! that an [`index`](super::index) picks.
 //!
 //! Slots keep their keys and values in pages of [`PAGE`] tokens and can share the pages of a common
 //! prefix. A row sees its own sequence up to its position, so rejected tokens need no cleaning up:
 //! later rows overwrite them.
 
+use super::index::IndexShape;
 use crate::batch::attention::{PAGE, PageFormat, decode, encode, limit};
 use crate::batch::{PLANES, ROW_WORDS, ROWS, Step, arg};
 use crate::ops::dequant::exp_neg_cube;
@@ -46,20 +48,24 @@ impl Heads {
     }
 }
 
-/// Words of a page: all keys and values, then their scales.
+/// Words of a page: all keys and values, then their scales, then the keys of an index.
 #[derive(Debug, Clone, Copy)]
 pub struct PageShape {
     pub format: PageFormat,
+    /// First word of the index.
+    pub index: usize,
     pub words: usize,
 }
 
 impl PageShape {
-    pub fn new(h: &Heads, format: PageFormat) -> Self {
+    pub fn new(h: &Heads, format: PageFormat, index: Option<&IndexShape>) -> Self {
         let lines = PAGE * 2 * h.kv_heads;
         let scales = if format.scaled() { lines } else { 0 };
+        let own = lines * h.dim / format.packing() + scales;
         Self {
             format,
-            words: lines * h.dim / format.packing() + scales,
+            index: own,
+            words: own + index.map_or(0, IndexShape::page_words),
         }
     }
 }
@@ -203,7 +209,8 @@ fn prepare_heads(
 }
 
 /// Attention of `own` query heads that share one key head. Each plane takes every `planes`-th visible
-/// token and keeps running softmax sums, so scores are never stored.
+/// token and keeps running softmax sums, so scores are never stored. Rows with more than `picks` tokens
+/// see those in `selected`.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn attend_heads(
@@ -213,6 +220,7 @@ fn attend_heads(
     query: &[f32],
     proj: &[f32],
     pages: &[u32],
+    selected: &[u32],
     out: &mut [f32],
     heads: u32,
     kv_heads: u32,
@@ -221,10 +229,12 @@ fn attend_heads(
     table_stride: u32,
     page_words: u32,
     window: u32,
+    picks: u32,
     #[comptime] format: u32,
     #[comptime] packing: usize,
     #[comptime] scaled: bool,
     #[comptime] gate: bool,
+    #[comptime] picked: bool,
     #[comptime] own: usize,
     #[comptime] loads: usize,
     #[comptime] planes: usize,
@@ -264,8 +274,16 @@ fn attend_heads(
     let mut weight = Array::<f32>::new(own);
     // Without a window, `window` is longer than any sequence.
     let first = select(pos < window, 0u32, pos + 1u32 - window);
-    let mut t = first + UNIT_POS_Y;
-    while t <= pos {
+    let mut count = pos + 1u32 - first;
+    if picked {
+        count = select(pos < picks, count, picks);
+    }
+    let mut place = UNIT_POS_Y;
+    while place < count {
+        let mut t = first + place;
+        if picked {
+            t = select(pos < picks, t, selected[(row * picks + place) as usize]);
+        }
         let page = table[(slot * table_stride + t / PAGE as u32) as usize] * page_words;
         let entry = t % (PAGE as u32) * 2u32 * kv_heads + kv;
         let keys = page + entry * words + UNIT_POS_X;
@@ -321,7 +339,7 @@ fn attend_heads(
                 }
             }
         }
-        t += planes as u32;
+        place += planes as u32;
     }
 
     // Bring all planes to the same maximum, then add them in order.
@@ -398,6 +416,8 @@ pub struct AttentionBuffers<'a> {
     pub query: &'a Handle,
     /// Keys and values of all slots, and their length in words.
     pub pages: (&'a Handle, usize),
+    /// Tokens that rows with more tokens than this number see: `[rows, number]`.
+    pub picks: Option<(&'a Handle, usize)>,
     pub out: &'a Handle,
 }
 
@@ -468,6 +488,9 @@ pub fn attention(
             query(),
             arg(b.proj, capacity * columns),
             pages(),
+            // Without picks, any other buffer can stand in for them.
+            b.picks
+                .map_or(ids(), |(tokens, n)| arg(tokens, capacity * n)),
             arg(b.out, capacity * h.queries()),
             h.heads as u32,
             h.kv_heads as u32,
@@ -476,10 +499,12 @@ pub fn attention(
             table.stride as u32,
             shape.words as u32,
             h.window.map_or(u32::MAX, |w| w as u32),
+            b.picks.map_or(0, |(_, n)| n as u32),
             code,
             packing,
             scaled,
             h.gate,
+            b.picks.is_some(),
             own,
             loads,
             planes,

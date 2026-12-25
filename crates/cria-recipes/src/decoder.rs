@@ -19,10 +19,39 @@ pub struct Decoder {
     /// Norm of the token embeddings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_norm: Option<Norm>,
+    /// Several residual streams instead of one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub streams: Option<Streams>,
     /// Layers in the middle that run more than once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loops: Option<Loops>,
     pub output: Output,
+    /// Layers that guess the tokens after the next one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<Draft>,
+}
+
+/// Residual streams side by side, which all start as the token's embedding. A block reads a weighted
+/// sum of them. It adds its output to each with a weight of its own, while a part of what was there
+/// fades. All weights are learned for the block, and are the same for every token.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Streams {
+    pub count: usize,
+    /// Largest part of a stream that a block can erase.
+    pub max_forget: f64,
+}
+
+/// Layers that guess further tokens from the last hidden state (multi-token prediction). That state,
+/// behind the model's last norm, and the embedding of the token that follows go through a norm each.
+/// Together they are projected into the single stream of these layers. The stream's normalized end
+/// gives logits through the model's own output matrix, and is the state for the guess after that.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Draft {
+    /// Names of the blocks of each layer, in order.
+    pub layers: Vec<Vec<String>>,
+    pub norm: Norm,
+    /// Guesses in a row that the layers were trained for.
+    pub depth: usize,
 }
 
 /// Elastic latent recurrence: some layers run several times over the same tokens, which improves the
@@ -118,6 +147,26 @@ pub struct Attention {
     /// Multiply the output of the heads with `sigmoid(gate_proj * input)`.
     #[serde(default)]
     pub gate: bool,
+    /// Choose the tokens to attend to. Without an index, a token sees all earlier ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<Index>,
+}
+
+/// Finds the tokens that are worth attending to. Every token has a key for this. A token compares its
+/// queries, one per head, with the keys of all tokens up to itself. Positive products are added up with
+/// a weight for each head, and the tokens with the largest sums are picked.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Index {
+    pub heads: usize,
+    /// Channels of a key, and of a query.
+    pub dim: usize,
+    /// Tokens to pick. As long as a sequence is not longer, a token sees all of it.
+    pub picks: usize,
+    /// Epsilon of the norms of keys, and of the input of the queries. They also subtract the mean.
+    pub eps: f64,
+    /// Round keys and queries to E4M3 with a power of two as scale, as in training.
+    #[serde(default)]
+    pub rounded: bool,
 }
 
 /// Gated DeltaProduct: every value head has a matrix that maps keys to values. For each token the matrix
@@ -139,6 +188,9 @@ pub struct DeltaProduct {
     pub order: StepOrder,
     /// Epsilon of the norm behind the gates, which every key head has for its values.
     pub eps: f64,
+    /// Least logarithm of the factor by which a matrix fades for a token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floor: Option<f64>,
 }
 
 /// How projected keys, values and update strengths are laid out.
@@ -177,6 +229,9 @@ pub struct Mamba2 {
 pub struct Mlp {
     pub hidden: usize,
     pub activation: Activation,
+    /// Bound of the hidden channels, see [`Activation`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -184,7 +239,7 @@ pub struct Mlp {
 pub enum Activation {
     /// `silu(gate_proj * x) * (up_proj * x)`
     Swiglu,
-    /// `max(up_proj * x, 0)²`
+    /// `max(y, 0)²` of `y = up_proj * x`. With a limit, `limit * tanh(y / limit)` takes its place.
     SquaredRelu,
 }
 
@@ -197,10 +252,29 @@ pub struct Moe {
     /// Hidden channels of an expert.
     pub hidden: usize,
     pub activation: Activation,
+    /// Bound of the hidden channels, see [`Activation`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<f64>,
     pub router: Router,
     /// Hidden channels of an expert that every token uses.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared: Option<usize>,
+    /// Channels that the picked experts read and write. One matrix leads there and another one back,
+    /// and the experts' sum goes through a norm in between. Without this, experts use the stream's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latent: Option<Latent>,
+    /// The router and the picked experts read what the block before this one read, through a norm of
+    /// their own. Then both blocks can run at the same time. Only the shared expert reads this
+    /// block's input.
+    #[serde(default)]
+    pub early: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Latent {
+    pub channels: usize,
+    /// Epsilon of the norm behind the experts.
+    pub eps: f64,
 }
 
 /// Scores are `sigmoid(gate * x)`. The experts with the best scores are picked.
@@ -209,6 +283,9 @@ pub struct Router {
     /// Add a learned value to every score, for the choice alone.
     #[serde(default)]
     pub bias: bool,
+    /// Add it before the sigmoid instead of behind it.
+    #[serde(default)]
+    pub bias_logits: bool,
     /// Divide the scores of the picked experts by their sum.
     #[serde(default)]
     pub normalize: bool,
@@ -250,6 +327,11 @@ impl Op {
                 {
                     return invalid("invalid attention dimensions");
                 }
+                if let Some(i) = a.index
+                    && (i.heads == 0 || i.dim == 0 || i.picks == 0 || a.window.is_some())
+                {
+                    return invalid("invalid index for attention");
+                }
             }
             Self::DeltaProduct(p) => {
                 if p.key_heads == 0
@@ -280,12 +362,26 @@ impl Op {
                 }
             }
             Self::Moe(m) => {
-                if m.hidden == 0 || m.picks == 0 || m.picks > m.experts || m.shared == Some(0) {
+                if m.hidden == 0
+                    || m.picks == 0
+                    || m.picks > m.experts
+                    || m.shared == Some(0)
+                    || m.latent.is_some_and(|l| l.channels == 0)
+                {
                     return invalid("invalid numbers of experts or hidden channels");
                 }
             }
         }
         Ok(())
+    }
+
+    /// Names of the logits that mix several residual streams: how much the block reads of each, how
+    /// much it writes to each, and how much of each it keeps. See [`Streams`].
+    fn mixes(&self) -> &'static [&'static str] {
+        match self {
+            Self::Moe(m) if m.early => &["read_mix", "write_mix", "keep_mix", "early_read_mix"],
+            _ => &["read_mix", "write_mix", "keep_mix"],
+        }
     }
 
     /// Weights without the block's norms.
@@ -309,6 +405,15 @@ impl Op {
                 if a.head_norm.is_some_and(|n| n.weight) {
                     add("q_norm.weight", &[a.head_dim], Norm);
                     add("k_norm.weight", &[a.head_dim], Norm);
+                }
+                if let Some(i) = a.index {
+                    add("index.q_proj.weight", &[i.heads * i.dim, h], attention);
+                    add("index.k_proj.weight", &[i.dim, h], attention);
+                    add("index.head_proj.weight", &[i.heads, h], attention);
+                    for (name, n) in [("q_norm", h), ("k_norm", i.dim)] {
+                        add(&format!("index.{name}.weight"), &[n], Norm);
+                        add(&format!("index.{name}.bias"), &[n], Norm);
+                    }
                 }
             }
             Self::DeltaProduct(p) => {
@@ -374,8 +479,16 @@ impl Op {
                         add(&name, &[rows, columns], SharedExpert);
                     }
                 }
+                if m.early {
+                    add("early_norm.weight", &[h], Norm);
+                }
+                if let Some(l) = m.latent {
+                    add("latent_down.weight", &[l.channels, h], SharedExpert);
+                    add("latent_norm.weight", &[l.channels], Norm);
+                    add("latent_up.weight", &[h, l.channels], SharedExpert);
+                }
                 for e in 0..m.experts {
-                    for (name, rows, columns) in m.activation.matrices(m.hidden, h) {
+                    for (name, rows, columns) in m.activation.matrices(m.hidden, m.channels(h)) {
                         let name = format!("experts.{e}.{name}_proj.weight");
                         weights.push((name, vec![rows, columns], RoutedExpert, Some(e)));
                     }
@@ -394,6 +507,13 @@ impl Activation {
             matrices.insert(0, ("gate", hidden, h));
         }
         matrices
+    }
+}
+
+impl Moe {
+    /// Channels that the picked experts read and write in a model with `h` of them.
+    pub fn channels(&self, h: usize) -> usize {
+        self.latent.map_or(h, |l| l.channels)
     }
 }
 
@@ -453,6 +573,20 @@ impl Decoder {
         format!("model.layers.{layer}.{}", block.op.part())
     }
 
+    /// Start of the names of all weights of the draft layers.
+    pub const DRAFT: &'static str = "mtp";
+
+    /// Layer and block of everything that a pass of the draft layers runs.
+    pub fn draft_sequence(&self) -> impl Iterator<Item = (usize, &Block)> {
+        let layers = self.draft.iter().flat_map(|d| d.layers.iter().enumerate());
+        layers.flat_map(move |(l, names)| names.iter().map(move |name| (l, &self.blocks[name])))
+    }
+
+    /// Start of the names of the weights of a block in the draft layers.
+    pub fn draft_prefix(layer: usize, block: &Block) -> String {
+        format!("{}.layers.{layer}.{}", Self::DRAFT, block.op.part())
+    }
+
     pub(crate) fn validate(&self, layers: usize) -> Result<(), RecipeError> {
         if self.layers.is_empty() || !layers.is_multiple_of(self.layers.len()) {
             return invalid("decoder.layers must divide the number of layers");
@@ -460,7 +594,18 @@ impl Decoder {
         if self.input_norm.is_some_and(|n| n.weight) {
             return invalid("the norm of the embeddings cannot have weights");
         }
-        for names in &self.layers {
+        if let Some(s) = self.streams
+            && (s.count < 2 || self.loops.is_some() || self.input_norm.is_some())
+        {
+            return invalid("invalid residual streams");
+        }
+        if let Some(d) = &self.draft
+            && (d.layers.is_empty() || d.depth == 0)
+        {
+            return invalid("invalid draft layers");
+        }
+        let draft = self.draft.iter().flat_map(|d| &d.layers);
+        for names in self.layers.iter().chain(draft) {
             let mut parts = Vec::new();
             for name in names {
                 let Some(block) = self.blocks.get(name) else {
@@ -486,6 +631,15 @@ impl Decoder {
                 || !single
             {
                 return invalid("invalid loop over layers");
+            }
+        }
+        // What such a block reads early is kept in one place until it runs.
+        let early = |block: &Block| matches!(&block.op, Op::Moe(m) if m.early);
+        let main: Vec<bool> = self.sequence(layers).map(|(_, b)| early(b)).collect();
+        let draft: Vec<bool> = self.draft_sequence().map(|(_, b)| early(b)).collect();
+        for blocks in [main, draft] {
+            if blocks.first() == Some(&true) || blocks.windows(2).any(|pair| pair[0] && pair[1]) {
+                return invalid("a block that reads early needs another kind in front of it");
             }
         }
         self.blocks.values().try_for_each(|block| block.op.check())
@@ -537,8 +691,11 @@ impl Decoder {
             None,
             None,
         );
-        for (l, block) in self.sequence(d.num_layers) {
-            let prefix = Self::prefix(l, block);
+        let main = self.sequence(d.num_layers);
+        let main = main.map(|(l, block)| (Some(l), Self::prefix(l, block), block));
+        let draft = self.draft_sequence();
+        let draft = draft.map(|(l, block)| (None, Self::draft_prefix(l, block), block));
+        for (l, prefix, block) in main.chain(draft) {
             let norms = [
                 ("input_norm", Some(block.norm)),
                 ("output_norm", block.output_norm),
@@ -546,12 +703,31 @@ impl Decoder {
             for (name, norm) in norms {
                 if norm.is_some_and(|n| n.weight) {
                     let name = format!("{prefix}.{name}.weight");
-                    add(name, vec![h], TensorCategory::Norm, Some(l), None);
+                    add(name, vec![h], TensorCategory::Norm, l, None);
                 }
             }
             for (name, shape, category, expert) in block.op.weights(h) {
-                add(format!("{prefix}.{name}"), shape, category, Some(l), expert);
+                add(format!("{prefix}.{name}"), shape, category, l, expert);
             }
+            // The draft layers have a single stream.
+            let streams = self.streams.filter(|_| l.is_some());
+            for name in streams.iter().flat_map(|_| block.op.mixes()) {
+                let count = self.streams.map_or(1, |s| s.count);
+                let name = format!("{prefix}.{name}");
+                add(name, vec![count], TensorCategory::Residual, l, None);
+            }
+        }
+        if let Some(s) = self.streams {
+            let name = "model.read_mix".to_string();
+            add(name, vec![s.count], TensorCategory::Residual, None, None);
+        }
+        if self.draft.is_some() {
+            for name in ["embed_norm", "state_norm", "norm"] {
+                let name = format!("{}.{name}.weight", Self::DRAFT);
+                add(name, vec![h], TensorCategory::Norm, None, None);
+            }
+            let name = format!("{}.in_proj.weight", Self::DRAFT);
+            add(name, vec![h, 2 * h], TensorCategory::Residual, None, None);
         }
         if let Some(l) = &self.loops {
             use TensorCategory::Residual;

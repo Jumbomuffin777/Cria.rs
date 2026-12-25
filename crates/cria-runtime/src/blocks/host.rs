@@ -1,18 +1,19 @@
 //! The blocks in plain `f32` arithmetic, one token after another.
 
 use super::{
-    Condition, Passes, decoder, delta_convolution, embedding, ends, finish_logits, norm_factors,
-    rotation,
+    Condition, Mix, Passes, decoder, delta_convolution, embedding, ends, finish_logits,
+    norm_factors, normalize, rotation,
 };
 use crate::RuntimeError;
 use crate::executor::{Executor, Limits, Output, PAGE_TOKENS};
-use crate::gpu_engine::{Outputs, Segment};
+use crate::gpu_engine::{DRAFT_VOCAB, DraftSegment, Outputs, Prediction, Segment, Wanted};
 use crate::math::{sigmoid, silu, softmax_inplace, softplus, top1_argmax};
 use crate::paged_kv::PageId;
 use crate::qwen4::linear;
-use cria_ocp::OcpBundle;
+use cria_ocp::{OcpBundle, e4m3_to_f32, f32_to_e4m3_rne};
 use cria_recipes::{
-    Activation, Attention, Decoder, DeltaProduct, Mamba2, ModelRecipe, Moe, Norm, Op, StepOrder,
+    Activation, Attention, Decoder, DeltaProduct, Index, Mamba2, ModelRecipe, Moe, Norm, Op,
+    StepOrder,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -31,11 +32,7 @@ impl HostNorm {
     }
 
     fn apply(&self, x: &mut [f32]) {
-        let mean = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
-        let gain = 1.0 / (mean + self.eps).sqrt();
-        for (v, factor) in x.iter_mut().zip(&self.factors) {
-            *v *= gain * factor;
-        }
+        normalize(x, Some(&self.factors), self.eps);
     }
 
     /// Multiply `x` with `silu(gates)`, and normalize every `size` channels on their own.
@@ -49,8 +46,105 @@ impl HostNorm {
     }
 }
 
+/// A norm that also takes away the mean.
+struct HostLayerNorm {
+    factors: Vec<f32>,
+    offsets: Vec<f32>,
+    eps: f32,
+}
+
+impl HostLayerNorm {
+    fn apply(&self, x: &mut [f32]) {
+        let n = x.len() as f32;
+        let mean = x.iter().sum::<f32>() / n;
+        let variance = x.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / n;
+        let gain = 1.0 / (variance + self.eps).sqrt();
+        for ((v, factor), offset) in x.iter_mut().zip(&self.factors).zip(&self.offsets) {
+            *v = (*v - mean) * gain * factor + offset;
+        }
+    }
+}
+
+/// Round to E4M3, with the least power of two as scale that lets the largest value fit.
+fn round_scaled(x: &mut [f32]) {
+    let high = x.iter().fold(0.0f32, |high, v| high.max(v.abs()));
+    let scale = f32::from_bits(((high / 448.0).to_bits() + 0x007F_FFFF) & 0x7F80_0000);
+    if scale > 0.0 {
+        x.iter_mut()
+            .for_each(|v| *v = e4m3_to_f32(f32_to_e4m3_rne(*v / scale)) * scale);
+    }
+}
+
+struct HostIndex {
+    settings: Index,
+    queries: Vec<f32>,
+    keys: Vec<f32>,
+    heads: Vec<f32>,
+    query_norm: HostLayerNorm,
+    key_norm: HostLayerNorm,
+}
+
+impl HostIndex {
+    fn load(bundle: &OcpBundle, prefix: &str, i: &Index) -> Result<Self, RuntimeError> {
+        let read = |name: &str| bundle.dequantize(&format!("{prefix}.index.{name}"));
+        let norm = |name: &str| {
+            Ok::<_, RuntimeError>(HostLayerNorm {
+                factors: read(&format!("{name}.weight"))?,
+                offsets: read(&format!("{name}.bias"))?,
+                eps: i.eps as f32,
+            })
+        };
+        Ok(Self {
+            settings: *i,
+            queries: read("q_proj.weight")?,
+            keys: read("k_proj.weight")?,
+            heads: read("head_proj.weight")?,
+            query_norm: norm("q_norm")?,
+            key_norm: norm("k_norm")?,
+        })
+    }
+
+    /// Key of a token for later ones.
+    fn key(&self, x: &[f32]) -> Vec<f32> {
+        let mut key = linear(&self.keys, x);
+        self.key_norm.apply(&mut key);
+        if self.settings.rounded {
+            round_scaled(&mut key);
+        }
+        key
+    }
+
+    /// The best tokens among those with these keys, in order. The first of equal ones wins.
+    fn pick(&self, x: &[f32], keys: &[&[f32]]) -> Vec<usize> {
+        let i = &self.settings;
+        let mut input = x.to_vec();
+        self.query_norm.apply(&mut input);
+        let mut queries = linear(&self.queries, &input);
+        if i.rounded {
+            queries.chunks_exact_mut(i.dim).for_each(round_scaled);
+        }
+        let weights = linear(&self.heads, x);
+        let score = |key: &&[f32]| -> f32 {
+            let heads = queries.chunks_exact(i.dim).zip(&weights);
+            let one = |(q, weight): (&[f32], &f32)| {
+                let dot: f32 = q.iter().zip(*key).map(|(a, b)| a * b).sum();
+                dot.max(0.0) * weight
+            };
+            // Sums of nothing but zeros can have either sign.
+            heads.map(one).sum::<f32>() + 0.0
+        };
+        let scores: Vec<f32> = keys.iter().map(score).collect();
+        let mut order: Vec<usize> = (0..keys.len()).collect();
+        order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
+        order.truncate(i.picks);
+        order.sort_unstable();
+        order
+    }
+}
+
 struct HostAttention {
     settings: Attention,
+    index: Option<HostIndex>,
     /// Norms of the query and key heads.
     norms: Option<[HostNorm; 2]>,
     queries: Vec<f32>,
@@ -64,6 +158,7 @@ struct HostAttention {
 
 struct HostMlp {
     activation: Activation,
+    limit: Option<f32>,
     gate: Option<Vec<f32>>,
     up: Vec<f32>,
     down: Vec<f32>,
@@ -75,11 +170,13 @@ impl HostMlp {
         bundle: &OcpBundle,
         prefix: &str,
         activation: Activation,
+        limit: Option<f64>,
     ) -> Result<Self, RuntimeError> {
         let matrix = |name: &str| bundle.dequantize(&format!("{prefix}{name}_proj.weight"));
         let gated = activation == Activation::Swiglu;
         Ok(Self {
             activation,
+            limit: limit.map(|limit| limit as f32),
             gate: gated.then(|| matrix("gate")).transpose()?,
             up: matrix("up")?,
             down: matrix("down")?,
@@ -93,7 +190,10 @@ impl HostMlp {
                 let gate = linear(gate, x);
                 gate.iter().zip(up).map(|(g, u)| silu(*g) * u).collect()
             }
-            _ => up.iter().map(|u| u.max(0.0).powi(2)).collect(),
+            _ => {
+                let bent = |u: f32| self.limit.map_or(u, |limit| limit * (u / limit).tanh());
+                up.iter().map(|u| bent(*u).max(0.0).powi(2)).collect()
+            }
         };
         linear(&self.down, &hidden)
     }
@@ -105,12 +205,33 @@ struct HostMoe {
     bias: Option<Vec<f32>>,
     experts: Vec<HostMlp>,
     shared: Option<HostMlp>,
+    /// Matrices to and from the channels of the experts, and the norm of their sum.
+    latent: Option<([Vec<f32>; 2], HostNorm)>,
+    /// Norm of what the block reads before the one in front of it writes.
+    early_norm: Option<HostNorm>,
 }
 
 impl HostMoe {
-    fn load(bundle: &OcpBundle, prefix: &str, m: &Moe) -> Result<Self, RuntimeError> {
-        let mlp = |name: String| HostMlp::load(bundle, &format!("{prefix}.{name}."), m.activation);
+    fn load(
+        bundle: &OcpBundle,
+        prefix: &str,
+        m: &Moe,
+        norm: &Norm,
+        h: usize,
+    ) -> Result<Self, RuntimeError> {
+        let mlp = |name: String| {
+            HostMlp::load(bundle, &format!("{prefix}.{name}."), m.activation, m.limit)
+        };
+        let read = |name: &str| bundle.dequantize(&format!("{prefix}.{name}.weight"));
         let bias = || bundle.dequantize(&format!("{prefix}.gate.bias"));
+        let latent = m.latent.map(|l| {
+            let norm = HostNorm {
+                factors: read("latent_norm")?,
+                eps: l.eps as f32,
+            };
+            Ok::<_, RuntimeError>(([read("latent_down")?, read("latent_up")?], norm))
+        });
+        let early = || HostNorm::load(bundle, &format!("{prefix}.early_norm.weight"), norm, h);
         Ok(Self {
             settings: m.clone(),
             router: bundle.dequantize(&format!("{prefix}.gate.weight"))?,
@@ -119,28 +240,42 @@ impl HostMoe {
                 .map(|e| mlp(format!("experts.{e}")))
                 .collect::<Result<_, _>>()?,
             shared: m.shared.map(|_| mlp("shared_expert".into())).transpose()?,
+            latent: latent.transpose()?,
+            early_norm: m.early.then(early).transpose()?,
         })
     }
 
-    fn apply(&self, x: &[f32]) -> Vec<f32> {
+    /// `early` is the input of the router and the picked experts, if it is not `x`.
+    fn apply(&self, x: &[f32], early: Option<&[f32]>) -> Vec<f32> {
+        let routed = early.unwrap_or(x);
         let router = &self.settings.router;
-        let scores: Vec<f32> = linear(&self.router, x).into_iter().map(sigmoid).collect();
+        let logits = linear(&self.router, routed);
+        let scores: Vec<f32> = logits.iter().map(|x| sigmoid(*x)).collect();
         let bias = |e: usize| self.bias.as_ref().map_or(0.0, |bias| bias[e]);
+        let compared = if router.bias_logits { &logits } else { &scores };
         let mut order: Vec<usize> = (0..scores.len()).collect();
         // The sort is stable, so the first of equal experts wins.
-        order.sort_by(|&a, &b| (scores[b] + bias(b)).total_cmp(&(scores[a] + bias(a))));
+        order.sort_by(|&a, &b| (compared[b] + bias(b)).total_cmp(&(compared[a] + bias(a))));
         order.truncate(self.settings.picks);
         let sum = if router.normalize {
             order.iter().map(|&e| scores[e]).sum()
         } else {
             1.0
         };
-        let mut y = vec![0.0; x.len()];
+        let input = match &self.latent {
+            Some(([down, _], _)) => linear(down, routed),
+            None => routed.to_vec(),
+        };
+        let mut y = vec![0.0; input.len()];
         for e in order {
             let weight = scores[e] / sum * router.scale as f32;
-            for (y, v) in y.iter_mut().zip(self.experts[e].apply(x)) {
+            for (y, v) in y.iter_mut().zip(self.experts[e].apply(&input)) {
                 *y += weight * v;
             }
+        }
+        if let Some(([_, up], norm)) = &self.latent {
+            norm.apply(&mut y);
+            y = linear(up, &y);
         }
         if let Some(shared) = &self.shared {
             y.iter_mut().zip(shared.apply(x)).for_each(|(y, v)| *y += v);
@@ -227,7 +362,8 @@ impl HostDelta {
         let mut y = vec![0.0; p.values()];
         for (h, matrix) in matrices.chunks_exact_mut(dv * dk).enumerate() {
             let group = h / (p.value_heads / p.key_heads);
-            let decay = (-self.rates[h] * softplus(fades[h] + self.offsets[h])).exp();
+            let fade = -self.rates[h] * softplus(fades[h] + self.offsets[h]);
+            let decay = p.floor.map_or(fade, |floor| fade.max(floor as f32)).exp();
             matrix.iter_mut().for_each(|m| *m *= decay);
             for s in 0..p.steps {
                 let key = unit(&keys[place(group, s, p.key_heads) * dk..][..dk]);
@@ -341,11 +477,51 @@ struct HostBlock {
     norm: HostNorm,
     output_norm: Option<HostNorm>,
     op: HostOp,
+    mix: Option<Mix>,
+    /// Weights of the streams that the block reads before the one in front of it writes.
+    early_read: Option<Vec<f32>>,
     /// Values of the state per pass.
     state: usize,
     /// What the block learns about each pass, and the matrices of its adapter.
     conditions: Vec<Condition>,
     adapter: Option<[Vec<f32>; 2]>,
+}
+
+impl HostBlock {
+    /// Input for the part that does not wait for the block in front of this one.
+    fn early_input(&self, x: &[f32]) -> Option<Vec<f32>> {
+        let HostOp::Moe(m) = &self.op else {
+            return None;
+        };
+        let norm = m.early_norm.as_ref()?;
+        let mut input = read_streams(x, self.early_read.as_deref());
+        norm.apply(&mut input);
+        Some(input)
+    }
+}
+
+/// The sum of all streams in `x` with these weights, or the only one.
+fn read_streams(x: &[f32], weights: Option<&[f32]>) -> Vec<f32> {
+    let Some(weights) = weights else {
+        return x.to_vec();
+    };
+    let h = x.len() / weights.len();
+    let sum = |i: usize| {
+        weights
+            .iter()
+            .enumerate()
+            .map(|(s, w)| w * x[s * h + i])
+            .sum()
+    };
+    (0..h).map(sum).collect()
+}
+
+/// Layers that guess tokens. Their blocks follow those of the model.
+struct HostDraft {
+    embed_norm: HostNorm,
+    state_norm: HostNorm,
+    inputs: Vec<f32>,
+    norm: HostNorm,
 }
 
 /// Layers that run several times.
@@ -364,7 +540,14 @@ pub struct HostBlocks {
     bundle: Arc<OcpBundle>,
     limits: Limits,
     blocks: Vec<HostBlock>,
+    /// Blocks of the model itself, before those of the draft layers.
+    main: usize,
     repeated: Option<HostLoop>,
+    draft: Option<HostDraft>,
+    /// Hidden state of every row of the last step or draft pass, for the draft layers.
+    states: Vec<Vec<f32>>,
+    /// Weights of the streams at the end of the model.
+    final_read: Option<Vec<f32>>,
     final_norm: HostNorm,
     head: Vec<f32>,
     /// Keys and values of [`PAGE_TOKENS`] tokens in all blocks.
@@ -400,8 +583,12 @@ impl HostBlocks {
         let mut page_len = 0;
         let mut start = Vec::new();
         let mut blocks = Vec::new();
-        for (layer, block) in d.sequence(model.dimensions.num_layers) {
-            let prefix = Decoder::prefix(layer, block);
+        let main = d.sequence(model.dimensions.num_layers);
+        let main = main.map(|(l, block)| (Some(l), Decoder::prefix(l, block), block));
+        let draft = d.draft_sequence();
+        let draft = draft.map(|(l, block)| (None, Decoder::draft_prefix(l, block), block));
+        for (layer, prefix, block) in main.chain(draft) {
+            let runs = layer.map_or(1, |layer| d.passes(layer));
             let matrix = |name: &str| bundle.dequantize(&format!("{prefix}.{name}.weight"));
             let norm = |name: &str, norm: &Norm, n: usize| {
                 HostNorm::load(&bundle, &format!("{prefix}.{name}.weight"), norm, n)
@@ -411,21 +598,26 @@ impl HostBlocks {
                 Op::Mamba2(m) => HostMamba::state_len(m),
                 _ => 0,
             };
-            start.push(vec![0.0; state * d.passes(layer)]);
+            start.push(vec![0.0; state * runs]);
             let op = match &block.op {
                 Op::Attention(a) => {
                     let place = page_len;
                     let caches = match &d.loops {
                         Some(l) if l.share_keys => 1,
-                        _ => d.passes(layer),
+                        _ => runs,
                     };
-                    page_len += caches * PAGE_TOKENS * 2 * a.kv_heads * a.head_dim;
+                    let own = 2 * a.kv_heads * a.head_dim + a.index.map_or(0, |i| i.dim);
+                    page_len += caches * PAGE_TOKENS * own;
                     let norms = a.head_norm.as_ref().map(|n| {
                         let q = norm("q_norm", n, a.head_dim)?;
                         Ok::<_, RuntimeError>([q, norm("k_norm", n, a.head_dim)?])
                     });
                     HostOp::Attention(HostAttention {
                         settings: a.clone(),
+                        index: a
+                            .index
+                            .map(|i| HostIndex::load(&bundle, &prefix, &i))
+                            .transpose()?,
                         norms: norms.transpose()?,
                         queries: matrix("q_proj")?,
                         keys: matrix("k_proj")?,
@@ -438,25 +630,36 @@ impl HostBlocks {
                 Op::DeltaProduct(p) => HostOp::Delta(HostDelta::load(&bundle, &prefix, p)?),
                 Op::Mamba2(m) => HostOp::Mamba2(HostMamba::load(&bundle, &prefix, m)?),
                 Op::Mlp(m) => {
-                    let mlp = HostMlp::load(&bundle, &format!("{prefix}."), m.activation);
-                    HostOp::Mlp(mlp?)
+                    let prefix = format!("{prefix}.");
+                    HostOp::Mlp(HostMlp::load(&bundle, &prefix, m.activation, m.limit)?)
                 }
-                Op::Moe(m) => HostOp::Moe(HostMoe::load(&bundle, &prefix, m)?),
+                Op::Moe(m) => HostOp::Moe(HostMoe::load(&bundle, &prefix, m, &block.norm, h)?),
             };
             let output_norm = block.output_norm.as_ref();
+            // The draft layers have a single stream.
+            let streams = d.streams.filter(|_| layer.is_some());
             blocks.push(HostBlock {
                 norm: norm("input_norm", &block.norm, h)?,
                 output_norm: output_norm.map(|n| norm("output_norm", n, h)).transpose()?,
                 op,
+                mix: streams
+                    .map(|s| Mix::load(&bundle, &prefix, &s))
+                    .transpose()?,
+                early_read: match (&block.op, streams) {
+                    (Op::Moe(m), Some(_)) if m.early => {
+                        Some(Mix::weights(&bundle, &format!("{prefix}.early_read_mix"))?)
+                    }
+                    _ => None,
+                },
                 state,
-                conditions: match (&passes, &d.loops) {
-                    (Some(passes), Some(l)) => passes.conditions(&bundle, l, layer)?,
+                conditions: match (&passes, &d.loops, layer) {
+                    (Some(passes), Some(l), Some(layer)) => passes.conditions(&bundle, l, layer)?,
                     _ => Vec::new(),
                 },
                 adapter: None,
             });
             let last = blocks.last_mut().expect("just added");
-            if !last.conditions.is_empty() {
+            if let Some(layer) = layer.filter(|_| !last.conditions.is_empty()) {
                 let matrix = |name: &str| {
                     let name = format!("model.layers.{layer}.condition.{name}.weight");
                     bundle.dequantize(&name)
@@ -479,6 +682,17 @@ impl HostBlocks {
         });
         let repeated = repeated.transpose()?;
         let final_norm = HostNorm::load(&bundle, "model.norm.weight", &d.output.norm, h)?;
+        let final_read = d.streams.map(|_| Mix::weights(&bundle, "model.read_mix"));
+        let draft = d.draft.as_ref().map(|draft| {
+            let name = |name: &str| format!("{}.{name}.weight", Decoder::DRAFT);
+            let norm = |part: &str| HostNorm::load(&bundle, &name(part), &draft.norm, h);
+            Ok::<_, RuntimeError>(HostDraft {
+                embed_norm: norm("embed_norm")?,
+                state_norm: norm("state_norm")?,
+                inputs: bundle.dequantize(&name("in_proj"))?,
+                norm: norm("norm")?,
+            })
+        });
         let head = if model.dimensions.tie_word_embeddings {
             "model.embed_tokens.weight"
         } else {
@@ -503,8 +717,12 @@ impl HostBlocks {
             pages: HashMap::new(),
             watched: Vec::new(),
             page_len,
+            main: d.sequence(model.dimensions.num_layers).count(),
             blocks,
             repeated,
+            draft: draft.transpose()?,
+            states: Vec::new(),
+            final_read: final_read.transpose()?,
             final_norm,
             model,
             bundle,
@@ -531,7 +749,11 @@ impl HostBlocks {
         let shared =
             decoder(&self.model).is_ok_and(|d| d.loops.as_ref().is_some_and(|l| l.share_keys));
         let cache = if shared { 0 } else { pass };
-        let place = w.place + cache * PAGE_TOKENS * 2 * a.kv_heads * d;
+        // What a token leaves for later ones: keys, values, and its key in the index.
+        let key = w.index.as_ref().map_or(Vec::new(), |index| index.key(x));
+        let n = 2 * a.kv_heads * d;
+        let len = n + key.len();
+        let place = w.place + cache * PAGE_TOKENS * len;
         let mut q = linear(&w.queries, x);
         let mut k = linear(&w.keys, x);
         let v = linear(&w.values, x);
@@ -550,15 +772,26 @@ impl HostBlocks {
                 }
             }
         }
-        let n = 2 * k.len();
-        let own = self.cached(slot, pos, place, n);
+        let own = self.cached(slot, pos, place, len);
         own[..n / 2].copy_from_slice(&k);
-        own[n / 2..].copy_from_slice(&v);
+        own[n / 2..n].copy_from_slice(&v);
+        own[n..].copy_from_slice(&key);
 
         let first = a.window.map_or(0, |w| (pos + 1).saturating_sub(w));
-        let seen: Vec<Vec<f32>> = (first..=pos)
-            .map(|t| self.cached(slot, t, place, n).to_vec())
+        let mut seen: Vec<Vec<f32>> = (first..=pos)
+            .map(|t| self.cached(slot, t, place, len).to_vec())
             .collect();
+        let HostOp::Attention(w) = &self.blocks[at].op else {
+            unreachable!("the caller matched the block");
+        };
+        if let Some(index) = w.index.as_ref().filter(|i| seen.len() > i.settings.picks) {
+            let keys: Vec<&[f32]> = seen.iter().map(|t| &t[n..]).collect();
+            let picks = index.pick(x, &keys);
+            seen = picks
+                .into_iter()
+                .map(|t| std::mem::take(&mut seen[t]))
+                .collect();
+        }
         let root = (d as f32).sqrt();
         let mut y = vec![0.0; q.len()];
         for (h, (q, y)) in q.chunks_exact(d).zip(y.chunks_exact_mut(d)).enumerate() {
@@ -578,13 +811,10 @@ impl HostBlocks {
         if let Some(gates) = gates {
             y.iter_mut().zip(gates).for_each(|(y, g)| *y *= sigmoid(g));
         }
-        let HostOp::Attention(w) = &self.blocks[at].op else {
-            unreachable!("the caller matched the block");
-        };
         linear(&w.out, &y)
     }
 
-    /// Run some blocks on the stream `x`. `pass` counts the passes of a loop that they are in.
+    /// Run some blocks on the streams `x`. `pass` counts the passes of a loop that they are in.
     fn run(
         &mut self,
         blocks: std::ops::Range<usize>,
@@ -593,9 +823,14 @@ impl HostBlocks {
         pos: usize,
         x: &mut [f32],
     ) {
-        for at in blocks {
+        let mut early = None;
+        for at in blocks.clone() {
             let block = &self.blocks[at];
-            let mut input = x.to_vec();
+            // Without a block in front, there is nothing that could have been written.
+            let own_early = early.take().or_else(|| block.early_input(x));
+            let next = Some(at + 1).filter(|next| blocks.contains(next));
+            early = next.and_then(|next| self.blocks[next].early_input(x));
+            let mut input = read_streams(x, block.mix.as_ref().map(|m| &m.read[..]));
             block.norm.apply(&mut input);
             if let (Some(c), Some([down, up])) = (block.conditions.get(pass), &block.adapter) {
                 let changes = c.scale.iter().zip(&c.shift);
@@ -617,7 +852,7 @@ impl HostBlocks {
                 HostOp::Delta(d) => d.apply(state, &input),
                 HostOp::Mamba2(m) => m.apply(state, &input),
                 HostOp::Mlp(m) => m.apply(&input),
-                HostOp::Moe(m) => m.apply(&input),
+                HostOp::Moe(m) => m.apply(&input, own_early.as_deref()),
             };
             let block = &self.blocks[at];
             if let Some(norm) = &block.output_norm {
@@ -626,7 +861,17 @@ impl HostBlocks {
             if let Some(c) = block.conditions.get(pass) {
                 y.iter_mut().zip(&c.gate).for_each(|(y, gate)| *y *= gate);
             }
-            x.iter_mut().zip(y).for_each(|(x, y)| *x += y);
+            match &block.mix {
+                Some(m) => {
+                    for (s, x) in x.chunks_exact_mut(y.len()).enumerate() {
+                        let (keep, write) = (m.keep[s], m.write[s]);
+                        x.iter_mut()
+                            .zip(&y)
+                            .for_each(|(x, y)| *x = *x * keep + y * write);
+                    }
+                }
+                None => x.iter_mut().zip(y).for_each(|(x, y)| *x += y),
+            }
             // Of a loop, the last pass is shown.
             for (_, row) in self.watched.iter_mut().filter(|(block, _)| *block == at) {
                 if pass == 0 {
@@ -639,8 +884,10 @@ impl HostBlocks {
 
     /// Advance `slot` by one token and return its logits.
     fn forward(&mut self, slot: usize, pos: usize, token: u32) -> Result<Vec<f32>, RuntimeError> {
-        let mut x = embedding(&self.bundle, decoder(&self.model)?, token)?;
-        let all = self.blocks.len();
+        let d = decoder(&self.model)?;
+        // All streams start the same.
+        let mut x = embedding(&self.bundle, d, token)?.repeat(d.streams.map_or(1, |s| s.count));
+        let all = self.main;
         if let Some(repeated) = self.repeated.take() {
             let inner = repeated.blocks.clone();
             self.run(0..inner.start, 0, slot, pos, &mut x);
@@ -669,10 +916,40 @@ impl HostBlocks {
         } else {
             self.run(0..all, 0, slot, pos, &mut x);
         }
+        let mut x = read_streams(&x, self.final_read.as_deref());
         self.final_norm.apply(&mut x);
-        let mut logits = linear(&self.head, &x);
+        let logits = self.logits(&x)?;
+        if self.draft.is_some() {
+            self.states.push(x);
+        }
+        Ok(logits)
+    }
+
+    fn logits(&self, x: &[f32]) -> Result<Vec<f32>, RuntimeError> {
+        let mut logits = linear(&self.head, x);
         finish_logits(&decoder(&self.model)?.output, &mut logits);
         Ok(logits)
+    }
+
+    /// Continue `state` with the token that follows, at the position of the state.
+    fn guess(
+        &mut self,
+        slot: usize,
+        pos: usize,
+        token: u32,
+        state: &[f32],
+    ) -> Result<Vec<f32>, RuntimeError> {
+        let draft = self.draft.take().expect("the caller checked for it");
+        let mut input = embedding(&self.bundle, decoder(&self.model)?, token)?;
+        draft.embed_norm.apply(&mut input);
+        let mut state = state.to_vec();
+        draft.state_norm.apply(&mut state);
+        input.extend(state);
+        let mut x = linear(&draft.inputs, &input);
+        self.run(self.main..self.blocks.len(), 0, slot, pos, &mut x);
+        draft.norm.apply(&mut x);
+        self.draft = Some(draft);
+        Ok(x)
     }
 }
 
@@ -724,6 +1001,7 @@ impl Executor for HostBlocks {
 
     fn step(&mut self, segments: &[Segment<'_>]) -> Result<Vec<Output>, RuntimeError> {
         self.limits.check(segments)?;
+        self.states.clear();
         self.watched.iter_mut().for_each(|(_, rows)| rows.clear());
         let mut outputs = Vec::new();
         for s in segments {
@@ -749,5 +1027,37 @@ impl Executor for HostBlocks {
             }
         }
         Ok(outputs)
+    }
+    fn draft_pass(
+        &mut self,
+        segments: &[DraftSegment<'_>],
+    ) -> Result<Vec<Prediction>, RuntimeError> {
+        let fail = |why: &str| Err(RuntimeError::Model(why.into()));
+        if self.draft.is_none() {
+            return fail("the model has no draft layers");
+        }
+        let states = std::mem::take(&mut self.states);
+        let mut predictions = Vec::new();
+        for s in segments {
+            for (i, &token) in s.tokens.iter().enumerate() {
+                let Some(state) = states.get(s.source + i) else {
+                    return fail("a draft pass continues rows that do not exist");
+                };
+                let state = self.guess(s.slot, s.pos + i, token, state)?;
+                if i + 1 == s.tokens.len() && s.wanted != Wanted::Nothing {
+                    let mut logits = self.logits(&state)?;
+                    logits.truncate(DRAFT_VOCAB);
+                    predictions.push(if s.wanted == Wanted::Best {
+                        let best = top1_argmax(&logits);
+                        softmax_inplace(&mut logits);
+                        Prediction::Best(best as u32, logits[best])
+                    } else {
+                        Prediction::Logits(logits)
+                    });
+                }
+                self.states.push(state);
+            }
+        }
+        Ok(predictions)
     }
 }

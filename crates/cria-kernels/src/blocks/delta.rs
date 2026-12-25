@@ -93,6 +93,7 @@ fn delta_rows(
     stride: u32,
     matrices: u32,
     windows: u32,
+    most: f32,
     #[comptime] keys: usize,
     #[comptime] dv: usize,
     #[comptime] steps: usize,
@@ -198,7 +199,8 @@ fn delta_rows(
         }
         sync_cube();
 
-        let decay = exp_neg_cube(rate * softplus_cube(fade + shift));
+        let fading = rate * softplus_cube(fade + shift);
+        let decay = exp_neg_cube(select(fading < most, fading, most));
         #[unroll]
         for i in 0..per * parts {
             matrix[i] *= decay;
@@ -264,7 +266,7 @@ fn delta_rows(
 }
 
 /// Sizes of a Gated DeltaProduct block.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DeltaShape {
     pub key_heads: usize,
     pub value_heads: usize,
@@ -276,6 +278,8 @@ pub struct DeltaShape {
     pub taps: usize,
     /// Whether all pairs of a head are next to each other, instead of all heads of a pair.
     pub heads_first: bool,
+    /// The matrices never fade by more than `exp(-most_fading)` for a token.
+    pub most_fading: Option<f32>,
 }
 
 impl DeltaShape {
@@ -359,6 +363,8 @@ pub fn delta_product(
             place.stride as u32,
             place.matrices as u32,
             place.windows as u32,
+            // Beyond this, nothing is left in single precision.
+            d.most_fading.unwrap_or(80.0),
             d.key_dim,
             d.value_dim,
             d.steps,

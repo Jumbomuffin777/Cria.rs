@@ -7,10 +7,13 @@
 pub mod activate;
 pub mod attention;
 pub mod delta;
+pub mod draft;
 pub mod experts;
 pub mod gate;
+pub mod index;
 pub mod loops;
 pub mod mamba;
+pub mod norm;
 pub mod product;
 pub mod stream;
 mod window;

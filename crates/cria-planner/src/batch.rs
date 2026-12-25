@@ -87,7 +87,7 @@ fn attention_layers(model: &ModelRecipe, draft_layer: bool) -> usize {
 /// Bytes of one slot's sequence state, which is also the size of a snapshot.
 pub fn slot_state_bytes(model: &ModelRecipe, drafts: usize, draft_layer: bool) -> u64 {
     if let Some(d) = &model.decoder {
-        return crate::blocks::state_bytes(model, d, drafts);
+        return crate::blocks::state_bytes(model, d, drafts, draft_layer);
     }
     let q = model.qwen4.as_ref().expect("Qwen4 model");
     let lin = model.linear_attention.as_ref().expect("validated");

@@ -5,7 +5,7 @@
 
 use crate::{
     OcpError, ShardEntry, SourceDtype, SourceTensorInfo, TensorEntry, TensorSource, e2m1_to_f32,
-    e4m3_to_f32, e5m2_to_f32, ue8m0_to_f32,
+    e4m3_to_f32, e5m2_to_f32, f32_to_e4m3_rne, ue8m0_to_f32,
 };
 use cria_recipes::arch::{self, ScalePart, Source};
 use cria_recipes::{ModelRecipe, QuantFormat, QuantRecipe};
@@ -17,6 +17,9 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+
+/// Values that share a scale in MXFP8.
+const MXFP8_BLOCK: usize = 32;
 
 /// Bytes of a tensor inside a shard.
 #[derive(Debug, Clone)]
@@ -68,6 +71,9 @@ enum Codes {
     Plain,
     /// FP8 codes with one factor per tile of 128 × 128 values, or a single factor.
     Tiles(Region),
+    /// Full values of a model that was trained to run with MXFP8, and the scale of every block. The
+    /// model has the values that rounding leaves.
+    Rounded(Region),
     /// The planes of a block format, as a bundle holds them. NVFP4 has a factor for the whole tensor.
     Blocks {
         format: QuantFormat,
@@ -130,6 +136,25 @@ fn decode(dtype: Dtype, raw: &[u8]) -> Result<Vec<f32>, OcpError> {
     })
 }
 
+/// MXFP8 codes of whole blocks of `values`, and their scales as exponents.
+fn round(name: &str, values: &[f32], scales: &[f32]) -> Result<(Vec<u8>, Vec<u8>), OcpError> {
+    let mut codes = Vec::with_capacity(values.len());
+    let mut exponents = Vec::with_capacity(scales.len());
+    for (block, &scale) in values.chunks_exact(MXFP8_BLOCK).zip(scales) {
+        // Positive, normal, and with an empty mantissa
+        let bits = scale.to_bits();
+        if bits & 0x807F_FFFF != 0 || !(1..=254).contains(&(bits >> 23)) {
+            return Err(OcpError::Safetensors(format!(
+                "{name} has a scale that is not a power of two"
+            )));
+        }
+        exponents.push((bits >> 23) as u8);
+        let code = |v: &f32| f32_to_e4m3_rne((v / scale).clamp(-448.0, 448.0));
+        codes.extend(block.iter().map(code));
+    }
+    Ok((codes, exponents))
+}
+
 impl Codes {
     /// Recognize the storage of a weight by the types and shapes of its scales. Also returns the
     /// shape in values.
@@ -142,6 +167,16 @@ impl Codes {
                     block: None,
                     tensor: None,
                 } => Ok((Self::Plain, shape)),
+                Scales {
+                    block: Some(scales),
+                    tensor: None,
+                } if scales.dtype == Dtype::F32
+                    && shape.len() == 2
+                    && shape[1].is_multiple_of(MXFP8_BLOCK)
+                    && scales.shape == [shape[0], shape[1] / MXFP8_BLOCK] =>
+                {
+                    Ok((Self::Rounded(scales), shape))
+                }
                 _ => Err(unknown()),
             },
             Dtype::F8_E4M3 | Dtype::F8_E5M2 => {
@@ -369,6 +404,12 @@ impl SafetensorsSource {
         let (codes, shape) = Codes::of(&name, &region, scales)?;
         let (dtype, scale_bytes) = match (&codes, region.dtype) {
             (Codes::Blocks { scales, .. }, _) => (SourceDtype::F4E2m1, scales.len),
+            (Codes::Rounded(scales), Dtype::BF16) => (SourceDtype::Bf16, scales.len),
+            (Codes::Rounded(_), other) => {
+                return Err(OcpError::Safetensors(format!(
+                    "unsupported dtype {other:?} for {name}, which has scales"
+                )));
+            }
             (_, Dtype::F32) => (SourceDtype::F32, 0),
             (_, Dtype::BF16) => (SourceDtype::Bf16, 0),
             (_, Dtype::F16) => (SourceDtype::F16, 0),
@@ -436,7 +477,11 @@ impl SafetensorsSource {
         });
         let tensors = self.tensors.iter().map(|t| {
             let entry = self.entry(&t.name)?;
-            let format = self.stored_format(&t.name).ok_or_else(|| {
+            let format = match entry.codes {
+                Codes::Rounded(_) => None,
+                _ => self.stored_format(&t.name),
+            };
+            let format = format.ok_or_else(|| {
                 OcpError::Safetensors(format!(
                     "{} has a format that must be converted first, so pack this checkpoint",
                     t.name
@@ -548,6 +593,7 @@ impl TensorSource for SafetensorsSource {
         let entry = self.index.get(name)?;
         match (&entry.codes, entry.region.dtype) {
             (Codes::Blocks { format, .. }, _) => Some(*format),
+            (Codes::Rounded(_), _) => Some(QuantFormat::Mxfp8E4m3),
             (Codes::Tiles(factors), Dtype::F8_E4M3) if factors.is_one_float() => {
                 Some(QuantFormat::Fp8E4m3)
             }
@@ -583,6 +629,16 @@ impl TensorSource for SafetensorsSource {
             let scales = scales.read(&self.paths, start / block, len / block)?;
             return Ok((codes, scales));
         }
+        if let Codes::Rounded(scales) = &entry.codes {
+            if !start.is_multiple_of(MXFP8_BLOCK) || !len.is_multiple_of(MXFP8_BLOCK) {
+                return Err(OcpError::InvalidShape(format!("partial blocks of {name}")));
+            }
+            let r = &entry.region;
+            let values = decode(r.dtype, &r.read(&self.paths, start, len)?)?;
+            let (first, count) = (start / MXFP8_BLOCK, len / MXFP8_BLOCK);
+            let scales = decode(scales.dtype, &scales.read(&self.paths, first, count)?)?;
+            return round(name, &values, &scales);
+        }
         Ok((entry.region.read(&self.paths, start, len)?, Vec::new()))
     }
     fn read_range(&self, name: &str, start: usize, len: usize) -> Result<Vec<f32>, OcpError> {
@@ -590,6 +646,16 @@ impl TensorSource for SafetensorsSource {
         let r = &entry.region;
         match &entry.codes {
             Codes::Plain => decode(r.dtype, &r.read(&self.paths, start, len)?),
+            Codes::Rounded(_) => {
+                let first = start / MXFP8_BLOCK * MXFP8_BLOCK;
+                let end = (start + len).next_multiple_of(MXFP8_BLOCK);
+                let (codes, scales) = self.read_stored(name, first, end - first)?;
+                let value = |i: usize| {
+                    let i = i - first;
+                    e4m3_to_f32(codes[i]) * ue8m0_to_f32(scales[i / MXFP8_BLOCK])
+                };
+                Ok((start..start + len).map(value).collect())
+            }
             Codes::Tiles(_) => {
                 let mut out = decode(r.dtype, &r.read(&self.paths, start, len)?)?;
                 let factors = self.factors(entry)?;

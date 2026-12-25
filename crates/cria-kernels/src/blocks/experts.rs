@@ -39,7 +39,8 @@ impl StackFormat {
     }
 }
 
-/// The router's choice for one row: experts with the best `sigmoid(x) + bias`, best first.
+/// The router's choice for one row, best first: experts with the best `sigmoid(x) + bias`, or with
+/// `early`, the best `x + bias`.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn choose_rows(
@@ -52,6 +53,7 @@ fn choose_rows(
     #[comptime] n: usize,
     #[comptime] k: usize,
     #[comptime] biased: bool,
+    #[comptime] early: bool,
     #[comptime] normalize: bool,
 ) {
     let row = CUBE_POS_X;
@@ -63,7 +65,12 @@ fn choose_rows(
     let line = row * n as u32;
     let mut id = UNIT_POS;
     while id < n as u32 {
-        let score = 1.0f32 / (1.0f32 + exp_neg_cube(logits[(line + id) as usize]));
+        let raw = logits[(line + id) as usize];
+        let score = if early {
+            raw
+        } else {
+            1.0f32 / (1.0f32 + exp_neg_cube(raw))
+        };
         keys[id as usize] = if biased {
             score + bias[id as usize]
         } else {
@@ -147,6 +154,7 @@ fn hidden_tiles(
     out: &mut [f32],
     inner: u32,
     h: u32,
+    limit: f32,
     #[comptime] k: usize,
     #[comptime] tile: usize,
     #[comptime] run: usize,
@@ -238,7 +246,7 @@ fn hidden_tiles(
                 }
                 if UNIT_POS_X == 0u32 {
                     let to = picks[i] * inner + first + r as u32;
-                    out[to as usize] = activated(gate_sum, up_sum, kind);
+                    out[to as usize] = activated(gate_sum, up_sum, limit, kind);
                 }
             }
         }
@@ -387,6 +395,8 @@ pub struct Choice {
     pub experts: usize,
     pub picks: usize,
     pub bias: Option<Handle>,
+    /// Add the bias to the router's outputs, and not to their sigmoid.
+    pub bias_logits: bool,
     pub normalize: bool,
     pub scale: f32,
 }
@@ -417,6 +427,7 @@ pub fn choose(
             n,
             k,
             r.bias.is_some(),
+            r.bias_logits,
             r.normalize,
         );
     }
@@ -494,6 +505,7 @@ pub fn run_experts(
             arg(&b.act, picks * inner),
             inner as u32,
             h as u32,
+            e.activation.limit(),
             k,
             tile,
             g.run,

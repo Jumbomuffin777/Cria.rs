@@ -169,6 +169,30 @@ impl Linear {
         Ok(Self { parts, m })
     }
 
+    /// Only the first `rows` rows of a matrix with more of them, sharing its memory. Four-bit matrices
+    /// are always used whole.
+    pub(super) fn first_rows(&self, rows: usize) -> Option<Self> {
+        let [(Weights::Wide(w), _)] = &self.parts[..] else {
+            return None;
+        };
+        let first = |data: &Handle, per_row: usize| {
+            let rest = data.size_in_used() - (rows * per_row) as u64;
+            data.clone().offset_end(rest)
+        };
+        (w.m > rows).then(|| Self {
+            parts: vec![(
+                Weights::Wide(Matrix {
+                    data: first(&w.data, if w.scales.is_some() { w.k } else { 2 * w.k }),
+                    scales: w.scales.as_ref().map(|s| first(s, w.k / 32)),
+                    m: rows,
+                    k: w.k,
+                }),
+                0,
+            )],
+            m: rows,
+        })
+    }
+
     /// Write `[rows, m]` outputs.
     pub(super) fn run(&self, client: &Client, x: &Handle, out: &Handle, rows: &RowCount) {
         for (weights, offset) in &self.parts {

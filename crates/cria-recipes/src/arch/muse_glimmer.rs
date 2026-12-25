@@ -86,6 +86,7 @@ impl ModelArchitecture for MuseGlimmer {
         let mlp = Mlp {
             hidden: c.intermediate_size,
             activation: Activation::Swiglu,
+            limit: None,
         };
         blocks.insert("mlp".to_string(), block(Op::Mlp(mlp)));
         let mut names = Vec::new();
@@ -110,6 +111,7 @@ impl ModelArchitecture for MuseGlimmer {
                 head_norm: Some(plain),
                 query_scale: c.qk_scale_factor,
                 gate: true,
+                index: None,
             };
             let new = block(Op::Attention(attention));
             let known = blocks.insert(name.to_string(), new.clone());
@@ -123,6 +125,7 @@ impl ModelArchitecture for MuseGlimmer {
             layers: names,
             blocks,
             input_norm: Some(plain),
+            streams: None,
             loops: None,
             output: Output {
                 norm: Norm {
@@ -132,6 +135,7 @@ impl ModelArchitecture for MuseGlimmer {
                 scale: c.output_multiplier,
                 cap: Some(c.final_logit_softcapping),
             },
+            draft: None,
         };
         let meta = ModelMeta {
             id: format!("muse-glimmer-{layers}x{}", c.hidden_size),

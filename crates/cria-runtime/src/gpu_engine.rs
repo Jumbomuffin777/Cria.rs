@@ -23,7 +23,6 @@ use crate::math::{
 use crate::paged_kv::{PageId, PagedKvPool, paged_qsa_attention_step};
 use crate::state::{DeltaNetLayerState, LayerState, Qwen4State};
 pub use batch::*;
-pub use draft::{DraftSegment, Prediction, Wanted};
 use cria_kernels::{
     MmapPleTable, PinnedHostRingCollective, PleLookupOp, launch_gemv_bf16, launch_gemv_mxfp4,
     launch_gemv_mxfp8,
@@ -33,6 +32,8 @@ use cria_recipes::{AttentionKind, LayerKind, ModelRecipe, QuantFormat, ResidualK
 use cubecl::prelude::*;
 use cubecl::server::Handle;
 use cubecl_environment::stream::StreamId;
+pub(crate) use draft::DRAFT_VOCAB;
+pub use draft::{DraftSegment, Prediction, Wanted};
 use half::bf16;
 use hybrid::{HybridState, Hyper};
 use std::ops::Range;
@@ -1138,47 +1139,48 @@ impl GpuEngine {
             state.pos += 1;
             return Ok(logits);
         }
-        let logits = self.forward_inner(
-            token_id,
-            &state.recent_tokens,
-            &mut |layer, call| match call {
-                MixerCall::DeltaNet {
-                    lin,
-                    qkv,
-                    z,
-                    a,
-                    b,
-                    conv_w,
-                    norm_w,
-                    eps,
-                } => {
-                    let LayerState::DeltaNet(ref mut ls) = state.layers[layer] else {
-                        return Err(RuntimeError::Model("layer state mismatch".into()));
-                    };
-                    Ok(gated_deltanet_step(
-                        lin, qkv, z, a, b, conv_w, norm_w, eps, ls,
-                    ))
-                }
-                MixerCall::Qsa {
-                    attn,
-                    q,
-                    k,
-                    v,
-                    q_norm_w,
-                    k_norm_w,
-                    indexer_q,
-                    indexer_k,
-                    eps,
-                } => {
-                    let LayerState::Qsa(ref mut ls) = state.layers[layer] else {
-                        return Err(RuntimeError::Model("layer state mismatch".into()));
-                    };
-                    Ok(qsa_attention_step(
-                        attn, q, k, v, q_norm_w, k_norm_w, indexer_q, indexer_k, eps, ls,
-                    ))
-                }
-            },
-        )?;
+        let logits =
+            self.forward_inner(
+                token_id,
+                &state.recent_tokens,
+                &mut |layer, call| match call {
+                    MixerCall::DeltaNet {
+                        lin,
+                        qkv,
+                        z,
+                        a,
+                        b,
+                        conv_w,
+                        norm_w,
+                        eps,
+                    } => {
+                        let LayerState::DeltaNet(ref mut ls) = state.layers[layer] else {
+                            return Err(RuntimeError::Model("layer state mismatch".into()));
+                        };
+                        Ok(gated_deltanet_step(
+                            lin, qkv, z, a, b, conv_w, norm_w, eps, ls,
+                        ))
+                    }
+                    MixerCall::Qsa {
+                        attn,
+                        q,
+                        k,
+                        v,
+                        q_norm_w,
+                        k_norm_w,
+                        indexer_q,
+                        indexer_k,
+                        eps,
+                    } => {
+                        let LayerState::Qsa(ref mut ls) = state.layers[layer] else {
+                            return Err(RuntimeError::Model("layer state mismatch".into()));
+                        };
+                        Ok(qsa_attention_step(
+                            attn, q, k, v, q_norm_w, k_norm_w, indexer_q, indexer_k, eps, ls,
+                        ))
+                    }
+                },
+            )?;
         state.pos += 1;
         Ok(logits)
     }
@@ -1223,11 +1225,20 @@ impl GpuEngine {
                 None,
             );
         }
-        self.forward_inner(
-            token_id,
-            recent_tokens,
-            &mut |layer, call| match call {
-                MixerCall::DeltaNet {
+        self.forward_inner(token_id, recent_tokens, &mut |layer, call| match call {
+            MixerCall::DeltaNet {
+                lin,
+                qkv,
+                z,
+                a,
+                b,
+                conv_w,
+                norm_w,
+                eps,
+            } => {
+                let dn_idx = self.layer_deltanet_idx[layer]
+                    .ok_or_else(|| RuntimeError::Model("deltanet layer index mismatch".into()))?;
+                Ok(gated_deltanet_step(
                     lin,
                     qkv,
                     z,
@@ -1236,23 +1247,23 @@ impl GpuEngine {
                     conv_w,
                     norm_w,
                     eps,
-                } => {
-                    let dn_idx = self.layer_deltanet_idx[layer].ok_or_else(|| {
-                        RuntimeError::Model("deltanet layer index mismatch".into())
-                    })?;
-                    Ok(gated_deltanet_step(
-                        lin,
-                        qkv,
-                        z,
-                        a,
-                        b,
-                        conv_w,
-                        norm_w,
-                        eps,
-                        &mut deltanet_states[dn_idx],
-                    ))
-                }
-                MixerCall::Qsa {
+                    &mut deltanet_states[dn_idx],
+                ))
+            }
+            MixerCall::Qsa {
+                attn,
+                q,
+                k,
+                v,
+                q_norm_w,
+                k_norm_w,
+                indexer_q,
+                indexer_k,
+                eps,
+            } => {
+                let attn_idx = self.layer_attn_idx[layer]
+                    .ok_or_else(|| RuntimeError::Model("attention layer index mismatch".into()))?;
+                paged_qsa_attention_step(
                     attn,
                     q,
                     k,
@@ -1262,27 +1273,12 @@ impl GpuEngine {
                     indexer_q,
                     indexer_k,
                     eps,
-                } => {
-                    let attn_idx = self.layer_attn_idx[layer].ok_or_else(|| {
-                        RuntimeError::Model("attention layer index mismatch".into())
-                    })?;
-                    paged_qsa_attention_step(
-                        attn,
-                        q,
-                        k,
-                        v,
-                        q_norm_w,
-                        k_norm_w,
-                        indexer_q,
-                        indexer_k,
-                        eps,
-                        kv_pool,
-                        &mut paged_kv_layers[attn_idx],
-                        pos,
-                    )
-                }
-            },
-        )
+                    kv_pool,
+                    &mut paged_kv_layers[attn_idx],
+                    pos,
+                )
+            }
+        })
     }
 
     fn forward_inner(

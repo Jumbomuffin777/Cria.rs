@@ -12,10 +12,10 @@ pub use device::BlockEngine;
 pub use host::HostBlocks;
 
 use crate::RuntimeError;
-use crate::math::{silu, softplus};
+use crate::math::{sigmoid, silu, softplus};
 use crate::qwen4::linear;
 use cria_ocp::OcpBundle;
-use cria_recipes::{Decoder, DeltaProduct, Loops, ModelRecipe, Norm, Output, StepOrder};
+use cria_recipes::{Decoder, DeltaProduct, Loops, ModelRecipe, Norm, Output, StepOrder, Streams};
 
 fn decoder(model: &ModelRecipe) -> Result<&Decoder, RuntimeError> {
     let decoder = model.decoder.as_ref();
@@ -49,15 +49,53 @@ fn norm_factors(
     Ok(factors)
 }
 
-/// What the first block reads for a token.
+/// Bring `x` to length one per channel, and weight its channels.
+fn normalize(x: &mut [f32], factors: Option<&[f32]>, eps: f32) {
+    let mean = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
+    let gain = 1.0 / (mean + eps).sqrt();
+    match factors {
+        Some(factors) => x.iter_mut().zip(factors).for_each(|(v, f)| *v *= gain * f),
+        None => x.iter_mut().for_each(|v| *v *= gain),
+    }
+}
+
+/// The embedding of a token, as the first block or a draft layer reads it.
 fn embedding(bundle: &OcpBundle, d: &Decoder, token: u32) -> Result<Vec<f32>, RuntimeError> {
     let mut x = bundle.row("model.embed_tokens.weight", token as usize)?;
     if let Some(norm) = &d.input_norm {
-        let mean = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
-        let gain = 1.0 / (mean + norm.eps as f32).sqrt();
-        x.iter_mut().for_each(|v| *v *= gain);
+        normalize(&mut x, None, norm.eps as f32);
     }
     Ok(x)
+}
+
+/// How a block mixes several residual streams: a factor for each of them.
+struct Mix {
+    /// Weights of the sum that the block reads.
+    read: Vec<f32>,
+    /// Weights with which its output is added.
+    write: Vec<f32>,
+    /// What stays of a stream when the block writes to it.
+    keep: Vec<f32>,
+}
+
+impl Mix {
+    fn load(bundle: &OcpBundle, prefix: &str, s: &Streams) -> Result<Self, RuntimeError> {
+        let logits = |name: &str| bundle.dequantize(&format!("{prefix}.{name}"));
+        let keep = |x: f32| 1.0 - s.max_forget as f32 * sigmoid(-x);
+        Ok(Self {
+            read: Self::weights(bundle, &format!("{prefix}.read_mix"))?,
+            write: logits("write_mix")?
+                .into_iter()
+                .map(|x| 2.0 * sigmoid(x))
+                .collect(),
+            keep: logits("keep_mix")?.into_iter().map(keep).collect(),
+        })
+    }
+
+    /// Weights of a sum of streams that is only read.
+    fn weights(bundle: &OcpBundle, name: &str) -> Result<Vec<f32>, RuntimeError> {
+        Ok(bundle.dequantize(name)?.into_iter().map(sigmoid).collect())
+    }
 }
 
 /// Vectors by which a block learns which pass of a loop it is in.
