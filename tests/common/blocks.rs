@@ -1,10 +1,92 @@
-//! Drives an executor over one sequence and compares logits.
+//! Small models of every family that runs on the block engine, and what the tests do with them.
 
 #![allow(dead_code)]
 
-use cria_runtime::{Executor, Limits, Output, Outputs, PAGE_TOKENS, PageId, Segment};
+#[path = "checkpoint.rs"]
+pub mod checkpoint;
+#[path = "muse_glimmer.rs"]
+pub mod muse_glimmer;
+#[path = "nemotron_h.rs"]
+pub mod nemotron_h;
+
+use cria_ocp::{OcpBundle, PackOptions, open_source_of, pack_bundle};
+use cria_recipes::QuantRecipe;
+use cria_runtime::{
+    Executor, Limits, NgramLookupDrafter, Output, Outputs, PAGE_TOKENS, PageId, Segment,
+    SlotConfig, SlotManager,
+};
 use safetensors::SafeTensors;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+pub struct Family {
+    pub name: &'static str,
+    /// Writes a small checkpoint in the published layout.
+    pub write: fn(&Path),
+    pub vocab: usize,
+    pub layers: usize,
+    /// Recipes to pack it with. Without one, the published files are used as they are.
+    pub quants: &'static [Option<&'static str>],
+}
+
+pub const FAMILIES: &[Family] = &[
+    Family {
+        name: "muse_glimmer",
+        write: muse_glimmer::write,
+        vocab: muse_glimmer::VOCAB,
+        layers: muse_glimmer::LAYERS,
+        quants: &[None],
+    },
+    Family {
+        name: "nemotron_h",
+        write: nemotron_h::write,
+        vocab: nemotron_h::VOCAB,
+        layers: nemotron_h::PATTERN.len(),
+        quants: &[
+            None,
+            Some("nvfp4-moe-mxfp8-attn"),
+            Some("mxfp4-moe-mxfp8-attn"),
+        ],
+    },
+];
+
+/// Write the checkpoint of `family` into `dir` and open it, packed with a recipe if one is given.
+pub fn open(dir: &Path, family: &Family, quant: Option<&str>) -> Arc<OcpBundle> {
+    let published = dir.join(family.name);
+    std::fs::create_dir_all(&published).unwrap();
+    (family.write)(&published);
+    let Some(quant) = quant else {
+        return Arc::new(OcpBundle::open(published).unwrap());
+    };
+    let recipes = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../recipes/quants");
+    let quant_recipe = QuantRecipe::from_file(recipes.join(format!("{quant}.toml"))).unwrap();
+    let model = cria_recipes::arch::recipe_of(&published).unwrap();
+    let source = open_source_of(&published, &model).unwrap();
+    let packed = dir.join(format!("{}-{quant}", family.name));
+    let options = PackOptions::default();
+    pack_bundle(source.as_ref(), &model, &quant_recipe, &packed, options).unwrap();
+    Arc::new(OcpBundle::open(packed).unwrap())
+}
+
+/// Prompts with a common start.
+pub fn prompts(vocab: usize) -> Vec<Vec<u32>> {
+    let start = tokens(33, vocab);
+    (0..4).map(|i| [&start[..], &[i, i + 5]].concat()).collect()
+}
+
+/// Greedy answers to [`prompts`] from the scheduler, and how much of the prompts was reused.
+pub fn answers(engine: Box<dyn Executor>, vocab: usize, draft: bool) -> (Vec<Vec<u32>>, usize) {
+    let mut slots = SlotManager::new(engine, SlotConfig::default());
+    if draft {
+        slots = slots.with_drafter(Box::new(NgramLookupDrafter::default()));
+    }
+    for prompt in prompts(vocab) {
+        slots.submit_prompt(prompt, 12, vec![]).unwrap();
+    }
+    let outputs = slots.run_to_completion().unwrap();
+    let answers = outputs.into_iter().map(|o| o.generated_tokens).collect();
+    (answers, slots.metrics().prefix_tokens_reused)
+}
 
 /// Tokens without a pattern that a small model could pick up.
 pub fn tokens(n: usize, vocab: usize) -> Vec<u32> {
@@ -35,8 +117,8 @@ pub fn limits(slots: usize, context: usize) -> Limits {
         outputs: 16,
         context,
         pages: slots * context.div_ceil(PAGE_TOKENS),
-        drafts: 0,
-        snapshots: 0,
+        drafts: 3,
+        snapshots: 6,
         // Taken from the model
         vocab: 0,
         recurrent: false,
@@ -92,14 +174,15 @@ pub fn logits(
     all
 }
 
-/// Largest difference between two sets of logits.
+/// Largest difference between two sets of rows, relative to the largest value.
 pub fn distance(a: &[Vec<f32>], b: &[Vec<f32>]) -> f32 {
     assert_eq!(a.len(), b.len());
+    let largest = b.iter().flatten().fold(1.0f32, |m, v| m.max(v.abs()));
     let pairs = a.iter().zip(b).flat_map(|(a, b)| {
         assert_eq!(a.len(), b.len());
         a.iter().zip(b)
     });
     let worst = pairs.map(|(a, b)| (a - b).abs());
     // A comparison with NaN must not pass.
-    worst.fold(0.0, |w, d| if d <= w { w } else { d })
+    worst.fold(0.0, |w, d| if d <= w { w } else { d }) / largest
 }

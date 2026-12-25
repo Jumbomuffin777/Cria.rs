@@ -3,7 +3,7 @@
 //! Every buffer is allocated once, so a step can be recorded and replayed. Slots share one pool of
 //! pages for the keys and values of all attention blocks.
 
-use super::linear::Linear;
+use super::linear::{Linear, load_stack};
 use super::{decoder, embedding, ends, finish_logits, norm_factors, rotation};
 use crate::RuntimeError;
 use crate::executor::{DeviceMemory, Executor, Limits, Output, StepTimes};
@@ -11,12 +11,17 @@ use crate::gpu_engine::{BatchConfig, Cleanup, Outputs, Segment, device_memory};
 use crate::paged_kv::PageId;
 use crate::recording::Recorder;
 use cria_kernels::batch::attention::PAGE;
+use cria_kernels::batch::moe::{ExpertBuffers, ExpertGeometry, tile_words};
 use cria_kernels::batch::pick::{PICK_WORDS, merge, pick};
+use cria_kernels::batch::recurrent::{Place, StateBuffer};
 use cria_kernels::batch::{
-    HEADER_WORDS, OUTPUTS, ROW_WORDS, ROWS, SEGMENT_WORDS, Step, copy_range,
+    HEADER_WORDS, OUTPUTS, ROW_WORDS, ROWS, SEGMENT_WORDS, Step, clear_range, copy_range,
 };
 use cria_kernels::blocks::activate::{Activation, activate};
 use cria_kernels::blocks::attention::{AttentionBuffers, Heads, PageShape, PageTable, attention};
+use cria_kernels::blocks::experts::{Choice, ExpertStacks, choose, collect, run_experts};
+use cria_kernels::blocks::gate::{Gates, GroupNorm, gate};
+use cria_kernels::blocks::mamba::{MambaShape, MambaWeights, mamba};
 use cria_kernels::blocks::stream::{Added, NormWeights, Stream};
 use cria_ocp::OcpBundle;
 use cria_recipes::{Decoder, ModelRecipe, Op};
@@ -49,6 +54,15 @@ struct DeviceAttention {
     out: Linear,
 }
 
+struct DeviceMamba {
+    shape: MambaShape,
+    weights: MambaWeights,
+    inputs: Linear,
+    norm: GroupNorm,
+    out: Linear,
+    place: Place,
+}
+
 struct DeviceMlp {
     activation: Activation,
     hidden: usize,
@@ -56,10 +70,26 @@ struct DeviceMlp {
     down: Linear,
 }
 
+struct DeviceMoe {
+    router: Linear,
+    choice: Choice,
+    stacks: ExpertStacks,
+    shared: Option<DeviceMlp>,
+}
+
 #[allow(clippy::large_enum_variant)]
 enum DeviceOp {
     Attention(DeviceAttention),
+    Mamba(DeviceMamba),
     Mlp(DeviceMlp),
+    Moe(DeviceMoe),
+}
+
+impl DeviceOp {
+    /// Whether later steps depend on this block, so it runs even if nothing reads its output.
+    fn has_state(&self) -> bool {
+        matches!(self, Self::Attention(_) | Self::Mamba(_))
+    }
 }
 
 struct DeviceBlock {
@@ -71,9 +101,13 @@ struct DeviceBlock {
 /// Row buffers. Blocks run one after another, so they share them.
 struct Buffers {
     proj: Handle,
+    /// Prepared queries, or what a recurrence puts out before its gates.
     query: Handle,
     mixed: Handle,
     delta: Handle,
+    /// Output of the expert that every token uses.
+    shared: Handle,
+    experts: Option<ExpertBuffers>,
     logits: Handle,
     picks: Handle,
 }
@@ -100,6 +134,10 @@ pub struct BlockEngine {
     stream: Stream,
     buffers: Buffers,
     ropes: Vec<Rope>,
+    /// State of the recurrent blocks of all slots, and `stride` values of it per slot.
+    state: StateBuffer,
+    stride: usize,
+    snapshots: Handle,
     table: PageTable,
     ids: Vec<u32>,
     ids_changed: bool,
@@ -116,6 +154,42 @@ pub struct BlockEngine {
 
 fn floats(c: &Client, values: &[f32]) -> Handle {
     c.create_from_slice(bytemuck::cast_slice(values))
+}
+
+fn activation(a: cria_recipes::Activation) -> Activation {
+    match a {
+        cria_recipes::Activation::Swiglu => Activation::Swiglu,
+        cria_recipes::Activation::SquaredRelu => Activation::SquaredRelu,
+    }
+}
+
+fn load_mlp(
+    c: &Client,
+    bundle: &OcpBundle,
+    prefix: &str,
+    kind: cria_recipes::Activation,
+    hidden: usize,
+) -> Result<DeviceMlp, RuntimeError> {
+    let name = |part: &str| format!("{prefix}.{part}_proj.weight");
+    let activation = activation(kind);
+    let inputs = match activation {
+        Activation::Swiglu => vec![name("gate"), name("up")],
+        Activation::SquaredRelu => vec![name("up")],
+    };
+    Ok(DeviceMlp {
+        activation,
+        hidden,
+        inputs: Linear::load(c, bundle, &inputs)?,
+        down: Linear::load(c, bundle, &[name("down")])?,
+    })
+}
+
+/// A few rows share too little to pay for the grouping.
+fn expert_geometry(rows: usize) -> ExpertGeometry {
+    ExpertGeometry {
+        grouped: rows >= 8,
+        run: 2,
+    }
 }
 
 impl BlockEngine {
@@ -166,6 +240,9 @@ impl BlockEngine {
         let mut ropes: Vec<Rope> = Vec::new();
         let mut blocks = Vec::new();
         let (mut proj, mut query, mut mixed) = (1, 1, 1);
+        // Picks per row, and hidden channels of all picks of a row.
+        let (mut picks, mut hidden) = (0, 0);
+        let mut stride = 0;
         for (layer, block) in d.sequence(model.dimensions.num_layers) {
             let prefix = Decoder::prefix(layer, block);
             let linear = |names: &[&str]| {
@@ -229,17 +306,107 @@ impl BlockEngine {
                         out: linear(&["o"])?,
                     })
                 }
-                Op::Mlp(m) => {
-                    let (activation, names): (_, &[&str]) = match m.activation {
-                        cria_recipes::Activation::Swiglu => (Activation::Swiglu, &["gate", "up"]),
+                Op::Mamba2(m) => {
+                    let shape = MambaShape {
+                        heads: m.heads,
+                        dim: m.head_dim,
+                        state: m.state,
+                        groups: m.groups,
+                        taps: m.kernel,
                     };
-                    proj = proj.max(activation.inputs() * m.hidden);
+                    if !shape.is_supported() {
+                        return Err(RuntimeError::Model(format!(
+                            "{prefix} has sizes that the kernels cannot divide"
+                        )));
+                    }
+                    let read = |name: &str| bundle.dequantize(&format!("{prefix}.{name}"));
+                    let (rates, offsets) = (read("A_log")?, read("dt_bias")?);
+                    let skips = read("D")?;
+                    let heads = rates.iter().zip(&offsets).zip(&skips);
+                    let heads: Vec<f32> = heads.flat_map(|((r, o), s)| [r.exp(), *o, *s]).collect();
+                    let place = Place {
+                        stride: 0,
+                        matrices: stride,
+                        windows: stride + shape.vectors(),
+                    };
+                    stride += shape.vectors() + shape.windows(config.drafts);
+                    proj = proj.max(shape.columns());
+                    query = query.max(shape.inner());
+                    mixed = mixed.max(shape.inner());
+                    DeviceOp::Mamba(DeviceMamba {
+                        shape,
+                        weights: MambaWeights {
+                            conv: floats(&c, &read("conv1d.weight")?),
+                            bias: floats(&c, &read("conv1d.bias")?),
+                            heads: floats(&c, &heads),
+                        },
+                        inputs: linear(&["in"])?,
+                        norm: GroupNorm {
+                            factors: floats(&c, &read("norm.weight")?),
+                            eps: m.eps as f32,
+                            n: shape.inner(),
+                            size: shape.inner() / shape.groups,
+                        },
+                        out: linear(&["out"])?,
+                        place,
+                    })
+                }
+                Op::Mlp(m) => {
+                    let mlp = load_mlp(&c, &bundle, &prefix, m.activation, m.hidden)?;
+                    proj = proj.max(mlp.activation.inputs() * m.hidden);
                     mixed = mixed.max(m.hidden);
-                    DeviceOp::Mlp(DeviceMlp {
-                        activation,
-                        hidden: m.hidden,
-                        inputs: linear(names)?,
-                        down: linear(&["down"])?,
+                    DeviceOp::Mlp(mlp)
+                }
+                Op::Moe(m) => {
+                    let router = format!("{prefix}.gate.weight");
+                    let bias = || bundle.dequantize(&format!("{prefix}.gate.bias"));
+                    let bias = m.router.bias.then(bias).transpose()?;
+                    let shared = format!("{prefix}.shared_expert");
+                    let shared = m
+                        .shared
+                        .map(|n| load_mlp(&c, &bundle, &shared, m.activation, n));
+                    let shared = shared.transpose()?;
+                    if let Some(mlp) = &shared {
+                        proj = proj.max(mlp.activation.inputs() * mlp.hidden);
+                        mixed = mixed.max(mlp.hidden);
+                    }
+                    proj = proj.max(m.experts);
+                    picks = picks.max(m.picks);
+                    hidden = hidden.max(m.picks * m.hidden);
+                    let stack = |part: &str| {
+                        let name = |e| format!("{prefix}.experts.{e}.{part}_proj.weight");
+                        load_stack(&c, &bundle, (0..m.experts).map(name).collect())
+                    };
+                    let activation = activation(m.activation);
+                    let (format, up) = stack("up")?;
+                    let (other, down) = stack("down")?;
+                    let gated = activation == Activation::Swiglu;
+                    let gate = gated.then(|| stack("gate")).transpose()?;
+                    if other != format || gate.as_ref().is_some_and(|g| g.0 != format) {
+                        return Err(RuntimeError::Model(format!(
+                            "the matrices of {prefix}.experts need the same format"
+                        )));
+                    }
+                    DeviceOp::Moe(DeviceMoe {
+                        router: Linear::load(&c, &bundle, &[router])?,
+                        choice: Choice {
+                            experts: m.experts,
+                            picks: m.picks,
+                            bias: bias.map(|bias| floats(&c, &bias)),
+                            normalize: m.router.normalize,
+                            scale: m.router.scale as f32,
+                        },
+                        stacks: ExpertStacks {
+                            format,
+                            activation,
+                            gate: gate.map(|g| g.1),
+                            up,
+                            down,
+                            count: m.experts,
+                            hidden: h,
+                            inner: m.hidden,
+                        },
+                        shared,
                     })
                 }
             };
@@ -263,7 +430,25 @@ impl BlockEngine {
         };
         let head = Linear::load(&c, &bundle, &[head.to_string()])?;
         let final_norm = norm("model.norm.weight".into(), &d.output.norm, h)?;
-        let stride = config.context.div_ceil(PAGE);
+        for block in &mut blocks {
+            if let DeviceOp::Mamba(m) = &mut block.op {
+                m.place.stride = stride;
+            }
+        }
+        let state_len = config.slots * stride;
+        if state_len.max(config.snapshots * stride) > u32::MAX as usize {
+            return Err(RuntimeError::Model("too many slots or snapshots".into()));
+        }
+        let experts = (picks > 0).then(|| ExpertBuffers {
+            // Every expert is on the device, so nobody asks which ones were picked.
+            ids: room(1),
+            slots: room(rows * picks),
+            weights: room(rows * picks),
+            tiles: room(tile_words(rows * picks)),
+            act: room(rows * hidden),
+            picked: room(rows * picks * h),
+        });
+        let pages = config.context.div_ceil(PAGE);
         let engine = Self {
             recorder: Recorder::new(config.capture),
             step: Step {
@@ -286,15 +471,24 @@ impl BlockEngine {
                 query: room(rows * query),
                 mixed: room(rows * mixed),
                 delta: room(rows * h),
+                shared: room(if picks > 0 { rows * h } else { 1 }),
+                experts,
                 logits: room(outputs * head.m),
                 picks: room(outputs * PICK_WORDS),
             },
-            table: PageTable {
-                ids: room(config.slots * stride),
-                len: config.slots * stride,
-                stride,
+            state: StateBuffer {
+                data: room(state_len.max(1)),
+                len: state_len.max(1),
+                drafts: config.drafts,
             },
-            ids: vec![0; config.slots * stride],
+            stride,
+            snapshots: room((config.snapshots * stride).max(1)),
+            table: PageTable {
+                ids: room(config.slots * pages),
+                len: config.slots * pages,
+                stride: pages,
+            },
+            ids: vec![0; config.slots * pages],
             ids_changed: true,
             watched: None,
             active: 0,
@@ -311,7 +505,25 @@ impl BlockEngine {
             bundle: bundle.clone(),
         };
         bundle.release_pages();
+        (0..config.slots).for_each(|slot| engine.clear(slot));
         Ok(engine)
+    }
+
+    fn slot_state(&self, slot: usize) -> (&Handle, usize, usize) {
+        assert!(slot < self.config.slots);
+        (&self.state.data, self.state.len, slot * self.stride)
+    }
+
+    fn snapshot(&self, id: usize) -> (&Handle, usize, usize) {
+        assert!(id < self.config.snapshots);
+        let len = self.config.snapshots * self.stride;
+        (&self.snapshots, len, id * self.stride)
+    }
+
+    fn clear(&self, slot: usize) {
+        if self.stride > 0 {
+            clear_range(&self.client, self.slot_state(slot), self.stride);
+        }
     }
 
     pub fn model(&self) -> &ModelRecipe {
@@ -429,10 +641,42 @@ impl BlockEngine {
                 attention(c, s, rows, &a.heads, &a.pages, &self.table, buffers);
                 &a.out
             }
+            DeviceOp::Mamba(m) => {
+                m.inputs.run(c, input, &b.proj, &count);
+                let (slots, shape) = (self.config.slots, &m.shape);
+                let (state, y) = (&self.state, &b.query);
+                mamba(
+                    c, s, rows, slots, shape, &m.weights, &b.proj, state, m.place, y,
+                );
+                // They are the first columns of the input projection.
+                let gates = Gates {
+                    rows: &b.proj,
+                    width: shape.columns(),
+                    offset: 0,
+                };
+                gate(c, s, rows, &m.norm, y, gates, &b.mixed);
+                &m.out
+            }
             DeviceOp::Mlp(m) => {
                 m.inputs.run(c, input, &b.proj, &count);
                 activate(c, s, rows, m.activation, &b.proj, &b.mixed, m.hidden);
                 &m.down
+            }
+            DeviceOp::Moe(m) => {
+                let e = b.experts.as_ref().expect("allocated for this block");
+                m.router.run(c, input, &b.proj, &count);
+                choose(c, s, rows, &m.choice, &b.proj, e);
+                let k = m.choice.picks;
+                run_experts(c, s, rows, &m.stacks, k, input, e, expert_geometry(rows));
+                if let Some(m) = &m.shared {
+                    m.inputs.run(c, input, &b.proj, &count);
+                    activate(c, s, rows, m.activation, &b.proj, &b.mixed, m.hidden);
+                    m.down.run(c, &b.mixed, &b.shared, &count);
+                }
+                let shared = m.shared.as_ref().map(|_| &b.shared);
+                let h = m.stacks.hidden;
+                collect(c, s, rows, k, &e.picked, shared, &b.delta, h);
+                return;
             }
         };
         out.run(c, &b.mixed, &b.delta, &count);
@@ -451,11 +695,7 @@ impl BlockEngine {
             let places = places.enumerate().filter(|(_, end)| **end == i);
             let place = places.map(|(place, _)| place).next();
             // Without logits, nothing reads the output of the last block.
-            if next.is_none()
-                && shape.outputs == 0
-                && place.is_none()
-                && matches!(block.op, DeviceOp::Mlp(_))
-            {
+            if next.is_none() && shape.outputs == 0 && place.is_none() && !block.op.has_state() {
                 return;
             }
             self.run(block, rows);
@@ -536,20 +776,31 @@ impl Executor for BlockEngine {
             drafts: c.drafts,
             snapshots: c.snapshots,
             vocab: self.model.dimensions.vocab_size,
-            recurrent: false,
+            recurrent: self.stride > 0,
         }
     }
 
     fn snapshot_bytes(&self) -> usize {
-        0
+        self.stride * 4
     }
 
-    /// Pages hold everything a sequence has, and the scheduler maps new ones.
-    fn clear_slot(&mut self, _slot: usize) {}
+    fn clear_slot(&mut self, slot: usize) {
+        self.clear(slot);
+    }
 
-    fn save_snapshot(&mut self, _slot: usize, _id: usize) {}
+    fn save_snapshot(&mut self, slot: usize, id: usize) {
+        if self.stride > 0 {
+            let (from, to) = (self.slot_state(slot), self.snapshot(id));
+            copy_range(&self.client, from, to, self.stride);
+        }
+    }
 
-    fn load_snapshot(&mut self, _id: usize, _slot: usize) {}
+    fn load_snapshot(&mut self, id: usize, slot: usize) {
+        if self.stride > 0 {
+            let (from, to) = (self.snapshot(id), self.slot_state(slot));
+            copy_range(&self.client, from, to, self.stride);
+        }
+    }
 
     fn map_page(&mut self, slot: usize, index: usize, page: PageId) {
         assert!((page as usize) < self.config.pages && index < self.table.stride);

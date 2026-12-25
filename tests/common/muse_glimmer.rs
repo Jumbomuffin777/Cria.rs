@@ -2,8 +2,7 @@
 
 #![allow(dead_code)]
 
-use half::bf16;
-use safetensors::tensor::{Dtype, TensorView, serialize_to_file};
+use super::checkpoint::Checkpoint;
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -44,111 +43,29 @@ pub fn config() -> Value {
     })
 }
 
-struct Numbers(u64);
-
-impl Numbers {
-    fn next(&mut self, below: u64) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        (self.0 >> 24) % below
-    }
-}
-
-type Tensor = (String, Dtype, Vec<usize>, Vec<u8>);
-
 /// Write `config.json` and `model.safetensors` into `dir`.
 pub fn write(dir: &Path) {
-    let text = serde_json::to_string_pretty(&config()).unwrap();
-    std::fs::write(dir.join("config.json"), text).unwrap();
-    let mut random = Numbers(0x9E37_79B9_7F4A_7C15);
-    let mut tensors: Vec<Tensor> = Vec::new();
-    let matrices = |tensors: &mut Vec<Tensor>,
-                    random: &mut Numbers,
-                    names: &[String],
-                    rows: usize,
-                    columns: usize| {
-        // Matrices that are fused when they are served share their factor.
-        let factor = 0.02 + random.next(100) as f32 * 1e-4;
-        for name in names {
-            let codes = (0..rows * columns / 2).map(|_| random.next(256) as u8);
-            tensors.push((
-                format!("{name}.weight"),
-                Dtype::U8,
-                vec![rows, columns / 2],
-                codes.collect(),
-            ));
-            // Between 0.5 and 2
-            let scales = (0..rows * columns / 16).map(|_| 0x30 + random.next(17) as u8);
-            tensors.push((
-                format!("{name}.weight_scale"),
-                Dtype::F8_E4M3,
-                vec![rows, columns / 16],
-                scales.collect(),
-            ));
-            let mlp = name.contains(".mlp.");
-            let shape = if mlp { vec![] } else { vec![1] };
-            tensors.push((
-                format!("{name}.weight_scale_2"),
-                Dtype::F32,
-                shape,
-                factor.to_le_bytes().to_vec(),
-            ));
-            if mlp {
-                let input = 0.01f32.to_le_bytes().to_vec();
-                tensors.push((format!("{name}.input_scale"), Dtype::F32, vec![], input));
-            }
-        }
-    };
+    let mut c = Checkpoint::new(1);
     let text = "model.language_model";
-    let one = |name: String| vec![name];
-    matrices(
-        &mut tensors,
-        &mut random,
-        &one(format!("{text}.embed_tokens")),
-        VOCAB,
-        HIDDEN,
-    );
-    matrices(
-        &mut tensors,
-        &mut random,
-        &one("lm_head".into()),
-        VOCAB,
-        HIDDEN,
-    );
+    c.nvfp4(&format!("{text}.embed_tokens"), [VOCAB, HIDDEN], 0.02, &[1]);
+    c.nvfp4("lm_head", [VOCAB, HIDDEN], 0.025, &[1]);
     for l in 0..LAYERS {
-        let attention = |n: &str| format!("{text}.layers.{l}.self_attn.{n}_proj");
-        let mlp = |n: &str| format!("{text}.layers.{l}.mlp.{n}_proj");
-        matrices(
-            &mut tensors,
-            &mut random,
-            &["q", "gate"].map(attention),
-            128,
-            HIDDEN,
-        );
-        matrices(
-            &mut tensors,
-            &mut random,
-            &["k", "v"].map(attention),
-            64,
-            HIDDEN,
-        );
-        matrices(&mut tensors, &mut random, &one(attention("o")), HIDDEN, 128);
-        matrices(
-            &mut tensors,
-            &mut random,
-            &["gate", "up"].map(mlp),
-            96,
-            HIDDEN,
-        );
-        matrices(&mut tensors, &mut random, &one(mlp("down")), HIDDEN, 96);
-    }
-    let mut norm = |name: String, center: f32| {
-        let factor = |_| bf16::from_f32(center + random.next(200) as f32 * 1e-3 - 0.1);
-        let bytes = (0..HIDDEN).map(factor).flat_map(bf16::to_le_bytes);
-        tensors.push((name, Dtype::BF16, vec![HIDDEN], bytes.collect()));
-    };
-    for l in 0..LAYERS {
+        // Projections that are served as one share their factor.
+        for (name, rows) in [("q", 128), ("k", 64), ("v", 64), ("gate", 128)] {
+            let name = format!("{text}.layers.{l}.self_attn.{name}_proj");
+            c.nvfp4(&name, [rows, HIDDEN], 0.02 + 0.001 * l as f32, &[1]);
+        }
+        let name = format!("{text}.layers.{l}.self_attn.o_proj");
+        c.nvfp4(&name, [HIDDEN, 128], 0.024, &[1]);
+        for (name, shape) in [
+            ("gate", [96, HIDDEN]),
+            ("up", [96, HIDDEN]),
+            ("down", [HIDDEN, 96]),
+        ] {
+            let name = format!("{text}.layers.{l}.mlp.{name}_proj");
+            c.nvfp4(&name, shape, 0.022, &[]);
+            c.f32(format!("{name}.input_scale"), &[], 0.01);
+        }
         for name in [
             "input_layernorm",
             "post_attention_layernorm",
@@ -156,14 +73,16 @@ pub fn write(dir: &Path) {
             "post_feedforward_layernorm",
         ] {
             // Distances from one
-            norm(format!("{text}.layers.{l}.{name}.weight"), 0.0);
+            let name = format!("{text}.layers.{l}.{name}.weight");
+            c.bf16(name, &[HIDDEN], 0.0, 0.1);
         }
     }
-    norm(format!("{text}.norm.weight"), 1.0);
-    norm("model.vision_tower.layers.0.norm1.weight".into(), 1.0);
-    let views = tensors.iter().map(|(name, dtype, shape, bytes)| {
-        let view = TensorView::new(*dtype, shape.clone(), bytes).unwrap();
-        (name.as_str(), view)
-    });
-    serialize_to_file(views, None, &dir.join("model.safetensors")).unwrap();
+    c.bf16(format!("{text}.norm.weight"), &[HIDDEN], 1.0, 0.1);
+    c.bf16(
+        "model.vision_tower.layers.0.norm1.weight",
+        &[HIDDEN],
+        1.0,
+        0.1,
+    );
+    c.write(dir, &config());
 }

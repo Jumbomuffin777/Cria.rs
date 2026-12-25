@@ -1,0 +1,93 @@
+//! Small checkpoints with synthetic weights, written in the layout of published ones.
+
+#![allow(dead_code)]
+
+use half::bf16;
+use safetensors::tensor::{Dtype, TensorView, serialize_to_file};
+use serde_json::Value;
+use std::path::Path;
+
+pub struct Checkpoint {
+    random: u64,
+    tensors: Vec<(String, Dtype, Vec<usize>, Vec<u8>)>,
+}
+
+impl Checkpoint {
+    pub fn new(seed: u64) -> Self {
+        Self {
+            random: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
+            tensors: Vec::new(),
+        }
+    }
+
+    /// A whole number below `n`.
+    pub fn pick(&mut self, n: u64) -> u64 {
+        self.random ^= self.random << 13;
+        self.random ^= self.random >> 7;
+        self.random ^= self.random << 17;
+        (self.random >> 24) % n
+    }
+
+    /// A number in `[-1, 1]`.
+    fn noise(&mut self) -> f32 {
+        self.pick(1 << 20) as f32 / (1 << 19) as f32 - 1.0
+    }
+
+    pub fn add(&mut self, name: impl Into<String>, dtype: Dtype, shape: &[usize], bytes: Vec<u8>) {
+        self.tensors
+            .push((name.into(), dtype, shape.to_vec(), bytes));
+    }
+
+    /// BF16 values around `center`.
+    pub fn bf16(&mut self, name: impl Into<String>, shape: &[usize], center: f32, spread: f32) {
+        let n: usize = shape.iter().product();
+        let bytes = (0..n)
+            .flat_map(|_| bf16::from_f32(center + spread * self.noise()).to_le_bytes())
+            .collect();
+        self.add(name, Dtype::BF16, shape, bytes);
+    }
+
+    /// F32 values around zero.
+    pub fn f32(&mut self, name: impl Into<String>, shape: &[usize], spread: f32) {
+        let n: usize = shape.iter().product();
+        let bytes = (0..n)
+            .flat_map(|_| (spread * self.noise()).to_le_bytes())
+            .collect();
+        self.add(name, Dtype::F32, shape, bytes);
+    }
+
+    /// NVFP4 codes with their block scales, between 0.5 and 2, and the factor of the tensor.
+    pub fn nvfp4(&mut self, name: &str, [rows, columns]: [usize; 2], factor: f32, one: &[usize]) {
+        let codes = (0..rows * columns / 2)
+            .map(|_| self.pick(256) as u8)
+            .collect();
+        self.add(
+            format!("{name}.weight"),
+            Dtype::U8,
+            &[rows, columns / 2],
+            codes,
+        );
+        let scales = (0..rows * columns / 16)
+            .map(|_| 0x30 + self.pick(17) as u8)
+            .collect();
+        self.add(
+            format!("{name}.weight_scale"),
+            Dtype::F8_E4M3,
+            &[rows, columns / 16],
+            scales,
+        );
+        let factor = factor.to_le_bytes().to_vec();
+        self.add(format!("{name}.weight_scale_2"), Dtype::F32, one, factor);
+    }
+
+    /// Write `config.json` and `model.safetensors` into `dir`.
+    pub fn write(&self, dir: &Path, config: &Value) {
+        let text = serde_json::to_string_pretty(config).unwrap();
+        std::fs::write(dir.join("config.json"), text).unwrap();
+        let views = self.tensors.iter().map(|(name, dtype, shape, bytes)| {
+            let view = TensorView::new(*dtype, shape.clone(), bytes).unwrap();
+            (name.as_str(), view)
+        });
+        serialize_to_file(views, None, &dir.join("model.safetensors")).unwrap();
+    }
+}

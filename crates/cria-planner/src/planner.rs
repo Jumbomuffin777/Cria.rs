@@ -255,6 +255,11 @@ pub fn build_plan(
             || (!model.dimensions.tie_word_embeddings && name == embed)
     };
     let mut ple_tier_hint = TierHint::RamOrNvme;
+    // The block engine keeps every expert on the device, so they count like all other weights.
+    let tier = |hint: TierHint| match hint {
+        TierHint::AdaptiveHot if engine == Engine::Blocks => TierHint::Vram,
+        hint => hint,
+    };
 
     if let Some(m) = manifest {
         for t in &m.tensors {
@@ -267,7 +272,7 @@ pub fn build_plan(
                 shared_non_layer_bytes += bytes;
                 continue;
             }
-            match t.tier_hint {
+            match tier(t.tier_hint) {
                 TierHint::RamOrNvme | TierHint::Nvme => {
                     ple_bytes += bytes;
                     ple_tier_hint = t.tier_hint;
@@ -298,7 +303,7 @@ pub fn build_plan(
                 auxiliary_bytes += bytes;
                 continue;
             }
-            match rule.tier_hint {
+            match tier(rule.tier_hint) {
                 TierHint::RamOrNvme | TierHint::Nvme => {
                     ple_bytes += bytes;
                     ple_tier_hint = rule.tier_hint;

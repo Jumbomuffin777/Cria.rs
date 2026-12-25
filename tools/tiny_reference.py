@@ -11,6 +11,7 @@ Needs the packages in tools/requirements-reference.txt.
 """
 
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -50,6 +51,10 @@ class Checkpoint:
         value = (center + spread * noise).to(torch.bfloat16)
         self.tensors[name] = value
         self.values[name] = value.float()
+
+    def f32(self, name, shape, spread):
+        value = (torch.rand(shape, generator=self.random) * 2 - 1) * spread
+        self.tensors[name] = self.values[name] = value
 
     def load_into(self, model, unused=()):
         """Give the official model these values. Every parameter must get one."""
@@ -139,7 +144,108 @@ def muse_glimmer(folder):
     write(folder, config, c, tokens, logits)
 
 
-FAMILIES = {"muse_glimmer": muse_glimmer}
+def nemotron_h(folder):
+    from transformers import NemotronHConfig, NemotronHForCausalLM
+
+    hidden, vocab, experts = 64, 96, 8
+    pattern = "MEM*E-"
+    config = {
+        "architectures": ["NemotronHForCausalLM"],
+        "model_type": "nemotron_h",
+        "vocab_size": vocab,
+        "hidden_size": hidden,
+        "num_hidden_layers": len(pattern),
+        "hybrid_override_pattern": pattern,
+        "layer_norm_epsilon": 1e-5,
+        "max_position_embeddings": 4096,
+        "tie_word_embeddings": False,
+        "residual_in_fp32": False,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 32,
+        "attention_bias": False,
+        "sliding_window": None,
+        "mamba_num_heads": 4,
+        "mamba_head_dim": 16,
+        "ssm_state_size": 32,
+        "n_groups": 2,
+        "conv_kernel": 4,
+        "chunk_size": 16,
+        "use_conv_bias": True,
+        "use_bias": False,
+        "mamba_hidden_act": "silu",
+        "intermediate_size": 96,
+        "mlp_hidden_act": "relu2",
+        "mlp_bias": False,
+        "n_routed_experts": experts,
+        "num_experts_per_tok": 2,
+        "n_shared_experts": 1,
+        "moe_intermediate_size": 64,
+        "moe_shared_expert_intermediate_size": 96,
+        "n_group": 1,
+        "topk_group": 1,
+        "norm_topk_prob": True,
+        "routed_scaling_factor": 2.5,
+    }
+    c = Checkpoint(16)
+    c.bf16("backbone.embeddings.weight", (vocab, hidden), spread=1.0)
+    c.bf16("lm_head.weight", (vocab, hidden), spread=0.2)
+    c.bf16("backbone.norm_f.weight", (hidden,), center=1.0)
+    for i, kind in enumerate(pattern):
+        layer = f"backbone.layers.{i}"
+        c.bf16(f"{layer}.norm.weight", (hidden,), center=1.0)
+
+        def matrix(name, rows, columns, spread=0.2):
+            c.bf16(f"{layer}.mixer.{name}.weight", (rows, columns), spread=spread)
+
+        if kind == "M":
+            matrix("in_proj", 64 + 192 + 4, hidden)
+            matrix("out_proj", hidden, 64)
+            c.bf16(f"{layer}.mixer.conv1d.weight", (192, 1, 4), spread=0.5)
+            c.bf16(f"{layer}.mixer.conv1d.bias", (192,))
+            c.bf16(f"{layer}.mixer.A_log", (4,), center=0.5, spread=0.5)
+            c.bf16(f"{layer}.mixer.D", (4,), center=1.0)
+            c.bf16(f"{layer}.mixer.dt_bias", (4,), center=-3.0, spread=1.0)
+            c.bf16(f"{layer}.mixer.norm.weight", (64,), center=1.0)
+        elif kind == "*":
+            for name, size in [("q", 128), ("k", 64), ("v", 64)]:
+                matrix(f"{name}_proj", size, hidden)
+            matrix("o_proj", hidden, 128)
+        elif kind == "-":
+            matrix("up_proj", 96, hidden)
+            matrix("down_proj", hidden, 96)
+        else:
+            # The choice of experts needs clear margins, or rounding would decide it.
+            matrix("gate", experts, hidden, spread=0.6)
+            c.f32(f"{layer}.mixer.gate.e_score_correction_bias", (experts,), 0.05)
+            matrix("shared_experts.up_proj", 96, hidden)
+            matrix("shared_experts.down_proj", hidden, 96)
+            for e in range(experts):
+                matrix(f"experts.{e}.up_proj", 64, hidden)
+                matrix(f"experts.{e}.down_proj", hidden, 64)
+    # Transformers has another prefix, and one tensor for all experts of a layer.
+    official, stacks = {}, {}
+    for name, value in c.values.items():
+        name = name.replace("backbone.", "model.", 1)
+        found = re.fullmatch(r"(.*\.experts)\.(\d+)\.(\w+)\.weight", name)
+        if found:
+            stacks.setdefault(f"{found[1]}.{found[3]}", {})[int(found[2])] = value
+        else:
+            official[name] = value
+    for name, parts in stacks.items():
+        official[name] = torch.stack([parts[e] for e in range(experts)])
+    c.values = official
+    model = NemotronHForCausalLM._from_config(
+        NemotronHConfig(**config), attn_implementation="eager"
+    )
+    c.load_into(model)
+    tokens = c.integers(0, vocab, (50,))
+    with torch.no_grad():
+        logits = model(input_ids=tokens[None], use_cache=False).logits[0]
+    write(folder, config, c, tokens, logits)
+
+
+FAMILIES = {"muse_glimmer": muse_glimmer, "nemotron_h": nemotron_h}
 
 
 def main():

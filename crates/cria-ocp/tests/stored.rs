@@ -1,5 +1,7 @@
 //! Weights that are published in a format that bundles hold.
 
+#[path = "../../../tests/common/checkpoint.rs"]
+mod checkpoint;
 #[path = "../../../tests/common/muse_glimmer.rs"]
 mod muse_glimmer;
 

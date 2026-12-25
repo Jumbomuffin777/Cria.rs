@@ -6,5 +6,8 @@
 
 pub mod activate;
 pub mod attention;
+pub mod experts;
+pub mod gate;
+pub mod mamba;
 pub mod product;
 pub mod stream;

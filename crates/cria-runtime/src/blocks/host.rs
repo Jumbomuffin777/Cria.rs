@@ -4,11 +4,11 @@ use super::{decoder, embedding, ends, finish_logits, norm_factors, rotation};
 use crate::RuntimeError;
 use crate::executor::{Executor, Limits, Output, PAGE_TOKENS};
 use crate::gpu_engine::{Outputs, Segment};
-use crate::math::{sigmoid, silu, softmax_inplace, top1_argmax};
+use crate::math::{sigmoid, silu, softmax_inplace, softplus, top1_argmax};
 use crate::paged_kv::PageId;
 use crate::qwen4::linear;
 use cria_ocp::OcpBundle;
-use cria_recipes::{Activation, Attention, Decoder, ModelRecipe, Norm, Op};
+use cria_recipes::{Activation, Attention, Decoder, Mamba2, ModelRecipe, Moe, Norm, Op};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -32,6 +32,16 @@ impl HostNorm {
             *v *= gain * factor;
         }
     }
+
+    /// Multiply `x` with `silu(gates)`, and normalize every `size` channels on their own.
+    fn gate_groups(&self, x: &mut [f32], gates: &[f32], size: usize) {
+        x.iter_mut().zip(gates).for_each(|(x, g)| *x *= silu(*g));
+        for (x, factors) in x.chunks_exact_mut(size).zip(self.factors.chunks(size)) {
+            let mean = x.iter().map(|v| v * v).sum::<f32>() / size as f32;
+            let gain = 1.0 / (mean + self.eps).sqrt();
+            x.iter_mut().zip(factors).for_each(|(x, f)| *x *= gain * f);
+        }
+    }
 }
 
 struct HostAttention {
@@ -49,15 +59,187 @@ struct HostAttention {
 
 struct HostMlp {
     activation: Activation,
-    gate: Vec<f32>,
+    gate: Option<Vec<f32>>,
     up: Vec<f32>,
     down: Vec<f32>,
+}
+
+impl HostMlp {
+    /// `prefix` includes the dot before the names of the matrices.
+    fn load(
+        bundle: &OcpBundle,
+        prefix: &str,
+        activation: Activation,
+    ) -> Result<Self, RuntimeError> {
+        let matrix = |name: &str| bundle.dequantize(&format!("{prefix}{name}_proj.weight"));
+        let gated = activation == Activation::Swiglu;
+        Ok(Self {
+            activation,
+            gate: gated.then(|| matrix("gate")).transpose()?,
+            up: matrix("up")?,
+            down: matrix("down")?,
+        })
+    }
+
+    fn apply(&self, x: &[f32]) -> Vec<f32> {
+        let up = linear(&self.up, x);
+        let hidden: Vec<f32> = match (self.activation, &self.gate) {
+            (Activation::Swiglu, Some(gate)) => {
+                let gate = linear(gate, x);
+                gate.iter().zip(up).map(|(g, u)| silu(*g) * u).collect()
+            }
+            _ => up.iter().map(|u| u.max(0.0).powi(2)).collect(),
+        };
+        linear(&self.down, &hidden)
+    }
+}
+
+struct HostMoe {
+    settings: Moe,
+    router: Vec<f32>,
+    bias: Option<Vec<f32>>,
+    experts: Vec<HostMlp>,
+    shared: Option<HostMlp>,
+}
+
+impl HostMoe {
+    fn load(bundle: &OcpBundle, prefix: &str, m: &Moe) -> Result<Self, RuntimeError> {
+        let mlp = |name: String| HostMlp::load(bundle, &format!("{prefix}.{name}."), m.activation);
+        let bias = || bundle.dequantize(&format!("{prefix}.gate.bias"));
+        Ok(Self {
+            settings: m.clone(),
+            router: bundle.dequantize(&format!("{prefix}.gate.weight"))?,
+            bias: m.router.bias.then(bias).transpose()?,
+            experts: (0..m.experts)
+                .map(|e| mlp(format!("experts.{e}")))
+                .collect::<Result<_, _>>()?,
+            shared: m.shared.map(|_| mlp("shared_expert".into())).transpose()?,
+        })
+    }
+
+    fn apply(&self, x: &[f32]) -> Vec<f32> {
+        let router = &self.settings.router;
+        let scores: Vec<f32> = linear(&self.router, x).into_iter().map(sigmoid).collect();
+        let bias = |e: usize| self.bias.as_ref().map_or(0.0, |bias| bias[e]);
+        let mut order: Vec<usize> = (0..scores.len()).collect();
+        // The sort is stable, so the first of equal experts wins.
+        order.sort_by(|&a, &b| (scores[b] + bias(b)).total_cmp(&(scores[a] + bias(a))));
+        order.truncate(self.settings.picks);
+        let sum = if router.normalize {
+            order.iter().map(|&e| scores[e]).sum()
+        } else {
+            1.0
+        };
+        let mut y = vec![0.0; x.len()];
+        for e in order {
+            let weight = scores[e] / sum * router.scale as f32;
+            for (y, v) in y.iter_mut().zip(self.experts[e].apply(x)) {
+                *y += weight * v;
+            }
+        }
+        if let Some(shared) = &self.shared {
+            y.iter_mut().zip(shared.apply(x)).for_each(|(y, v)| *y += v);
+        }
+        y
+    }
+}
+
+/// A causal convolution of every channel with itself, and then SiLU. `window` holds the channels'
+/// last inputs, oldest first, and takes up the new ones.
+fn convolve(window: &mut [f32], x: &mut [f32], weights: &[f32], bias: &[f32]) {
+    let taps = weights.len() / x.len();
+    for (c, x) in x.iter_mut().enumerate() {
+        let past = &mut window[c * (taps - 1)..][..taps - 1];
+        let weights = &weights[c * taps..][..taps];
+        let old: f32 = past.iter().zip(weights).map(|(a, b)| a * b).sum();
+        let y = old + *x * weights[taps - 1] + bias.get(c).unwrap_or(&0.0);
+        past.rotate_left(1);
+        past[taps - 2] = std::mem::replace(x, silu(y));
+    }
+}
+
+struct HostMamba {
+    settings: Mamba2,
+    inputs: Vec<f32>,
+    conv: Vec<f32>,
+    bias: Vec<f32>,
+    /// Decay per time step, offset of the time step, and factor of the direct path, for each head.
+    rates: Vec<f32>,
+    offsets: Vec<f32>,
+    skips: Vec<f32>,
+    norm: HostNorm,
+    out: Vec<f32>,
+}
+
+impl HostMamba {
+    fn load(bundle: &OcpBundle, prefix: &str, m: &Mamba2) -> Result<Self, RuntimeError> {
+        let read = |name: &str| bundle.dequantize(&format!("{prefix}.{name}"));
+        let rates = read("A_log")?.into_iter().map(f32::exp).collect();
+        Ok(Self {
+            settings: m.clone(),
+            inputs: read("in_proj.weight")?,
+            conv: read("conv1d.weight")?,
+            bias: read("conv1d.bias")?,
+            rates,
+            offsets: read("dt_bias")?,
+            skips: read("D")?,
+            norm: HostNorm {
+                factors: read("norm.weight")?,
+                eps: m.eps as f32,
+            },
+            out: read("out_proj.weight")?,
+        })
+    }
+
+    /// Length of a sequence's state: the convolution's window, then the state vectors.
+    fn state_len(m: &Mamba2) -> usize {
+        m.mixed() * (m.kernel - 1) + m.inner() * m.state
+    }
+
+    fn apply(&self, state: &mut [f32], x: &[f32]) -> Vec<f32> {
+        let m = &self.settings;
+        let (inner, n) = (m.inner(), m.state);
+        let mut projected = linear(&self.inputs, x);
+        let (gates, rest) = projected.split_at_mut(inner);
+        let (mixed, steps) = rest.split_at_mut(m.mixed());
+        let (window, vectors) = state.split_at_mut(m.mixed() * (m.kernel - 1));
+        convolve(window, mixed, &self.conv, &self.bias);
+        let (x, weights) = mixed.split_at(inner);
+        let (input, output) = weights.split_at(m.groups * n);
+        let mut y = vec![0.0; inner];
+        for (c, vector) in vectors.chunks_exact_mut(n).enumerate() {
+            let head = c / m.head_dim;
+            let group = head / (m.heads / m.groups) * n;
+            let step = softplus(steps[head] + self.offsets[head]);
+            let decay = (-step * self.rates[head]).exp();
+            for (i, v) in vector.iter_mut().enumerate() {
+                *v = *v * decay + step * input[group + i] * x[c];
+                y[c] += *v * output[group + i];
+            }
+            y[c] += self.skips[head] * x[c];
+        }
+        self.norm.gate_groups(&mut y, gates, inner / m.groups);
+        linear(&self.out, &y)
+    }
 }
 
 #[allow(clippy::large_enum_variant)]
 enum HostOp {
     Attention(HostAttention),
+    Mamba2(HostMamba),
     Mlp(HostMlp),
+    Moe(HostMoe),
+}
+
+/// State of every block of a sequence. Most have none beside their pages.
+type Sequence = Vec<Vec<f32>>;
+
+/// What a slot remembers beside its pages.
+#[derive(Default)]
+struct Slot {
+    state: Sequence,
+    /// State after the certain tokens of the last step, then after each of its drafts.
+    drafted: Vec<Sequence>,
 }
 
 struct HostBlock {
@@ -78,6 +260,10 @@ pub struct HostBlocks {
     pages: HashMap<PageId, Vec<f32>>,
     page_len: usize,
     tables: Vec<Vec<PageId>>,
+    /// Empty state of a sequence.
+    start: Sequence,
+    slots: Vec<Slot>,
+    snapshots: Vec<Sequence>,
     /// Blocks behind which the stream is kept, and its rows in the last step.
     watched: Vec<(usize, Vec<Vec<f32>>)>,
 }
@@ -99,6 +285,7 @@ impl HostBlocks {
         let d = decoder(&model)?;
         let h = model.dimensions.hidden_size;
         let mut page_len = 0;
+        let mut start = Vec::new();
         let mut blocks = Vec::new();
         for (layer, block) in d.sequence(model.dimensions.num_layers) {
             let prefix = Decoder::prefix(layer, block);
@@ -106,6 +293,10 @@ impl HostBlocks {
             let norm = |name: &str, norm: &Norm, n: usize| {
                 HostNorm::load(&bundle, &format!("{prefix}.{name}.weight"), norm, n)
             };
+            start.push(match &block.op {
+                Op::Mamba2(m) => vec![0.0; HostMamba::state_len(m)],
+                _ => Vec::new(),
+            });
             let op = match &block.op {
                 Op::Attention(a) => {
                     let place = page_len;
@@ -125,12 +316,12 @@ impl HostBlocks {
                         place,
                     })
                 }
-                Op::Mlp(m) => HostOp::Mlp(HostMlp {
-                    activation: m.activation,
-                    gate: matrix("gate_proj")?,
-                    up: matrix("up_proj")?,
-                    down: matrix("down_proj")?,
-                }),
+                Op::Mamba2(m) => HostOp::Mamba2(HostMamba::load(&bundle, &prefix, m)?),
+                Op::Mlp(m) => {
+                    let mlp = HostMlp::load(&bundle, &format!("{prefix}."), m.activation);
+                    HostOp::Mlp(mlp?)
+                }
+                Op::Moe(m) => HostOp::Moe(HostMoe::load(&bundle, &prefix, m)?),
             };
             let output_norm = block.output_norm.as_ref();
             blocks.push(HostBlock {
@@ -149,10 +340,18 @@ impl HostBlocks {
             head: bundle.dequantize(head)?,
             limits: Limits {
                 vocab: model.dimensions.vocab_size,
-                recurrent: false,
+                recurrent: start.iter().any(|state| !state.is_empty()),
                 ..limits
             },
             tables: vec![Vec::new(); limits.slots],
+            slots: (0..limits.slots)
+                .map(|_| Slot {
+                    state: start.clone(),
+                    drafted: Vec::new(),
+                })
+                .collect(),
+            snapshots: vec![Vec::new(); limits.snapshots],
+            start,
             pages: HashMap::new(),
             watched: Vec::new(),
             page_len,
@@ -238,18 +437,12 @@ impl HostBlocks {
         for at in 0..self.blocks.len() {
             let mut input = x.clone();
             self.blocks[at].norm.apply(&mut input);
+            let state = &mut self.slots[slot].state[at];
             let mut y = match &self.blocks[at].op {
                 HostOp::Attention(_) => self.attend(at, slot, pos, &input),
-                HostOp::Mlp(m) => {
-                    let up = linear(&m.up, &input);
-                    let hidden: Vec<f32> = match m.activation {
-                        Activation::Swiglu => {
-                            let gate = linear(&m.gate, &input);
-                            gate.iter().zip(up).map(|(g, u)| silu(*g) * u).collect()
-                        }
-                    };
-                    linear(&m.down, &hidden)
-                }
+                HostOp::Mamba2(m) => m.apply(state, &input),
+                HostOp::Mlp(m) => m.apply(&input),
+                HostOp::Moe(m) => m.apply(&input),
             };
             if let Some(norm) = &self.blocks[at].output_norm {
                 norm.apply(&mut y);
@@ -272,14 +465,22 @@ impl Executor for HostBlocks {
     }
 
     fn snapshot_bytes(&self) -> usize {
-        0
+        self.start.iter().map(|state| state.len() * 4).sum()
     }
 
-    fn clear_slot(&mut self, _slot: usize) {}
+    fn clear_slot(&mut self, slot: usize) {
+        self.slots[slot].state = self.start.clone();
+        self.slots[slot].drafted.clear();
+    }
 
-    fn save_snapshot(&mut self, _slot: usize, _id: usize) {}
+    fn save_snapshot(&mut self, slot: usize, id: usize) {
+        self.snapshots[id] = self.slots[slot].state.clone();
+    }
 
-    fn load_snapshot(&mut self, _id: usize, _slot: usize) {}
+    fn load_snapshot(&mut self, id: usize, slot: usize) {
+        self.slots[slot].state = self.snapshots[id].clone();
+        self.slots[slot].drafted.clear();
+    }
 
     fn map_page(&mut self, slot: usize, index: usize, page: PageId) {
         let table = &mut self.tables[slot];
@@ -309,9 +510,18 @@ impl Executor for HostBlocks {
         self.watched.iter_mut().for_each(|(_, rows)| rows.clear());
         let mut outputs = Vec::new();
         for s in segments {
+            let slot = &mut self.slots[s.slot];
+            if !slot.drafted.is_empty() {
+                slot.state = slot.drafted.swap_remove(s.replay);
+                slot.drafted.clear();
+            }
             for (i, &token) in s.tokens.iter().enumerate() {
                 let logits = self.forward(s.slot, s.pos + i, token)?;
                 let last = i + 1 == s.tokens.len();
+                if i + 1 >= s.certain && s.certain < s.tokens.len() {
+                    let slot = &mut self.slots[s.slot];
+                    slot.drafted.push(slot.state.clone());
+                }
                 if s.outputs == Outputs::All || (s.outputs == Outputs::Last && last) {
                     outputs.push(if s.greedy {
                         Output::Best(top1_argmax(&logits) as u32)

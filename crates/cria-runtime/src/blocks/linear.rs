@@ -3,6 +3,7 @@
 use crate::RuntimeError;
 use crate::expert_cache::upload_parts;
 use cria_kernels::batch::gemm::{Fuse, Geometry, Matrix, RowCount, gemm};
+use cria_kernels::blocks::experts::{Stack, StackFormat};
 use cria_kernels::blocks::product::{Columns, Fp4Matrix, product_fp4};
 use cria_ocp::{OcpBundle, TensorView};
 use cria_recipes::QuantFormat;
@@ -73,6 +74,57 @@ fn upload(client: &Client, group: &[TensorView<'_>]) -> Result<Weights, RuntimeE
             )));
         }
     })
+}
+
+/// Put matrices of the same shape and format behind each other, one per expert.
+pub(super) fn load_stack(
+    client: &Client,
+    bundle: &OcpBundle,
+    names: Vec<String>,
+) -> Result<(StackFormat, Stack), RuntimeError> {
+    let views = names
+        .iter()
+        .map(|name| Ok(bundle.tensor_view(name)?))
+        .collect::<Result<Vec<_>, RuntimeError>>()?;
+    let first = &views[0];
+    let format = match first.entry.format {
+        QuantFormat::Mxfp4E2m1 => StackFormat::Mxfp4,
+        QuantFormat::Nvfp4E2m1 => StackFormat::Nvfp4,
+        QuantFormat::Bf16 => StackFormat::Bf16,
+        other => {
+            return Err(RuntimeError::Model(format!(
+                "experts cannot be {}",
+                other.as_str()
+            )));
+        }
+    };
+    for v in &views {
+        if v.entry.format != first.entry.format || shape(v)? != shape(first)? {
+            return Err(RuntimeError::Model(format!(
+                "{} differs from {}",
+                v.entry.name, first.entry.name
+            )));
+        }
+    }
+    let data: Vec<_> = views.iter().map(|v| v.data).collect();
+    // The scales of an NVFP4 expert start with its factor.
+    let factor = |v: &TensorView<'_>| v.entry.tensor_scale.unwrap_or(1.0).to_le_bytes();
+    let factors: Vec<_> = views.iter().map(factor).collect();
+    let mut scales = Vec::new();
+    for (v, factor) in views.iter().zip(&factors) {
+        if format == StackFormat::Nvfp4 {
+            scales.push(&factor[..]);
+        }
+        scales.push(v.scales);
+    }
+    if format == StackFormat::Bf16 {
+        scales = vec![&[0; 4]];
+    }
+    let stack = Stack {
+        data: upload_parts(client, &data),
+        scales: upload_parts(client, &scales),
+    };
+    Ok((format, stack))
 }
 
 impl Linear {
