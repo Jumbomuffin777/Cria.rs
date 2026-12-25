@@ -11,12 +11,31 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::time::Instant;
 use sysinfo::{Disks, System};
 
+/// How Vulkan lists a GPU: its kind, and its place among those of the same kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VulkanPlace {
+    Discrete(usize),
+    Integrated(usize),
+    Virtual(usize),
+    Other(usize),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GpuDeviceInfo {
+    /// Number of the GPU in the probe, and also its number for CUDA if it supports that.
     pub index: usize,
     pub name: String,
     pub vendor: String,
     pub vendor_id: u32,
+    /// PCI id of the model, where Vulkan reports it. Different cards can have the same name.
+    #[serde(default)]
+    pub device_id: Option<u32>,
+    #[serde(default)]
+    pub vulkan_place: Option<VulkanPlace>,
+    /// The fewest and the most lanes of a subgroup in Vulkan.
+    #[serde(default)]
+    pub subgroup_lanes: Option<(u32, u32)>,
     pub total_vram_bytes: u64,
     /// Memory that no program uses right now, where the driver reports it.
     #[serde(default)]
@@ -75,12 +94,20 @@ pub struct SystemProbe {
 impl SystemProbe {
     /// The first GPU for CUDA, or else for Vulkan. An integrated one only counts if there is no other.
     pub fn first_gpu(&self, cuda: bool) -> Option<&GpuDeviceInfo> {
-        let fits = |gpu: &&GpuDeviceInfo| match cuda {
+        self.gpus_for(cuda).min_by_key(|gpu| gpu.is_integrated)
+    }
+
+    /// GPU `index`, if it supports CUDA, or else Vulkan.
+    pub fn gpu(&self, cuda: bool, index: usize) -> Option<&GpuDeviceInfo> {
+        self.gpus_for(cuda).find(|gpu| gpu.index == index)
+    }
+
+    fn gpus_for(&self, cuda: bool) -> impl Iterator<Item = &GpuDeviceInfo> {
+        let gpus = self.gpus.iter();
+        gpus.filter(move |gpu| match cuda {
             true => gpu.supports_cuda,
             false => gpu.supports_vulkan,
-        };
-        let gpus = self.gpus.iter().filter(fits);
-        gpus.min_by_key(|gpu| gpu.is_integrated)
+        })
     }
 }
 
@@ -101,6 +128,9 @@ pub fn probe_system(bench_io: bool) -> SystemProbe {
         }) {
             existing.supports_vulkan |= wg.supports_vulkan;
             existing.supports_metal |= wg.supports_metal;
+            existing.device_id = wg.device_id;
+            existing.vulkan_place = wg.vulkan_place;
+            existing.subgroup_lanes = wg.subgroup_lanes;
         } else {
             let mut wg = wg;
             wg.index = gpus.len();
@@ -271,6 +301,9 @@ fn probe_cuda_devices() -> Vec<GpuDeviceInfo> {
                 name,
                 vendor: "nvidia".into(),
                 vendor_id: 0x10DE,
+                device_id: None,
+                vulkan_place: None,
+                subgroup_lanes: None,
                 total_vram_bytes: total_mem as u64,
                 free_vram_bytes: pci_bus_id.as_deref().and_then(crate::nvml::free_bytes),
                 driver_version: driver.clone(),
@@ -333,11 +366,19 @@ fn probe_wgpu_devices() -> Vec<GpuDeviceInfo> {
     });
     let adapters = pollster::block_on(instance.enumerate_adapters(backends));
     let mut out = Vec::new();
+    let mut listed = [0; 4];
     for (i, adapter) in adapters.into_iter().enumerate() {
         let info = adapter.get_info();
-        if info.device_type == wgpu::DeviceType::Cpu {
-            continue;
-        }
+        let (kind, place): (usize, fn(usize) -> VulkanPlace) = match info.device_type {
+            wgpu::DeviceType::DiscreteGpu => (0, VulkanPlace::Discrete),
+            wgpu::DeviceType::IntegratedGpu => (1, VulkanPlace::Integrated),
+            wgpu::DeviceType::VirtualGpu => (2, VulkanPlace::Virtual),
+            wgpu::DeviceType::Other => (3, VulkanPlace::Other),
+            wgpu::DeviceType::Cpu => continue,
+        };
+        let supports_vulkan = info.backend == wgpu::Backend::Vulkan;
+        let vulkan_place = supports_vulkan.then(|| place(listed[kind]));
+        listed[kind] += usize::from(supports_vulkan);
         let vendor = match info.vendor {
             0x10DE => "nvidia",
             0x1002 => "amd",
@@ -352,6 +393,10 @@ fn probe_wgpu_devices() -> Vec<GpuDeviceInfo> {
             name: info.name,
             vendor,
             vendor_id: info.vendor,
+            device_id: Some(info.device),
+            vulkan_place,
+            subgroup_lanes: supports_vulkan
+                .then_some((info.subgroup_min_size, info.subgroup_max_size)),
             total_vram_bytes: total,
             free_vram_bytes: free,
             driver_version: Some(info.driver_info).filter(|d| !d.is_empty()),
@@ -360,7 +405,7 @@ fn probe_wgpu_devices() -> Vec<GpuDeviceInfo> {
             warp_size: None,
             pci_bus_id: None,
             supports_cuda: false,
-            supports_vulkan: info.backend == wgpu::Backend::Vulkan,
+            supports_vulkan,
             supports_metal: info.backend == wgpu::Backend::Metal,
             is_integrated: info.device_type == wgpu::DeviceType::IntegratedGpu,
         });
@@ -474,12 +519,15 @@ fn bench_temp_io() -> (Option<std::path::PathBuf>, Option<f64>, Option<f64>) {
 
 #[cfg(test)]
 #[test]
-fn integrated_gpus_are_the_last_choice() {
+fn integrated_gpus_are_the_last_choice_but_can_be_chosen() {
     let gpu = |index: usize, is_integrated: bool, supports_cuda: bool| GpuDeviceInfo {
         index,
         name: String::new(),
         vendor: String::new(),
         vendor_id: 0,
+        device_id: None,
+        vulkan_place: None,
+        subgroup_lanes: None,
         total_vram_bytes: 0,
         free_vram_bytes: None,
         driver_version: None,
@@ -492,23 +540,21 @@ fn integrated_gpus_are_the_last_choice() {
         supports_metal: false,
         is_integrated,
     };
-    let first = |gpus: &[GpuDeviceInfo], cuda: bool| {
-        let probe = SystemProbe {
-            gpus: gpus.to_vec(),
-            peer_links: Vec::new(),
-            cpu: CpuInfo {
-                brand: String::new(),
-                physical_cores: 0,
-                logical_threads: 0,
-                simd_features: Vec::new(),
-            },
-            total_ram_bytes: 0,
-            available_ram_bytes: 0,
-            available_commit_bytes: None,
-            storage: Vec::new(),
-        };
-        probe.first_gpu(cuda).map(|gpu| gpu.index)
+    let probe = |gpus: &[GpuDeviceInfo]| SystemProbe {
+        gpus: gpus.to_vec(),
+        peer_links: Vec::new(),
+        cpu: CpuInfo {
+            brand: String::new(),
+            physical_cores: 0,
+            logical_threads: 0,
+            simd_features: Vec::new(),
+        },
+        total_ram_bytes: 0,
+        available_ram_bytes: 0,
+        available_commit_bytes: None,
+        storage: Vec::new(),
     };
+    let first = |gpus: &[GpuDeviceInfo], cuda| probe(gpus).first_gpu(cuda).map(|gpu| gpu.index);
     let [shared, amd, nvidia] = [
         gpu(0, true, false),
         gpu(1, false, false),
@@ -519,6 +565,15 @@ fn integrated_gpus_are_the_last_choice() {
     assert_eq!(first(&all, true), Some(2));
     assert_eq!(first(&all[..1], false), Some(0));
     assert_eq!(first(&all[..1], true), None);
+    let chosen = |cuda, index| probe(&all).gpu(cuda, index).map(|gpu| gpu.index);
+    assert_eq!(
+        [0, 1, 2, 3].map(|i| chosen(false, i)),
+        [Some(0), Some(1), Some(2), None]
+    );
+    assert_eq!(
+        [0, 1, 2, 3].map(|i| chosen(true, i)),
+        [None, None, Some(2), None]
+    );
 }
 
 #[cfg(test)]

@@ -32,6 +32,9 @@ pub struct ServeArgs {
     name: Option<String>,
     #[arg(long, default_value = "cuda")]
     backend: String,
+    /// GPU to use, by its number in `cria probe`. By default it is the first discrete one.
+    #[arg(long)]
+    gpu: Option<usize>,
     /// Requests that run at once. Up to 64 more wait.
     #[arg(long, default_value_t = 4)]
     slots: usize,
@@ -109,7 +112,7 @@ pub fn run(args: ServeArgs) -> Result<()> {
         sampling: Sampling::from_dir(&args.bundle)?,
         key,
     };
-    let backend = args.backend;
+    let (backend, gpu) = (args.backend, args.gpu);
     Runtime::new()?.block_on(async {
         // Loading takes a while, so find out first whether the address is free.
         let listener = TcpListener::bind((args.host, args.port)).await;
@@ -118,8 +121,7 @@ pub fn run(args: ServeArgs) -> Result<()> {
         let started = Instant::now();
         let (engine, mut ended) = Engine::start(move || {
             let fail = |e: anyhow::Error| RuntimeError::Model(format!("{e:#}"));
-            let client = crate::open_cubecl_client(&backend).map_err(fail)?;
-            let (probe, gpu) = crate::probe_backend(&backend).map_err(fail)?;
+            let (client, probe, gpu) = crate::open_gpu(&backend, gpu).map_err(fail)?;
             let serving = open_serving(bundle, client, &probe, gpu, &options)?;
             crate::print_serving(&serving);
             Ok(serving.slots)

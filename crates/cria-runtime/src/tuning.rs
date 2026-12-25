@@ -64,8 +64,12 @@ pub struct TuneDevice {
 
 impl TuneDevice {
     pub fn new(gpu: &GpuDeviceInfo, backend: &str) -> Self {
+        let device = match gpu.device_id {
+            Some(id) => format!("{} ({id:04x})", gpu.name),
+            None => gpu.name.clone(),
+        };
         Self {
-            device: gpu.name.clone(),
+            device,
             backend: backend.into(),
             driver: gpu.driver_version.clone().unwrap_or_default(),
             kernels: format!("{:016x}", cria_kernels::batch::kernel_revision()),
