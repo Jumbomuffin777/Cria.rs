@@ -69,6 +69,47 @@ fn planned(model: &ModelRecipe, slots: usize, context: usize) -> u64 {
     batch_memory(model, &shape).total()
 }
 
+/// Loads every model on a machine without a GPU. A software driver has fewer lanes than the kernels need, so
+/// results mean nothing there. But weights, buffers and compiled kernels are the same as on a GPU.
+#[cfg(feature = "vulkan")]
+#[test]
+#[ignore = "for machines without a GPU: needs a software Vulkan driver"]
+fn models_load_without_a_gpu() {
+    use cubecl::device::{WgpuBackend, WgpuDevice, WgpuDeviceKind};
+    let driver = WgpuDevice::new(WgpuDeviceKind::Cpu).on(WgpuBackend::Vulkan);
+    let client = cubecl::Device::Wgpu(driver).client();
+    let temp = tempfile::tempdir().unwrap();
+    let mut failed = Vec::new();
+    for family in FAMILIES {
+        for quant in family.quants {
+            let name = format!("{} as {quant:?}", family.name);
+            let load = || {
+                let bundle = common::open(temp.path(), family, *quant);
+                let config = config(&bundle.manifest.model_recipe, 2, 64, false);
+                let mut engine = BlockEngine::new(bundle, client.clone(), config).unwrap();
+                assert_eq!(
+                    engine.device_bytes() as u64,
+                    planned(engine.model(), 2, 64),
+                    "allocated and planned bytes"
+                );
+                // Only longer sequences are searched. Without enough lanes, a search could leave its buffers.
+                let tokens = tokens(5, family.vocab);
+                (0..2).for_each(|slot| map(&mut engine, slot));
+                let segments = [0, 1].map(|slot| segment(slot, &tokens, 0, 4));
+                assert_eq!(engine.step(&segments).unwrap().len(), 8);
+                if family.draft {
+                    guess(&mut engine, 0, &tokens, 0, 4);
+                }
+            };
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(load)) {
+                Ok(()) => println!("{name}: loaded as planned, and all kernels of a step ran"),
+                Err(_) => failed.push(name),
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
 /// Every step shape gives the same bits, recorded or not, and they are close to exact arithmetic.
 #[test]
 fn device_matches_the_host() {

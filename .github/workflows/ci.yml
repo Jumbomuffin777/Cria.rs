@@ -46,3 +46,13 @@ jobs:
         env:
           CRIA_TINY: ${{ runner.temp }}/tiny
           CRIA_CHATS: ${{ runner.temp }}/chats
+  # There is no GPU here. But a software driver can load every small model and compile its kernels.
+  device:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy libvulkan1 mesa-vulkan-drivers
+      - run: cargo test -p cria-cli --features vulkan --test blocks_v05_parity --locked models_load_without_a_gpu -- --ignored --nocapture
