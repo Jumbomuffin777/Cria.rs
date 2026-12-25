@@ -265,8 +265,20 @@ impl CriaTokenizer {
         if model.qwen4.is_some() {
             return self.encode_qwen4_chat(messages, tools, effort, true);
         }
-        let thinking = effort != ReasoningEffort::Off;
-        self.encode(&self.apply_chat_template(messages, tools, true, thinking)?)
+        if !tools.is_empty() {
+            self.check_calls()?;
+        }
+        self.encode_prompt(&self.apply_chat_template(messages, tools, true, effort)?)
+    }
+
+    /// Only calls between `<tool_call>` tags are found in an answer, written as JSON or like Qwen does.
+    fn check_calls(&self) -> Result<(), RuntimeError> {
+        if self.template_has("<tool_call>") && !self.template_has("<arg_key>") {
+            return Ok(());
+        }
+        Err(RuntimeError::Model(
+            "this model writes tool calls in a format that is not supported yet".into(),
+        ))
     }
 
     /// Tokens that start a call of the function `name`, or of whichever one the model picks.
@@ -275,6 +287,9 @@ impl CriaTokenizer {
         model: &ModelRecipe,
         name: Option<&str>,
     ) -> Result<Vec<u32>, RuntimeError> {
+        if model.qwen4.is_none() {
+            self.check_calls()?;
+        }
         let mark = self.control_token("<tool_call>");
         let mark =
             mark.ok_or_else(|| RuntimeError::Model("this model has no tool calls".into()))?;
