@@ -74,6 +74,36 @@ fn kept(source: &SafetensorsSource, format: QuantFormat) -> usize {
         .count()
 }
 
+/// One tensor more, one less, or one of another shape is an error.
+fn notices_changes(tensors: &[(String, Dtype, Vec<usize>)], model: &ModelRecipe, name: &str) {
+    let refused = |tensors: Vec<_>| {
+        let source = SafetensorsSource::from_headers(tensors, model);
+        source
+            .and_then(|s| validate_text_tensors(&s, model))
+            .is_err()
+    };
+    let tensors = tensors.to_vec();
+    assert!(!refused(tensors.clone()));
+    let at = tensors.iter().position(|t| t.0 == name).unwrap();
+    let mut changed = tensors.clone();
+    changed[at].2[0] += 1;
+    assert!(refused(changed));
+    let mut changed = tensors.clone();
+    changed.remove(at);
+    assert!(refused(changed));
+    let mut changed = tensors.clone();
+    changed.push(("extra.weight".into(), Dtype::BF16, vec![1]));
+    assert!(refused(changed));
+    let mut changed = tensors;
+    changed[at].0 = name.replace("proj", "other");
+    assert!(refused(changed));
+}
+
+fn recipe(name: &str) -> QuantRecipe {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../recipes/quants");
+    QuantRecipe::from_file(root.join(name)).unwrap()
+}
+
 /// Lay out a bundle, and check that every weight is in it with its published codes.
 fn dry_run(source: &SafetensorsSource, model: &ModelRecipe) {
     let options = PackOptions::default();
@@ -103,30 +133,36 @@ fn muse_glimmer_15_30b_nvfp4() {
     assert_eq!(skipped["vision encoder"], count - 627 - 2 * 418 - 3 * 52);
     dry_run(&source, &model);
 
-    // One tensor more, one less, or one of another shape is an error.
-    let refused = |tensors: Vec<_>| {
-        let source = SafetensorsSource::from_headers(tensors, &model);
-        source
-            .and_then(|s| validate_text_tensors(&s, &model))
-            .is_err()
-    };
-    assert!(!refused(tensors.clone()));
     let name = "model.language_model.layers.7.self_attn.gate_proj.weight";
-    let at = tensors.iter().position(|t| t.0 == name).unwrap();
-    let mut changed = tensors.clone();
-    changed[at].2[0] += 1;
-    assert!(refused(changed));
-    let mut changed = tensors.clone();
-    changed.remove(at);
-    assert!(refused(changed));
-    let mut changed = tensors.clone();
-    changed.push((
-        "model.language_model.extra.weight".into(),
-        Dtype::BF16,
-        vec![1],
-    ));
-    assert!(refused(changed));
-    let mut changed = tensors;
-    changed[at].0 = name.replace("gate_proj", "other_proj");
-    assert!(refused(changed));
+    notices_changes(&tensors, &model, name);
+}
+
+#[test]
+fn nemotron_cascade_3_30b_a3b() {
+    let Published { tensors, model } = published("nemotron-cascade-3-30b-a3b");
+    let source = SafetensorsSource::from_headers(tensors.clone(), &model).unwrap();
+    // There is nothing but text, in BF16 except for the biases of the routers.
+    assert_eq!(validate_text_tensors(&source, &model).unwrap(), 6243);
+    assert_eq!(tensors.len(), 6243);
+    assert_eq!(kept(&source, QuantFormat::Fp32), 23);
+    assert_eq!(kept(&source, QuantFormat::Bf16), 6243 - 23);
+    dry_run(&source, &model);
+    let name = "backbone.layers.1.mixer.experts.5.up_proj.weight";
+    notices_changes(&tensors, &model, name);
+
+    // Four-bit experts bring it to a size for one GPU.
+    let quant = recipe("nvfp4-moe-mxfp8-attn.toml");
+    let options = PackOptions::default();
+    let (manifest, report) = plan_bundle(&source, &model, &quant, &options).unwrap();
+    assert_eq!(report.format_counts["nvfp4_e2m1"], 23 * 128 * 2);
+    assert_eq!(report.format_counts["fp32"], 23);
+    assert_eq!(manifest.expert_slices.len(), 23 * 128);
+    assert!((18 << 30..19 << 30).contains(&report.total_output_bytes));
+    let format = |name: &str| {
+        let tensor = manifest.tensors.iter().find(|t| t.name == name);
+        tensor.unwrap().format
+    };
+    assert_eq!(format("model.layers.0.linear_attn.D"), QuantFormat::Bf16);
+    let name = "model.layers.0.linear_attn.in_proj.weight";
+    assert_eq!(format(name), QuantFormat::Mxfp8E4m3);
 }

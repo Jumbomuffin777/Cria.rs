@@ -9,6 +9,11 @@ format = "bf16"
 tier_hint = "vram"
 pack_layout = "row_major"
 
+# Published in full precision, because it decides between experts with close scores
+[[rules]]
+match = ["*.mlp.gate.bias"]
+format = "fp32"
+
 [[rules]]
 match = [
     "*norm*",
@@ -23,6 +28,7 @@ match = [
     "*vision*",
     "*conv1d*",
     "*A_log*",
+    "*.linear_attn.D",
     "*dt_bias*",
 ]
 format = "bf16"

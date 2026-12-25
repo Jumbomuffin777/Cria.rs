@@ -553,6 +553,7 @@ impl TensorSource for SafetensorsSource {
             }
             (Codes::Plain, Dtype::BF16) => Some(QuantFormat::Bf16),
             (Codes::Plain, Dtype::F16) => Some(QuantFormat::Fp16),
+            (Codes::Plain, Dtype::F32) => Some(QuantFormat::Fp32),
             _ => None,
         }
     }

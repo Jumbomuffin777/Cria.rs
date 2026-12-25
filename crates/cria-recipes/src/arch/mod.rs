@@ -5,9 +5,11 @@
 //! of bundles. To support a new family, add it to [`FAMILIES`].
 
 mod muse_glimmer;
+mod nemotron_h;
 mod qwen;
 
 pub use muse_glimmer::MuseGlimmer;
+pub use nemotron_h::NemotronH;
 pub use qwen::Qwen;
 
 use crate::{LogicalTensorSpec, ModelRecipe, RecipeError};
@@ -77,7 +79,7 @@ pub trait ModelArchitecture: Sync {
 }
 
 /// All known families.
-pub const FAMILIES: &[&dyn ModelArchitecture] = &[&Qwen, &MuseGlimmer];
+pub const FAMILIES: &[&dyn ModelArchitecture] = &[&Qwen, &MuseGlimmer, &NemotronH];
 
 /// The family of a recipe. Unknown names stand for standard decoders.
 pub fn of(model: &ModelRecipe) -> &'static dyn ModelArchitecture {

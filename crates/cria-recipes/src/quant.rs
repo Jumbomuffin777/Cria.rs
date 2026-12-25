@@ -25,6 +25,8 @@ pub enum QuantFormat {
     Bf16,
     /// IEEE Float 16 (unblocked) -> 16.0 bpp.
     Fp16,
+    /// IEEE Float 32, for the few values that are published in full precision -> 32.0 bpp.
+    Fp32,
     /// Unblocked FP8 E4M3 (optional per-tensor F32 scale) -> 8.0 bpp.
     Fp8E4m3,
     /// Unblocked FP8 E5M2 (optional per-tensor F32 scale) -> 8.0 bpp.
@@ -86,7 +88,7 @@ impl QuantFormat {
             | Self::Mxfp8E4m3
             | Self::Mxfp8E5m2 => 32,
             Self::Nvfp4E2m1 => 16,
-            Self::Bf16 | Self::Fp16 | Self::Fp8E4m3 | Self::Fp8E5m2 => 0,
+            Self::Bf16 | Self::Fp16 | Self::Fp32 | Self::Fp8E4m3 | Self::Fp8E5m2 => 0,
         }
     }
 
@@ -98,7 +100,9 @@ impl QuantFormat {
             | Self::Mxfp8E4m3
             | Self::Mxfp8E5m2 => ScaleDtype::Ue8m0,
             Self::Nvfp4E2m1 => ScaleDtype::E4m3,
-            Self::Bf16 | Self::Fp16 | Self::Fp8E4m3 | Self::Fp8E5m2 => ScaleDtype::None,
+            Self::Bf16 | Self::Fp16 | Self::Fp32 | Self::Fp8E4m3 | Self::Fp8E5m2 => {
+                ScaleDtype::None
+            }
         }
     }
 
@@ -117,6 +121,7 @@ impl QuantFormat {
             Self::Mxfp6E3m2 | Self::Mxfp6E2m3 => 6.25,
             Self::Mxfp8E4m3 | Self::Mxfp8E5m2 => 8.25,
             Self::Bf16 | Self::Fp16 => 16.0,
+            Self::Fp32 => 32.0,
             Self::Fp8E4m3 | Self::Fp8E5m2 => 8.0,
         }
     }
@@ -170,6 +175,11 @@ impl QuantFormat {
                 data_bytes: rows * cols * 2,
                 scale_bytes: 0,
             },
+            Self::Fp32 => PackedSizes {
+                padded_cols: cols,
+                data_bytes: rows * cols * 4,
+                scale_bytes: 0,
+            },
             Self::Fp8E4m3 | Self::Fp8E5m2 => PackedSizes {
                 padded_cols: cols,
                 data_bytes: rows * cols,
@@ -188,6 +198,7 @@ impl QuantFormat {
             Self::Mxfp8E5m2 => "mxfp8_e5m2",
             Self::Bf16 => "bf16",
             Self::Fp16 => "fp16",
+            Self::Fp32 => "fp32",
             Self::Fp8E4m3 => "fp8_e4m3",
             Self::Fp8E5m2 => "fp8_e5m2",
         }

@@ -60,7 +60,9 @@ pub struct Block {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Op {
     Attention(Attention),
+    Mamba2(Mamba2),
     Mlp(Mlp),
+    Moe(Moe),
 }
 
 /// Attention with groups of query heads that share keys and values.
@@ -86,6 +88,26 @@ pub struct Attention {
     pub gate: bool,
 }
 
+/// Mamba-2: every head has a state vector per channel, which fades and takes up its input. A short
+/// causal convolution runs before it.
+///
+/// `in_proj` gives gates and inputs for all channels, then the state's input and output weights for
+/// each group of heads, then a time step per head.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Mamba2 {
+    pub heads: usize,
+    /// Channels per head.
+    pub head_dim: usize,
+    /// Values per channel's state vector.
+    pub state: usize,
+    /// Groups of heads with the same input and output weights. Each group has a norm of its own.
+    pub groups: usize,
+    /// Tokens that the convolution sees.
+    pub kernel: usize,
+    /// Epsilon of the norm behind the gates.
+    pub eps: f64,
+}
+
 /// Feed-forward block.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Mlp {
@@ -98,7 +120,41 @@ pub struct Mlp {
 pub enum Activation {
     /// `silu(gate_proj * x) * (up_proj * x)`
     Swiglu,
+    /// `max(up_proj * x, 0)²`
+    SquaredRelu,
 }
+
+/// Mixture of experts: a router picks a few feed-forward blocks per token.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Moe {
+    pub experts: usize,
+    /// Experts per token.
+    pub picks: usize,
+    /// Hidden channels of an expert.
+    pub hidden: usize,
+    pub activation: Activation,
+    pub router: Router,
+    /// Hidden channels of an expert that every token uses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared: Option<usize>,
+}
+
+/// Scores are `sigmoid(gate * x)`. The experts with the best scores are picked.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Router {
+    /// Add a learned value to every score, for the choice alone.
+    #[serde(default)]
+    pub bias: bool,
+    /// Divide the scores of the picked experts by their sum.
+    #[serde(default)]
+    pub normalize: bool,
+    /// Factor of the resulting weights.
+    #[serde(default = "one")]
+    pub scale: f64,
+}
+
+/// A weight of a block: name inside the block, shape, what it is for, and its expert.
+type Weight = (String, Vec<usize>, TensorCategory, Option<usize>);
 
 fn yes() -> bool {
     true
@@ -113,7 +169,8 @@ impl Op {
     pub fn part(&self) -> &'static str {
         match self {
             Self::Attention(_) => "self_attn",
-            Self::Mlp(_) => "mlp",
+            Self::Mamba2(_) => "linear_attn",
+            Self::Mlp(_) | Self::Moe(_) => "mlp",
         }
     }
 
@@ -130,44 +187,122 @@ impl Op {
                     return invalid("invalid attention dimensions");
                 }
             }
+            Self::Mamba2(m) => {
+                if m.heads == 0
+                    || m.head_dim == 0
+                    || m.state == 0
+                    || m.groups == 0
+                    || !m.heads.is_multiple_of(m.groups)
+                    || m.kernel < 2
+                {
+                    return invalid("invalid Mamba-2 dimensions");
+                }
+            }
             Self::Mlp(m) => {
                 if m.hidden == 0 {
                     return invalid("a feed-forward block needs hidden channels");
+                }
+            }
+            Self::Moe(m) => {
+                if m.hidden == 0 || m.picks == 0 || m.picks > m.experts || m.shared == Some(0) {
+                    return invalid("invalid numbers of experts or hidden channels");
                 }
             }
         }
         Ok(())
     }
 
-    /// Weights without the block's norms: name, shape and category.
-    fn weights(&self, h: usize) -> Vec<(&'static str, Vec<usize>, TensorCategory)> {
-        use TensorCategory::{Attention, Norm, SharedExpert};
+    /// Weights without the block's norms.
+    fn weights(&self, h: usize) -> Vec<Weight> {
+        use TensorCategory::{LinearAttention, Norm, RoutedExpert, Router, SharedExpert};
+        let mut weights: Vec<Weight> = Vec::new();
+        let mut add = |name: &str, shape: &[usize], category| {
+            weights.push((name.to_string(), shape.to_vec(), category, None));
+        };
         match self {
             Self::Attention(a) => {
+                let attention = TensorCategory::Attention;
                 let (queries, keys) = (a.heads * a.head_dim, a.kv_heads * a.head_dim);
-                let mut weights = vec![
-                    ("q_proj.weight", vec![queries, h], Attention),
-                    ("k_proj.weight", vec![keys, h], Attention),
-                    ("v_proj.weight", vec![keys, h], Attention),
-                    ("o_proj.weight", vec![h, queries], Attention),
-                ];
+                add("q_proj.weight", &[queries, h], attention);
+                add("k_proj.weight", &[keys, h], attention);
+                add("v_proj.weight", &[keys, h], attention);
+                add("o_proj.weight", &[h, queries], attention);
                 if a.gate {
-                    weights.push(("gate_proj.weight", vec![queries, h], Attention));
+                    add("gate_proj.weight", &[queries, h], attention);
                 }
                 if a.head_norm.is_some_and(|n| n.weight) {
-                    weights.push(("q_norm.weight", vec![a.head_dim], Norm));
-                    weights.push(("k_norm.weight", vec![a.head_dim], Norm));
+                    add("q_norm.weight", &[a.head_dim], Norm);
+                    add("k_norm.weight", &[a.head_dim], Norm);
                 }
-                weights
             }
-            Self::Mlp(m) => match m.activation {
-                Activation::Swiglu => vec![
-                    ("gate_proj.weight", vec![m.hidden, h], SharedExpert),
-                    ("up_proj.weight", vec![m.hidden, h], SharedExpert),
-                    ("down_proj.weight", vec![h, m.hidden], SharedExpert),
-                ],
-            },
+            Self::Mamba2(m) => {
+                let inner = m.inner();
+                add("in_proj.weight", &[m.inputs(), h], LinearAttention);
+                add("conv1d.weight", &[m.mixed(), 1, m.kernel], LinearAttention);
+                add("conv1d.bias", &[m.mixed()], LinearAttention);
+                for name in ["A_log", "D", "dt_bias"] {
+                    add(name, &[m.heads], LinearAttention);
+                }
+                add("norm.weight", &[inner], Norm);
+                add("out_proj.weight", &[h, inner], LinearAttention);
+            }
+            Self::Mlp(m) => {
+                for (name, rows, columns) in m.activation.matrices(m.hidden, h) {
+                    add(
+                        &format!("{name}_proj.weight"),
+                        &[rows, columns],
+                        SharedExpert,
+                    );
+                }
+            }
+            Self::Moe(m) => {
+                add("gate.weight", &[m.experts, h], Router);
+                if m.router.bias {
+                    add("gate.bias", &[m.experts], Router);
+                }
+                if let Some(hidden) = m.shared {
+                    for (name, rows, columns) in m.activation.matrices(hidden, h) {
+                        let name = format!("shared_expert.{name}_proj.weight");
+                        add(&name, &[rows, columns], SharedExpert);
+                    }
+                }
+                for e in 0..m.experts {
+                    for (name, rows, columns) in m.activation.matrices(m.hidden, h) {
+                        let name = format!("experts.{e}.{name}_proj.weight");
+                        weights.push((name, vec![rows, columns], RoutedExpert, Some(e)));
+                    }
+                }
+            }
         }
+        weights
+    }
+}
+
+impl Activation {
+    /// Name, rows and columns of the matrices around this activation.
+    pub fn matrices(self, hidden: usize, h: usize) -> Vec<(&'static str, usize, usize)> {
+        let mut matrices = vec![("up", hidden, h), ("down", h, hidden)];
+        if self == Self::Swiglu {
+            matrices.insert(0, ("gate", hidden, h));
+        }
+        matrices
+    }
+}
+
+impl Mamba2 {
+    /// Channels of all heads.
+    pub fn inner(&self) -> usize {
+        self.heads * self.head_dim
+    }
+
+    /// Channels that go through the convolution: inputs, and the state's input and output weights.
+    pub fn mixed(&self) -> usize {
+        self.inner() + 2 * self.groups * self.state
+    }
+
+    /// Rows of the input projection: gates, the convolution's channels, and time steps.
+    pub fn inputs(&self) -> usize {
+        self.inner() + self.mixed() + self.heads
     }
 }
 
@@ -217,13 +352,13 @@ impl Decoder {
     pub(crate) fn tensors(&self, d: &ModelDimensions) -> Vec<LogicalTensorSpec> {
         let h = d.hidden_size;
         let mut specs = Vec::new();
-        let mut add = |name: String, shape: Vec<usize>, category, layer| {
+        let mut add = |name: String, shape: Vec<usize>, category, layer, expert| {
             specs.push(LogicalTensorSpec {
                 name,
                 shape,
                 category,
                 layer,
-                expert: None,
+                expert,
             })
         };
         let embedding = "model.embed_tokens.weight".to_string();
@@ -231,6 +366,7 @@ impl Decoder {
             embedding,
             vec![d.vocab_size, h],
             TensorCategory::Embedding,
+            None,
             None,
         );
         for (l, block) in self.sequence(d.num_layers) {
@@ -242,20 +378,21 @@ impl Decoder {
             for (name, norm) in norms {
                 if norm.is_some_and(|n| n.weight) {
                     let name = format!("{prefix}.{name}.weight");
-                    add(name, vec![h], TensorCategory::Norm, Some(l));
+                    add(name, vec![h], TensorCategory::Norm, Some(l), None);
                 }
             }
-            for (name, shape, category) in block.op.weights(h) {
-                add(format!("{prefix}.{name}"), shape, category, Some(l));
+            for (name, shape, category, expert) in block.op.weights(h) {
+                add(format!("{prefix}.{name}"), shape, category, Some(l), expert);
             }
         }
         if self.output.norm.weight {
             let name = "model.norm.weight".to_string();
-            add(name, vec![h], TensorCategory::Norm, None);
+            add(name, vec![h], TensorCategory::Norm, None, None);
         }
         if !d.tie_word_embeddings {
             let name = "lm_head.weight".to_string();
-            add(name, vec![d.vocab_size, h], TensorCategory::LmHead, None);
+            let shape = vec![d.vocab_size, h];
+            add(name, shape, TensorCategory::LmHead, None, None);
         }
         specs
     }

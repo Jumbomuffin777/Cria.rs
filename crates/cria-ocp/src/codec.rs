@@ -419,6 +419,7 @@ pub(crate) fn quantize_chunk(
                 }
             }
         }
+        QuantFormat::Fp32 => data.copy_from_slice(bytemuck::cast_slice(values)),
         QuantFormat::Fp8E4m3 => {
             let amax = if let Some(max) = global_amax {
                 max
@@ -711,6 +712,11 @@ pub fn dequantize_tensor(
                 *dst = f16::from_le_bytes([data[i * 2], data[i * 2 + 1]]).to_f32();
             }
         }
+        QuantFormat::Fp32 => {
+            for (bytes, dst) in data.as_chunks::<4>().0.iter().zip(&mut out) {
+                *dst = f32::from_le_bytes(*bytes);
+            }
+        }
         QuantFormat::Fp8E4m3 => {
             let s = tensor_scale.unwrap_or(1.0);
             for (i, dst) in out.iter_mut().enumerate() {
@@ -985,6 +991,7 @@ mod tests {
             QuantFormat::Fp8E5m2,
             QuantFormat::Bf16,
             QuantFormat::Fp16,
+            QuantFormat::Fp32,
         ] {
             let q = quantize_tensor(&src, &[rows, cols], fmt).unwrap();
             let dq = dequantize_tensor(

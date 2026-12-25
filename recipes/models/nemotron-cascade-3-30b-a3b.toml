@@ -1,0 +1,57 @@
+schema_version = 1
+
+[meta]
+id = "nemotron-cascade-3-30b-a3b"
+family = "nemotron_h"
+display_name = "Nemotron Cascade 3 30B A3B"
+
+[dimensions]
+vocab_size = 131072
+hidden_size = 2688
+num_layers = 52
+intermediate_size = 1856
+rms_norm_eps = 1e-5
+tie_word_embeddings = false
+max_position_embeddings = 1048576
+
+[decoder]
+layers = [
+    ["mamba"], ["experts"], ["mamba"], ["experts"], ["mamba"], ["attention"],
+    ["experts"], ["mamba"], ["experts"], ["mamba"], ["experts"], ["mamba"], ["attention"],
+    ["experts"], ["mamba"], ["experts"], ["mamba"], ["experts"], ["mamba"], ["attention"],
+    ["experts"], ["mamba"], ["experts"], ["mamba"], ["experts"], ["mamba"], ["attention"],
+    ["experts"], ["mamba"], ["experts"], ["mamba"], ["experts"], ["mamba"], ["attention"],
+    ["experts"], ["mamba"], ["experts"], ["mamba"], ["experts"], ["mamba"], ["experts"], ["mamba"], ["attention"],
+    ["experts"], ["mamba"], ["experts"], ["mamba"], ["experts"], ["mamba"], ["experts"], ["mamba"], ["experts"],
+]
+
+[decoder.output]
+norm = { eps = 1e-5 }
+
+[decoder.blocks.mamba]
+type = "mamba2"
+norm = { eps = 1e-5 }
+heads = 64
+head_dim = 64
+state = 128
+groups = 8
+kernel = 4
+eps = 1e-5
+
+# Without rotary positions. The Mamba-2 layers tell tokens apart by their order.
+[decoder.blocks.attention]
+type = "attention"
+norm = { eps = 1e-5 }
+heads = 32
+kv_heads = 2
+head_dim = 128
+
+[decoder.blocks.experts]
+type = "moe"
+norm = { eps = 1e-5 }
+experts = 128
+picks = 6
+hidden = 1856
+activation = "squared_relu"
+router = { bias = true, normalize = true, scale = 2.5 }
+shared = 3712
