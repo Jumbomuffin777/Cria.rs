@@ -3,7 +3,7 @@
 //! Every buffer is allocated once, so a step can be recorded and replayed. Slots share one pool of
 //! pages for the keys and values of all attention blocks.
 
-use super::linear::{Linear, load_heads, load_stack};
+use super::linear::{Linear, load_groups, load_heads, load_stack};
 use super::lookup::LookupTable;
 use super::{
     HyperMix, Mix, Passes, decoder, delta_convolution, embedding, ends, finish_logits,
@@ -30,16 +30,22 @@ use cria_kernels::blocks::delta::{DeltaShape, DeltaWeights, delta_product};
 use cria_kernels::blocks::draft::join;
 use cria_kernels::blocks::experts::{Choice, ExpertStacks, choose, collect, run_experts};
 use cria_kernels::blocks::gate::{Gates, GroupNorm, gate};
-use cria_kernels::blocks::hyper::OwnWeights;
-use cria_kernels::blocks::index::{IndexBuffers, IndexPages, IndexShape, Pool, index_tokens};
-use cria_kernels::blocks::latent::{LatentBuffers, LatentShape, LatentWeights, attend, keep, turn};
+use cria_kernels::blocks::hyper::{OwnWeights, Waiting, Weighting};
+use cria_kernels::blocks::index::{
+    AreaBuffers, AreaShape, IndexBuffers, IndexPages, IndexShape, Pool, keep_keys, pick_keys,
+};
+use cria_kernels::blocks::latent::{
+    HeadMatrices, LatentBuffers, LatentShape, LatentWeights, attend, head_products, keep, turn,
+};
 use cria_kernels::blocks::lookup::{TakeWeights, take_up};
 use cria_kernels::blocks::loops::{LoopBuffers, add, enter, scale, settle};
 use cria_kernels::blocks::mamba::{MambaShape, MambaWeights, mamba};
 use cria_kernels::blocks::norm::{layer_norm, rms_norm};
+use cria_kernels::blocks::round::{Rounding, round};
 use cria_kernels::blocks::stream::{Added, NormWeights, Reading, Stream};
+use cria_kernels::blocks::vector::{self, Distant, GroupShape, VectorBuffers, VectorShape};
 use cria_ocp::OcpBundle;
-use cria_recipes::{Decoder, LookupForm, Mixing, ModelRecipe, Op, Positions, StepOrder};
+use cria_recipes::{Decoder, LookupForm, Mixing, ModelRecipe, Op, Positions, Score, StepOrder};
 use cubecl::bytes::Bytes;
 use cubecl::prelude::*;
 use cubecl::server::Handle;
@@ -124,6 +130,55 @@ struct DeviceLookup {
     weights: TakeWeights,
 }
 
+/// Makes vectors and keys for groups of tokens.
+struct DeviceMaker {
+    /// What a token adds to its group, and its weights if the group has more tokens.
+    parts: Linear,
+    norm: Handle,
+    keys: Linear,
+    /// A one for every channel of a vector, and then the factors of the keys' norm.
+    factors: Handle,
+    /// Index of the rotation table for the groups' first tokens.
+    rope: usize,
+}
+
+/// Picks groups, for its block and those behind it.
+struct DevicePicker {
+    shape: IndexShape,
+    queries: Linear,
+    heads: Linear,
+    /// Areas, and whether this index chooses them.
+    areas: Option<(AreaShape, bool)>,
+}
+
+/// Groups that a block reads. The last block that makes some keeps them in its own pages.
+#[derive(Clone)]
+struct DeviceGroups {
+    shape: GroupShape,
+    cache: Handle,
+    /// How many the last index has picked for a long row.
+    picks: usize,
+}
+
+struct DeviceVector {
+    shape: VectorShape,
+    pages: PageShape,
+    /// What the queries are made from, and the vector to keep, as one projection. Then the factors of both
+    /// norms.
+    proj: Linear,
+    factors: Handle,
+    queries: Linear,
+    /// Index of the rotation table.
+    rope: usize,
+    cache: Handle,
+    maker: Option<DeviceMaker>,
+    picker: Option<DevicePicker>,
+    groups: Option<DeviceGroups>,
+    sinks: Handle,
+    out_down: HeadMatrices,
+    out_up: Linear,
+}
+
 struct DeviceDelta {
     shape: DeltaShape,
     weights: DeltaWeights,
@@ -169,6 +224,7 @@ enum DeviceOp {
     Mamba(DeviceMamba),
     Mlp(DeviceMlp),
     Moe(DeviceMoe),
+    Vector(DeviceVector),
 }
 
 impl DeviceOp {
@@ -176,7 +232,11 @@ impl DeviceOp {
     fn has_state(&self) -> bool {
         matches!(
             self,
-            Self::Attention(_) | Self::Delta(_) | Self::Latent(_) | Self::Mamba(_)
+            Self::Attention(_)
+                | Self::Delta(_)
+                | Self::Latent(_)
+                | Self::Mamba(_)
+                | Self::Vector(_)
         )
     }
 }
@@ -258,6 +318,7 @@ struct Buffers {
     early: Handle,
     experts: Option<ExpertBuffers>,
     index: Option<IndexBuffers>,
+    areas: Option<AreaBuffers>,
     logits: Handle,
     picks: Handle,
 }
@@ -336,19 +397,22 @@ fn activation(a: cria_recipes::Activation, limit: Option<f64>) -> Activation {
     }
 }
 
-/// The weights of streams that weight themselves.
-fn own_weights(c: &Client, mix: &HyperMix) -> OwnWeights {
-    let kinds = mix.scale.len();
-    let most = [1.0, mix.magnitude];
+/// The weights of streams that weight themselves. `first` tells that there is no block in front.
+fn own_weights(c: &Client, mix: &HyperMix, first: bool) -> OwnWeights {
+    let most = [1.0, mix.magnitude, 1.0];
     let terms = mix.bias.iter().enumerate();
     let terms = terms.flat_map(|(i, bias)| {
-        let kind = i / mix.count;
+        let kind = (i / mix.count).min(mix.scale.len() - 1);
         [mix.scale[kind], *bias, most[kind]]
     });
     let matrix: Vec<f32> = mix.matrix.iter().copied().chain(terms).collect();
     OwnWeights {
         matrix: floats(c, &matrix),
-        writes: kinds > 1,
+        kind: match mix.rounds {
+            Some(rounds) => Weighting::Balanced { rounds, first },
+            None if mix.scale.len() > 1 => Weighting::Both,
+            None => Weighting::Read,
+        },
         least: mix.least,
         eps: mix.eps,
     }
@@ -429,9 +493,9 @@ impl BlockEngine {
             })
         };
         // How a block or the end of the model reads several streams
-        let reading = |mix: &Mix| match mix {
+        let reading = |mix: &Mix, first: bool| match mix {
             Mix::Fixed(mix) => Reading::Fixed(floats(&c, &mix.read)),
-            Mix::Hyper(mix) => Reading::Own(own_weights(&c, mix)),
+            Mix::Hyper(mix) => Reading::Own(own_weights(&c, mix, first)),
         };
         let passes = d.loops.as_ref().map(|l| Passes::load(&bundle, l));
         let passes = passes.transpose()?;
@@ -460,6 +524,9 @@ impl BlockEngine {
         // Largest sizes of the indexes: channels of the queries, columns of keys and weights, picks.
         let mut indexed: Option<(usize, usize, usize)> = None;
         let mut fewest_picks = usize::MAX;
+        // Most areas of a row, and most that are kept.
+        let mut areas: Option<(usize, usize)> = None;
+        let mut groups: Option<DeviceGroups> = None;
         let mut looks_back = 0;
         let mut stride = 0;
         let main = d.sequence(model.dimensions.num_layers);
@@ -531,6 +598,7 @@ impl BlockEngine {
                             dim: i.dim,
                             picks: i.picks,
                             group: 1,
+                            complete: true,
                             eps: i.eps as f32,
                             centered: true,
                             rounded: i.rounded,
@@ -650,6 +718,7 @@ impl BlockEngine {
                             // The row's own group is always in sight.
                             picks: i.picks / i.group - 1,
                             group: i.group,
+                            complete: false,
                             eps: i.eps as f32,
                             centered: false,
                             rounded: false,
@@ -722,29 +791,147 @@ impl BlockEngine {
                         out: linear(&["o"])?,
                     })
                 }
-                Op::VectorAttention(_) => {
-                    return Err(RuntimeError::Model(format!(
-                        "{prefix} does not run on the device yet"
-                    )));
-                }
-                Op::Lookup(l) if l.form == LookupForm::Plain => {
-                    return Err(RuntimeError::Model(format!(
-                        "{prefix} does not run on the device yet"
-                    )));
+                Op::VectorAttention(a) => {
+                    let shape = VectorShape {
+                        heads: a.heads,
+                        dim: a.dim,
+                        rotary: a.rotary,
+                        source: a.query_latent,
+                        eps: a.eps as f32,
+                        window: a.window,
+                    };
+                    let unknown = || {
+                        RuntimeError::Model(format!(
+                            "{prefix} has sizes that the kernels cannot divide"
+                        ))
+                    };
+                    let read = |name: &str| bundle.dequantize(&format!("{prefix}.{name}"));
+                    let made = a.groups.filter(|g| g.source).map(|g| {
+                        let key = g.index.map_or(0, |i| i.dim);
+                        GroupShape::new(&shape, g.size, key)
+                    });
+                    if !shape.is_supported() || made.is_some_and(|g| !g.is_supported()) {
+                        return Err(unknown());
+                    }
+                    let pages = vector::pages(&shape, made.as_ref());
+                    let cache = room(config.pages * pages.words);
+                    let maker = made.map(|g| {
+                        let parts: &[&str] = if g.size > 1 {
+                            &["groups.kv", "groups.gate"]
+                        } else {
+                            &["groups.kv"]
+                        };
+                        let mut factors = vec![1.0; a.dim];
+                        factors.extend(read("groups.k_norm.weight")?);
+                        groups = Some(DeviceGroups {
+                            shape: g,
+                            cache: cache.clone(),
+                            picks: 0,
+                        });
+                        let maker = DeviceMaker {
+                            parts: linear(parts)?,
+                            norm: floats(&c, &read("groups.norm.weight")?),
+                            keys: linear(&["groups.k"])?,
+                            factors: floats(&c, &factors),
+                            rope: rope(a.positions, a.rotary, g.size),
+                        };
+                        mixed = mixed.max(maker.parts.m);
+                        Ok::<_, RuntimeError>(maker)
+                    });
+                    let maker = maker.transpose()?;
+                    let picker = a.groups.and_then(|g| g.index.map(|i| (g.size, i)));
+                    let picker = picker.map(|(size, i)| {
+                        let shape = IndexShape {
+                            heads: i.heads,
+                            dim: i.dim,
+                            picks: i.picks,
+                            group: size,
+                            complete: true,
+                            eps: a.eps as f32,
+                            centered: false,
+                            rounded: false,
+                        };
+                        if !shape.is_supported() {
+                            return Err(unknown());
+                        }
+                        let (q, k, n) = indexed.unwrap_or_default();
+                        let q = q.max(shape.queries());
+                        indexed = Some((q, k.max(shape.columns()), n.max(shape.picks)));
+                        // Up to here, all complete groups are in sight.
+                        fewest_picks = fewest_picks.min((i.picks + 1) * size - 1);
+                        if let Some(groups) = &mut groups {
+                            groups.picks = i.picks;
+                        }
+                        let own = i.areas.map(|own| {
+                            let most = config.context.div_ceil(size).div_ceil(own.size);
+                            let (stride, picks) = areas.unwrap_or_default();
+                            areas = Some((stride.max(most), picks.max(own.picks)));
+                            let shape = AreaShape {
+                                size: own.size,
+                                picks: own.picks,
+                            };
+                            (shape, own.source)
+                        });
+                        Ok(DevicePicker {
+                            shape,
+                            queries: linear(&["index.q"])?,
+                            heads: linear(&["index.head"])?,
+                            areas: own,
+                        })
+                    });
+                    let picker = picker.transpose()?;
+                    proj = proj.max(shape.columns());
+                    query = query.max(shape.queries()).max(a.out_groups * a.out_latent);
+                    mixed = mixed.max(shape.queries());
+                    latent = latent.max(shape.source);
+                    let factors = [read("q_norm.weight")?, read("kv_norm.weight")?].concat();
+                    let name = format!("{prefix}.o_down_proj.weight");
+                    DeviceOp::Vector(DeviceVector {
+                        shape,
+                        pages,
+                        proj: linear(&["q_down", "kv"])?,
+                        factors: floats(&c, &factors),
+                        queries: linear(&["q_up"])?,
+                        rope: rope(a.positions, a.rotary, 1),
+                        cache,
+                        maker,
+                        picker,
+                        groups: a.groups.and_then(|_| groups.clone()),
+                        sinks: floats(&c, &read("sink")?),
+                        out_down: load_groups(&c, &bundle, &name, a.out_groups)?,
+                        out_up: linear(&["o_up"])?,
+                    })
                 }
                 Op::Lookup(l) => {
                     let read = |name: String| bundle.dequantize(&format!("{prefix}.{name}"));
                     let count = d.streams.map_or(1, |s| s.count);
                     let table = LookupTable::load(&bundle, &prefix, l)?;
-                    let mut inputs = vec![format!("{prefix}.value_proj.weight")];
-                    let mut bias = read("value_proj.bias".into())?;
-                    let mut factors = read("value_factors".into())?;
-                    for s in 0..count {
-                        inputs.push(format!("{prefix}.key_proj.{s}.weight"));
-                        bias.extend(read(format!("key_proj.{s}.bias"))?);
-                        factors.extend(read(format!("key_norm.{s}.weight"))?);
-                        factors.extend(read(format!("stream_norm.{s}.weight"))?);
-                        factors.extend(read(format!("stream_factors.{s}"))?);
+                    let normed = l.form == LookupForm::Normed;
+                    let mut inputs = Vec::new();
+                    let (mut bias, mut factors) = (Vec::new(), Vec::new());
+                    if normed {
+                        inputs.push(format!("{prefix}.value_proj.weight"));
+                        bias.extend(read("value_proj.bias".into())?);
+                        factors.extend(read("value_factors".into())?);
+                        for s in 0..count {
+                            inputs.push(format!("{prefix}.key_proj.{s}.weight"));
+                            bias.extend(read(format!("key_proj.{s}.bias"))?);
+                            factors.extend(read(format!("key_norm.{s}.weight"))?);
+                            factors.extend(read(format!("stream_norm.{s}.weight"))?);
+                            factors.extend(read(format!("stream_factors.{s}"))?);
+                        }
+                    } else {
+                        inputs.push(format!("{prefix}.kv_proj.weight"));
+                        bias.resize((1 + count) * h, 0.0);
+                        let keys = read("key_norm.weight".into())?;
+                        let streams = read("stream_norm.weight".into())?;
+                        factors.resize(h, 1.0);
+                        for (key, stream) in keys.chunks_exact(h).zip(streams.chunks_exact(h)) {
+                            factors.extend(key);
+                            factors.extend(stream);
+                            // Nothing is taken up in any case.
+                            factors.resize(factors.len() + h, 0.0);
+                        }
                     }
                     proj = proj.max((1 + count) * h);
                     looks_back = looks_back.max(table.longest());
@@ -757,6 +944,7 @@ impl BlockEngine {
                             bias: floats(&c, &bias),
                             factors: floats(&c, &factors),
                             eps: l.eps as f32,
+                            normed,
                         },
                     })
                 }
@@ -864,6 +1052,7 @@ impl BlockEngine {
                             picks: m.picks,
                             bias: bias.map(|bias| floats(&c, &bias)),
                             bias_logits: m.router.bias_logits,
+                            root_softplus: m.router.score == Score::RootSoftplus,
                             normalize: m.router.normalize,
                             scale: m.router.scale as f32,
                         },
@@ -920,8 +1109,10 @@ impl BlockEngine {
                 });
             }
             if norms.is_empty() && !lookup {
+                // Whatever ran before, it did not leave weights for this block.
+                let first = !blocks.iter().any(|b: &DeviceBlock| !b.norms.is_empty());
                 norms.push(NormWeights {
-                    mix: mix.as_ref().map(reading),
+                    mix: mix.as_ref().map(|mix| reading(mix, first)),
                     ..norm(name, &block.norm, h)?
                 });
             }
@@ -963,15 +1154,10 @@ impl BlockEngine {
             "lm_head.weight"
         };
         let head = Linear::load(&c, &bundle, &[head.to_string()])?;
-        if let Some(Mixing::Balanced { .. }) = d.streams.map(|s| s.mixing) {
-            return Err(RuntimeError::Model(
-                "balanced streams do not run on the device yet".into(),
-            ));
-        }
-        let end = d.streams.map(|s| Mix::load_end(&bundle, &s));
-        let end = end.transpose()?.flatten();
+        let end = d.streams.map(|s| Mix::load_end(&bundle, &s)).transpose()?;
         let final_norm = NormWeights {
-            mix: end.as_ref().map(reading),
+            // The last block of balanced streams has already found the weights.
+            mix: end.map(|mix| mix.map_or(Reading::Waiting, |mix| reading(&mix, false))),
             ..norm("model.norm.weight".into(), &d.output.norm, h)?
         };
         let describe = |rows: usize, outputs: usize| Step {
@@ -987,10 +1173,17 @@ impl BlockEngine {
         let stream = Stream {
             x: room(rows * count * h),
             count,
-            weights: d
-                .streams
-                .filter(|s| matches!(s.mixing, Mixing::Hyper { .. }))
-                .map(|s| room(rows * s.count)),
+            waiting: d.streams.and_then(|s| {
+                let balanced = match s.mixing {
+                    Mixing::Fixed { .. } => return None,
+                    Mixing::Hyper { .. } => false,
+                    Mixing::Balanced { .. } => true,
+                };
+                Some(Waiting {
+                    weights: room(rows * Waiting::size(s.count, balanced)),
+                    balanced,
+                })
+            }),
             normed: room(rows * h),
             unused: room(4),
             hidden: h,
@@ -1009,7 +1202,7 @@ impl BlockEngine {
                     // A pass starts when nobody needs the streams of the last step anymore.
                     stream: Stream {
                         count: 1,
-                        weights: None,
+                        waiting: None,
                         ..stream.clone()
                     },
                     sources: room(rows),
@@ -1093,6 +1286,12 @@ impl BlockEngine {
                         stride,
                         selected: room(rows * picks),
                     }
+                }),
+                areas: areas.map(|(stride, picks)| AreaBuffers {
+                    scores: room(rows * stride),
+                    selected: room(rows * picks),
+                    kept: room(rows * stride),
+                    stride,
                 }),
                 logits: room(outputs * head.m),
                 picks: room(outputs * PICK_WORDS),
@@ -1339,19 +1538,34 @@ impl BlockEngine {
                     l.heads,
                     l.dim(),
                     l.rotary,
+                    false,
                 );
                 if let Some(i) = &a.index {
                     let x = b.index.as_ref().expect("allocated for this block");
                     let IndexShape { heads, dim, .. } = i.shape;
                     if shape.reach > 0 {
                         i.queries.run(c, &b.latent, &x.queries, &count);
-                        turn(c, s, rows, buffers.rope, &x.queries, heads, dim, l.rotary);
+                        turn(
+                            c,
+                            s,
+                            rows,
+                            buffers.rope,
+                            &x.queries,
+                            heads,
+                            dim,
+                            l.rotary,
+                            false,
+                        );
                         buffers.picks = Some((&x.selected, i.shape.picks, i.shape.group));
                     }
                     self.search(t, i, (cache, &a.pages), shape);
                 }
                 attend(c, s, rows, l, w, &a.pages, table, buffers);
                 a.out.run(c, &b.query, &b.delta, &count);
+                return;
+            }
+            DeviceOp::Vector(a) => {
+                self.run_vectors(t, a, shape);
                 return;
             }
             DeviceOp::Lookup(l) => {
@@ -1446,7 +1660,7 @@ impl BlockEngine {
             .run(c, &t.stream.normed, &x.keys, &s.count(ROWS, rows));
         let table = (&self.table.ids, self.table.len, self.table.stride);
         let (data, own) = cache;
-        let pages = IndexPages {
+        let mut pages = IndexPages {
             data,
             len: self.config.pages * own.words,
             words: own.words,
@@ -1455,7 +1669,96 @@ impl BlockEngine {
         let pool = i.pool.as_ref();
         let pool = pool.map(|(pool, rope)| (pool, &self.ropes[*rope].table));
         let (norm, reach) = (&i.key_norm, shape.reach);
-        index_tokens(c, s, rows, &i.shape, norm, pool, table, pages, x, reach);
+        keep_keys(c, s, rows, &i.shape, norm, pool, table, pages, x, reach > 0);
+        if reach > 0 {
+            pages.first += i.shape.compared_at();
+            // The weights of the heads follow the key of the row.
+            let weights = (&x.keys, i.shape.columns(), i.shape.dim);
+            pick_keys(c, s, rows, &i.shape, weights, table, pages, x, None, reach);
+        }
+    }
+
+    /// Attention with one vector per token. Leaves its output in `delta`.
+    fn run_vectors(&self, t: Track<'_>, a: &DeviceVector, shape: Shape) {
+        let (c, s, b, rows) = (&self.client, t.step, &self.buffers, shape.rows);
+        let count = s.count(ROWS, rows);
+        let (input, table) = (&t.stream.normed, &self.table);
+        let (l, sources) = (&a.shape, &b.latent);
+        let rope = &self.ropes[a.rope].table;
+        let own = (&a.cache, self.config.pages * a.pages.words);
+        a.proj.run(c, input, &b.proj, &count);
+        let buffers = VectorBuffers {
+            proj: &b.proj,
+            sources,
+            rope,
+            pages: own,
+        };
+        vector::keep(c, s, rows, l, &a.factors, &a.pages, table, buffers);
+
+        // Groups come from this block or from one in front of it.
+        let groups = a.groups.as_ref().map(|g| {
+            let x = b.index.as_ref().expect("allocated for groups");
+            (g, &g.shape, x)
+        });
+        if let (Some(m), Some((_, g, x))) = (&a.maker, groups) {
+            m.parts.run(c, input, &b.mixed, &count);
+            let vectors = &b.query;
+            vector::pool(c, s, rows, l, g, &m.norm, table, own, &b.mixed, vectors);
+            m.keys.run(c, vectors, &x.keys, &count);
+            let first = &self.ropes[m.rope].table;
+            let factors = &m.factors;
+            vector::keep_groups(
+                c, s, rows, l, g, factors, table, own, first, vectors, &x.keys,
+            );
+        }
+        if let (Some(p), Some((g, own, x)), true) = (&a.picker, groups, shape.reach > 0) {
+            let IndexShape { heads, dim, .. } = p.shape;
+            p.queries.run(c, sources, &x.queries, &count);
+            turn(c, s, rows, rope, &x.queries, heads, dim, l.rotary, false);
+            round(c, s, rows, Rounding::E2m1, &x.queries, heads * dim);
+            p.heads.run(c, input, &x.keys, &count);
+            let pages = IndexPages {
+                data: &g.cache,
+                len: self.config.pages * own.words,
+                words: own.words,
+                first: own.keys,
+            };
+            let areas = p.areas.as_ref().map(|(shape, source)| {
+                let buffers = b.areas.as_ref().expect("allocated for this block");
+                (shape, buffers, *source)
+            });
+            let ids = (&table.ids, table.len, table.stride);
+            let weights = (&x.keys, heads, 0);
+            pick_keys(
+                c,
+                s,
+                rows,
+                &p.shape,
+                weights,
+                ids,
+                pages,
+                x,
+                areas,
+                shape.reach,
+            );
+        }
+
+        a.queries.run(c, sources, &b.query, &count);
+        turn(c, s, rows, rope, &b.query, l.heads, l.dim, l.rotary, false);
+        let far = groups.map(|(g, shape, x)| Distant {
+            shape,
+            pages: (&g.cache, self.config.pages * shape.words),
+            picks: (&x.selected, g.picks),
+        });
+        let (queries, found) = (&b.query, &b.mixed);
+        vector::attend(
+            c, s, rows, l, &a.pages, table, own, far, &a.sinks, queries, found,
+        );
+        turn(c, s, rows, rope, found, l.heads, l.dim, l.rotary, true);
+        round(c, s, rows, Rounding::E4m3, found, l.queries());
+        let down = &a.out_down;
+        head_products(c, s, rows, down, found, down.k, None, &b.query);
+        a.out_up.run(c, &b.query, &b.delta, &count);
     }
 
     /// Run neighboring blocks on the streams. With `last`, the end of the model follows, which reads the

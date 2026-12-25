@@ -27,17 +27,21 @@ fn take_rows(
     x: &mut [f32],
     h: u32,
     streams: u32,
+    value_first: u32,
+    keys_first: u32,
     eps: f32,
+    #[comptime] normed: bool,
 ) {
     let row = CUBE_POS_Y;
     let stream = CUBE_POS_X;
     if row >= header[ROWS] || present[row as usize] == 0u32 {
         terminate!();
     }
-    // The value comes first, and then a key for each stream.
-    let value_at = row * (1u32 + streams) * h;
-    let key_at = value_at + (1u32 + stream) * h;
-    let key_bias = (1u32 + stream) * h;
+    // The value, and a key for each stream
+    let value_bias = value_first * h;
+    let key_bias = (keys_first + stream) * h;
+    let value_at = row * (1u32 + streams) * h + value_bias;
+    let key_at = row * (1u32 + streams) * h + key_bias;
     let line = (row * streams + stream) * h;
     // Factors of the value, and then three vectors for each stream: of the key's norm, of the stream's
     // norm, and what the stream takes up in any case.
@@ -50,7 +54,7 @@ fn take_rows(
     }
     let mut i = UNIT_POS;
     while i < h {
-        let value = products[(value_at + i) as usize] + bias[i as usize];
+        let value = products[(value_at + i) as usize] + bias[(value_bias + i) as usize];
         let key = products[(key_at + i) as usize] + bias[(key_bias + i) as usize];
         let old = x[(line + i) as usize];
         sums[0] += value * value;
@@ -84,11 +88,14 @@ fn take_rows(
     let root = f32::sqrt(select(size > 0.000001f32, size, 0.000001f32));
     let signed = select(fit > 0.0f32, root, select(fit < 0.0f32, -root, 0.0f32));
     let gate = 1.0f32 / (1.0f32 + exp_neg_cube(signed));
-    let gain = length(sums[0], n, eps);
+    let mut gain = 1.0f32;
+    if normed {
+        gain = length(sums[0], n, eps);
+    }
     let scales = own + 2u32 * h;
     let mut i = UNIT_POS;
     while i < h {
-        let value = products[(value_at + i) as usize] + bias[i as usize];
+        let value = products[(value_at + i) as usize] + bias[(value_bias + i) as usize];
         let share = gate + factors[(scales + i) as usize];
         x[(line + i) as usize] += share * value * gain * factors[i as usize];
         i += UNITS as u32;
@@ -98,16 +105,18 @@ fn take_rows(
 /// What the streams need to take up embeddings.
 #[derive(Debug, Clone)]
 pub struct TakeWeights {
-    /// Added to the projections: `[1 + streams, hidden]`.
+    /// Added to the projections, in their order: `[1 + streams, hidden]`.
     pub bias: Handle,
     /// `[1 + 3 * streams, hidden]`: factors of the value. Then for each stream those of the key's norm and
     /// of the stream's norm, and the share of the value that it takes up in any case.
     pub factors: Handle,
     /// Epsilon of all norms.
     pub eps: f32,
+    /// The value comes first and goes through a norm. Otherwise it follows the keys, and stays as it is.
+    pub normed: bool,
 }
 
-/// Change the streams `x`, `[rows, streams, hidden]`. `products` holds the projections of all rows,
+/// Change the streams `x`, `[rows, streams, hidden]`. `products` holds the value and the keys of all rows,
 /// `[rows, 1 + streams, hidden]`, and `present` is zero for rows without embeddings.
 #[allow(clippy::too_many_arguments)]
 pub fn take_up(
@@ -134,7 +143,10 @@ pub fn take_up(
             arg(x, capacity * streams * h),
             h as u32,
             streams as u32,
+            if w.normed { 0 } else { streams as u32 },
+            if w.normed { 1 } else { 0 },
             w.eps,
+            w.normed,
         );
     }
 }

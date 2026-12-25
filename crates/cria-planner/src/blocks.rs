@@ -3,7 +3,7 @@
 use crate::batch::{BatchMemory, BatchShape, KV_PAGE, PICK_PARTS};
 use cria_recipes::{
     Activation, Attention, Block, Decoder, Index, LatentAttention, LatentIndex, Mixing,
-    ModelRecipe, Op,
+    ModelRecipe, Op, Positions,
 };
 
 /// Scores of an index are written in groups of this many tokens.
@@ -94,6 +94,16 @@ fn page_bytes(model: &ModelRecipe, d: &Decoder, shape: &BatchShape) -> u64 {
             let keys = |i: LatentIndex| 4 * i.dim * (KV_PAGE + KV_PAGE / i.group);
             passes * (KV_PAGE * own + latent_index(a, shape.context).map_or(0, keys))
         }
+        // Whatever format others keep, these vectors are rounded as the model demands.
+        Op::VectorAttention(a) => {
+            let token = a.dim / 4 + (a.dim / 32).div_ceil(4);
+            let made = a.groups.filter(|g| g.source).map_or(0, |g| {
+                let count = KV_PAGE / g.size;
+                let group = a.dim / 8 + a.dim / 64 + g.index.map_or(0, |i| i.dim);
+                (KV_PAGE - count) * 2 * a.dim + count * group
+            });
+            4 * (KV_PAGE * token + made)
+        }
         _ => 0,
     });
     page.sum::<usize>() as u64 * shape.kv_tokens.div_ceil(KV_PAGE) as u64
@@ -107,8 +117,16 @@ fn buffer_bytes(model: &ModelRecipe, d: &Decoder, shape: &BatchShape) -> u64 {
     // Blocks run one after another and share buffers of the largest size.
     let (mut proj, mut query, mut mixed) = (1, 1, 1);
     let streams = d.streams.map_or(1, |s| s.count);
-    // Base, channels, and size of the groups whose first token gives the position
-    let mut ropes: Vec<(u64, usize, usize)> = Vec::new();
+    // Positions, channels, and size of the groups whose first token gives the position
+    let mut ropes: Vec<(Positions, usize, usize)> = Vec::new();
+    let mut rope = |rope: (Positions, usize, usize)| {
+        if !ropes.contains(&rope) {
+            ropes.push(rope);
+        }
+    };
+    let plain = |theta: f64| Positions { theta, yarn: None };
+    // Most areas of an index, and most that are kept
+    let (mut areas, mut kept) = (0, 0);
     let (mut picks, mut hidden, mut picked) = (0, 0, 0);
     let mut latent = d.loops.as_ref().map_or(0, |l| l.adapter);
     let mut early = false;
@@ -125,7 +143,9 @@ fn buffer_bytes(model: &ModelRecipe, d: &Decoder, shape: &BatchShape) -> u64 {
                 proj = proj.max(queries + 2 * a.kv_heads * a.head_dim + gates);
                 query = query.max(queries);
                 mixed = mixed.max(queries);
-                ropes.extend(a.rope_theta.map(|theta| (theta.to_bits(), a.head_dim, 1)));
+                if let Some(theta) = a.rope_theta {
+                    rope((plain(theta), a.head_dim, 1));
+                }
                 if let Some(i) = index(a, shape.context) {
                     let [q, k, n] = indexed.unwrap_or_default();
                     let (heads, dim) = (i.heads, i.dim);
@@ -145,17 +165,37 @@ fn buffer_bytes(model: &ModelRecipe, d: &Decoder, shape: &BatchShape) -> u64 {
                 query = query.max(a.heads * (a.plain + a.rotary)).max(values);
                 mixed = mixed.max(a.heads * a.latent);
                 latent = latent.max(a.query_latent);
-                let theta = a.rope_theta.to_bits();
-                ropes.push((theta, a.rotary, 1));
+                rope((plain(a.rope_theta), a.rotary, 1));
                 if let Some(i) = latent_index(a, shape.context) {
-                    ropes.push((theta, a.rotary, i.group));
+                    rope((plain(a.rope_theta), a.rotary, i.group));
                     let [q, k, n] = indexed.unwrap_or_default();
                     let groups = i.picks / i.group - 1;
                     let queries = i.heads * i.dim;
                     indexed = Some([q.max(queries), k.max(i.dim + i.heads), n.max(groups)]);
                 }
             }
-            Op::VectorAttention(_) => {}
+            Op::VectorAttention(a) => {
+                let queries = a.heads * a.dim;
+                proj = proj.max(a.query_latent + a.dim);
+                query = query.max(queries).max(a.out_groups * a.out_latent);
+                mixed = mixed.max(queries);
+                latent = latent.max(a.query_latent);
+                rope((a.positions, a.rotary, 1));
+                let Some(g) = a.groups else { continue };
+                if g.source {
+                    rope((a.positions, a.rotary, g.size));
+                    mixed = mixed.max(if g.size > 1 { 2 * a.dim } else { a.dim });
+                }
+                if let Some(i) = g.index {
+                    let [q, k, n] = indexed.unwrap_or_default();
+                    let queries = i.heads * i.dim;
+                    indexed = Some([q.max(queries), k.max(i.dim + i.heads), n.max(i.picks)]);
+                    if let Some(own) = i.areas {
+                        areas = areas.max(shape.context.div_ceil(g.size).div_ceil(own.size));
+                        kept = kept.max(own.picks);
+                    }
+                }
+            }
             Op::Lookup(l) => {
                 proj = proj.max((1 + streams) * h);
                 looked_up += l.rows.len() * l.dim + 1;
@@ -181,8 +221,6 @@ fn buffer_bytes(model: &ModelRecipe, d: &Decoder, shape: &BatchShape) -> u64 {
             }
         }
     }
-    ropes.sort_unstable();
-    ropes.dedup();
     let ropes: usize = ropes.iter().map(|(_, dim, _)| dim).sum();
     // The choice of experts with its tiles, their hidden channels and outputs, and the shared expert
     let experts = if picks > 0 {
@@ -199,12 +237,13 @@ fn buffer_bytes(model: &ModelRecipe, d: &Decoder, shape: &BatchShape) -> u64 {
     let mut row = 4 + (streams + 2) * h + proj + query + mixed + ropes + experts + looped + index;
     row += latent + if early { h } else { 0 } + looked_up;
     // Weights that streams have found for a block, until it writes
-    let own = |s: &cria_recipes::Streams| matches!(s.mixing, Mixing::Hyper { .. });
-    row += if d.streams.as_ref().is_some_and(own) {
-        streams
-    } else {
-        0
+    row += match d.streams.map(|s| s.mixing) {
+        Some(Mixing::Hyper { .. }) => streams,
+        Some(Mixing::Balanced { .. }) => (2 + streams) * streams,
+        _ => 0,
     };
+    // Scores of areas, and which ones are kept, as a list and one by one
+    row += 2 * areas + kept;
     // Row number, logits, and the search result for each part of the vocabulary
     let output = 1 + model.dimensions.vocab_size + PICK_PARTS * 3;
     let slot = 8 + shape.context.div_ceil(KV_PAGE);

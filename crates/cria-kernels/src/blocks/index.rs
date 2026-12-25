@@ -7,12 +7,11 @@
 //! Neighbors can also form groups with a common key, which is made when the last of them arrives. Then
 //! a row compares its queries with the groups in front of its own, and picks whole groups.
 
+use super::round::{FP8, e4m3_exponent, power};
 use crate::batch::attention::{PAGE, decode, encode};
 use crate::batch::{PLANES, ROW_WORDS, ROWS, Step, UNITS, arg};
 use crate::ops::dequant::exp_neg_cube;
 use cubecl::{prelude::*, server::Handle};
-
-const FP8: u32 = 2;
 
 /// Sizes of an index.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -24,6 +23,9 @@ pub struct IndexShape {
     pub picks: usize,
     /// Tokens per key.
     pub group: usize,
+    /// Whether the group of a row counts as soon as the row completes it. Otherwise rows only look at the
+    /// groups in front of their own.
+    pub complete: bool,
     /// Epsilon of the keys' norm.
     pub eps: f32,
     /// Whether that norm takes away the mean as well.
@@ -52,6 +54,15 @@ impl IndexShape {
         }
     }
 
+    /// Where the keys to compare start in a page's index. Those of groups follow those of tokens.
+    pub fn compared_at(&self) -> usize {
+        if self.group > 1 {
+            PAGE * self.key_words()
+        } else {
+            0
+        }
+    }
+
     /// Words of the keys of a page: those of all tokens, and then those of all groups.
     pub fn page_words(&self) -> usize {
         let groups = if self.group > 1 { PAGE / self.group } else { 0 };
@@ -64,23 +75,6 @@ impl IndexShape {
             && PAGE.is_multiple_of(self.group)
             && (self.group == 1 || !self.rounded)
     }
-}
-
-/// Exponent of the least power of two that lets a value of this size fit into E4M3, whose largest is
-/// 448.
-#[cube]
-fn fitting_exponent(high: f32) -> u32 {
-    let bits = u32::reinterpret(high);
-    // 448 is 1.75 * 2^8.
-    let over = (bits & 0x007F_FFFFu32) > 0x0060_0000u32;
-    let exponent = (bits >> 23u32) + select(over, 1u32, 0u32);
-    // Zero gets the least normal scale.
-    select(exponent > 8u32, exponent - 8u32, 1u32)
-}
-
-#[cube]
-fn power(exponent: u32) -> f32 {
-    f32::reinterpret(exponent << 23u32)
 }
 
 /// Channel `i` of a token's key behind its norm.
@@ -155,7 +149,7 @@ fn prepare_vectors(
                 high = select(v > high, v, high);
                 i += 32u32;
             }
-            let exponent = fitting_exponent(plane_max(high));
+            let exponent = e4m3_exponent(plane_max(high));
             let inverse = power(254u32 - exponent);
             let to = page + first + place * (words + 1u32);
             let mut word = UNIT_POS_X;
@@ -192,7 +186,7 @@ fn prepare_vectors(
             high = select(v > high, v, high);
             i += 32u32;
         }
-        let exponent = fitting_exponent(plane_max(high));
+        let exponent = e4m3_exponent(plane_max(high));
         let scale = power(exponent);
         let inverse = power(254u32 - exponent);
         let mut i = UNIT_POS_X;
@@ -314,11 +308,15 @@ fn pool_rows(
     }
 }
 
-/// Number of keys that a token is compared with: its own and all earlier ones, or those of all groups in
-/// front of its own.
+/// Number of keys that a row is compared with: those of all complete groups, or of all groups in front of
+/// its own.
 #[cube]
-fn candidates(pos: u32, group: u32) -> u32 {
-    select(group == 1u32, pos + 1u32, pos / group)
+fn candidates(pos: u32, group: u32, #[comptime] complete: bool) -> u32 {
+    if complete {
+        (pos + 1u32) / group
+    } else {
+        pos / group
+    }
 }
 
 /// Compare the queries of a row with one key. Rows that see their whole sequence need no scores.
@@ -331,6 +329,7 @@ fn score_tokens(
     queries: &[f32],
     weights: &[f32],
     pages: &[u32],
+    kept: &[u32],
     scores: &mut [f32],
     table_stride: u32,
     page_words: u32,
@@ -338,9 +337,15 @@ fn score_tokens(
     stride: u32,
     picks: u32,
     group: u32,
+    weights_stride: u32,
+    weights_at: u32,
+    area: u32,
+    area_stride: u32,
     #[comptime] heads: usize,
     #[comptime] dim: usize,
     #[comptime] rounded: bool,
+    #[comptime] complete: bool,
+    #[comptime] masked: bool,
 ) {
     let row = CUBE_POS_Y;
     if row >= header[ROWS] {
@@ -349,7 +354,7 @@ fn score_tokens(
     let entry = (row * ROW_WORDS as u32) as usize;
     let (slot, pos) = (rows[entry], rows[entry + 1]);
     let t = CUBE_POS_X * CUBE_DIM_Y + UNIT_POS_Y;
-    let count = candidates(pos, group);
+    let count = candidates(pos, group, complete);
     if count <= picks || t >= count {
         terminate!();
     }
@@ -394,13 +399,17 @@ fn score_tokens(
             i += 32u32;
         }
     }
-    let own = row * (n + heads as u32) + n;
+    let own = row * weights_stride + weights_at;
     let mut total = 0.0f32;
     #[unroll]
     for h in 0..heads {
         let dot = plane_sum(dots[h]);
         let positive = select(dot > 0.0f32, dot, 0.0f32);
         total += positive * scale * weights[(own + h as u32) as usize];
+    }
+    if masked {
+        let flag = kept[(row * area_stride + t / area) as usize];
+        total = select(flag == 1u32, total, f32::new(-1e30f32));
     }
     if UNIT_POS_X == 0u32 {
         scores[(row * stride + t) as usize] = total;
@@ -418,7 +427,91 @@ fn sortable(x: f32) -> u32 {
     )
 }
 
-/// Keep the `picks` best keys of a row, in the order of the sequence. The earlier of equal ones wins.
+/// The best score in an area of neighboring keys. The newest area might not be full yet, so it always gets
+/// the best one.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn rate_areas(
+    header: &[u32],
+    rows: &[u32],
+    scores: &[f32],
+    out: &mut [f32],
+    stride: u32,
+    area_stride: u32,
+    group: u32,
+    size: u32,
+    picks: u32,
+    #[comptime] complete: bool,
+) {
+    let row = CUBE_POS_Y;
+    let area = CUBE_POS_X * UNITS as u32 + UNIT_POS;
+    if row >= header[ROWS] {
+        terminate!();
+    }
+    let pos = rows[(row * ROW_WORDS as u32 + 1u32) as usize];
+    let count = candidates(pos, group, complete);
+    let areas = count.div_ceil(size);
+    if areas <= picks || area >= areas {
+        terminate!();
+    }
+    let mut best = f32::new(-1e30f32);
+    for i in 0..size {
+        let t = area * size + i;
+        if t < count {
+            let score = scores[(row * stride + t) as usize];
+            best = select(score > best, score, best);
+        }
+    }
+    let newest = area + 1u32 == areas;
+    out[(row * area_stride + area) as usize] = select(newest, f32::new(1e30f32), best);
+}
+
+/// Mark the areas in the sorted list of a row. A row with no more areas than picks keeps all of them.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn mark_areas(
+    header: &[u32],
+    rows: &[u32],
+    selected: &[u32],
+    kept: &mut [u32],
+    area_stride: u32,
+    group: u32,
+    size: u32,
+    picks: u32,
+    #[comptime] complete: bool,
+) {
+    let row = CUBE_POS_Y;
+    let area = CUBE_POS_X * UNITS as u32 + UNIT_POS;
+    if row >= header[ROWS] {
+        terminate!();
+    }
+    let pos = rows[(row * ROW_WORDS as u32 + 1u32) as usize];
+    let count = candidates(pos, group, complete);
+    let areas = count.div_ceil(size);
+    if area >= areas {
+        terminate!();
+    }
+    let mut flag = 1u32;
+    if areas > picks {
+        let list = row * picks;
+        let mut low = 0u32;
+        let mut high = picks;
+        while low < high {
+            let middle = (low + high) / 2u32;
+            if selected[(list + middle) as usize] < area {
+                low = middle + 1u32;
+            } else {
+                high = middle;
+            }
+        }
+        let place = select(low < picks, low, 0u32);
+        flag = select(selected[(list + place) as usize] == area, 1u32, 0u32);
+    }
+    kept[(row * area_stride + area) as usize] = flag;
+}
+
+/// Keep the `picks` best keys or areas of a row, in the order of the sequence. The earlier of equal ones
+/// wins.
 /// The threshold is found bit by bit.
 #[cube(launch_unchecked)]
 fn select_tokens(
@@ -429,12 +522,16 @@ fn select_tokens(
     picks: u32,
     stride: u32,
     group: u32,
+    area: u32,
+    #[comptime] complete: bool,
 ) {
     let row = CUBE_POS_X;
     if row >= header[ROWS] {
         terminate!();
     }
-    let count = candidates(rows[(row * ROW_WORDS as u32 + 1u32) as usize], group);
+    let pos = rows[(row * ROW_WORDS as u32 + 1u32) as usize];
+    let count = candidates(pos, group, complete);
+    let count = count.div_ceil(area);
     if count <= picks {
         terminate!();
     }
@@ -546,12 +643,38 @@ pub struct Pool {
     pub eps: f32,
 }
 
+/// Areas of neighboring keys. Only the best ones are searched, once there are enough of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AreaShape {
+    /// Keys per area.
+    pub size: usize,
+    /// Areas to keep.
+    pub picks: usize,
+}
+
+/// The choice of areas, which stays there for later blocks.
+#[derive(Debug, Clone)]
+pub struct AreaBuffers {
+    /// `[rows, stride]`
+    pub scores: Handle,
+    /// `[rows, picks]`
+    pub selected: Handle,
+    /// `[rows, stride]`: one for areas that are searched.
+    pub kept: Handle,
+    pub stride: usize,
+}
+
+/// Areas of a search, and whether it chooses them for later ones instead of looking into those that were
+/// chosen.
+pub type Areas<'a> = (&'a AreaShape, &'a AreaBuffers, bool);
+
+/// Weights of the heads: rows of some number of values, and the first weight in a row.
+pub type HeadWeights<'a> = (&'a Handle, usize, usize);
+
 /// Store the keys of all rows, and of the groups that they complete. `pool` comes with the rotations of
-/// each row's group. `reach` is the length up to which sequences are searched, or zero if every row sees
-/// all of its sequence. Otherwise `b.selected` gets the picks of longer rows, and `b.queries` has to hold
-/// their queries.
+/// each row's group. With `search`, the queries in `b.queries` are rounded as well if the keys are.
 #[allow(clippy::too_many_arguments)]
-pub fn index_tokens(
+pub fn keep_keys(
     c: &Client,
     s: &Step,
     capacity: usize,
@@ -561,14 +684,12 @@ pub fn index_tokens(
     table: Table<'_>,
     pages: IndexPages<'_>,
     b: &IndexBuffers,
-    reach: usize,
+    search: bool,
 ) {
-    assert!(i.is_supported() && reach <= b.stride && pool.is_some() == (i.group > 1));
+    assert!(i.is_supported() && pool.is_some() == (i.group > 1));
     let ids = || arg(table.0, table.1);
-    let keys = || arg(&b.keys, capacity * i.columns());
-    let queries = || arg(&b.queries, capacity * i.queries());
     // Queries as they are need no preparation.
-    let vectors = if reach > 0 && i.rounded { i.heads } else { 0 };
+    let vectors = if search && i.rounded { i.heads } else { 0 };
     unsafe {
         prepare_vectors::launch_unchecked(
             c,
@@ -577,9 +698,9 @@ pub fn index_tokens(
             s.header_arg(),
             s.rows_arg(),
             ids(),
-            keys(),
+            arg(&b.keys, capacity * i.columns()),
             arg(factors, 2 * i.dim),
-            queries(),
+            arg(&b.queries, capacity * i.queries()),
             arg(pages.data, pages.len),
             i.heads as u32,
             i.dim as u32,
@@ -611,12 +732,49 @@ pub fn index_tokens(
                 i.group,
             );
         }
-        if reach == 0 {
-            return;
-        }
-        // The keys of groups follow those of the page's tokens.
-        let first = pages.first + if i.group > 1 { PAGE * i.key_words() } else { 0 };
-        let compared = reach.div_ceil(i.group);
+    }
+}
+
+/// Write the picks of rows with more keys than picks to `b.selected`. `reach` is the length up to which
+/// sequences are searched, and `b.queries` holds the queries. `pages.first` is the first word of the keys
+/// to compare.
+#[allow(clippy::too_many_arguments)]
+pub fn pick_keys(
+    c: &Client,
+    s: &Step,
+    capacity: usize,
+    i: &IndexShape,
+    weights: HeadWeights<'_>,
+    table: Table<'_>,
+    pages: IndexPages<'_>,
+    b: &IndexBuffers,
+    areas: Option<Areas<'_>>,
+    reach: usize,
+) {
+    assert!(reach <= b.stride);
+    let compared = reach.div_ceil(i.group);
+    // As long as all areas are kept, there is nothing to choose.
+    let areas = areas.filter(|(shape, _, _)| compared > shape.size * shape.picks);
+    let chooses = areas.filter(|(_, _, source)| *source);
+    let masked = areas.filter(|(_, _, source)| !source);
+    let ids = || arg(table.0, table.1);
+    let keep_best = |scores: &Handle, stride: usize, to: &Handle, picks: usize, area: usize| unsafe {
+        select_tokens::launch_unchecked(
+            c,
+            CubeCount::Static(capacity as u32, 1, 1),
+            CubeDim::new_2d(32, PLANES as u32),
+            s.header_arg(),
+            s.rows_arg(),
+            arg(scores, capacity * stride),
+            arg(to, capacity * picks),
+            picks as u32,
+            stride as u32,
+            i.group as u32,
+            area as u32,
+            i.complete,
+        );
+    };
+    unsafe {
         score_tokens::launch_unchecked(
             c,
             CubeCount::Static(compared.div_ceil(PLANES) as u32, capacity as u32, 1),
@@ -624,31 +782,64 @@ pub fn index_tokens(
             s.header_arg(),
             s.rows_arg(),
             ids(),
-            queries(),
-            keys(),
+            arg(&b.queries, capacity * i.queries()),
+            arg(weights.0, capacity * weights.1),
             arg(pages.data, pages.len),
+            // Without areas, any other buffer can stand in for them.
+            masked.map_or(ids(), |(_, b, _)| arg(&b.kept, capacity * b.stride)),
             arg(&b.scores, capacity * b.stride),
             table.2 as u32,
             pages.words as u32,
-            first as u32,
+            pages.first as u32,
             b.stride as u32,
             i.picks as u32,
             i.group as u32,
+            weights.1 as u32,
+            weights.2 as u32,
+            masked.map_or(1, |(shape, _, _)| shape.size as u32),
+            masked.map_or(1, |(_, b, _)| b.stride as u32),
             i.heads,
             i.dim,
             i.rounded,
+            i.complete,
+            masked.is_some(),
         );
-        select_tokens::launch_unchecked(
-            c,
-            CubeCount::Static(capacity as u32, 1, 1),
-            CubeDim::new_2d(32, PLANES as u32),
-            s.header_arg(),
-            s.rows_arg(),
-            arg(&b.scores, capacity * b.stride),
-            arg(&b.selected, capacity * i.picks),
-            i.picks as u32,
-            b.stride as u32,
-            i.group as u32,
-        );
+        if let Some((shape, own, _)) = chooses {
+            let cubes = compared.div_ceil(shape.size).div_ceil(UNITS) as u32;
+            let cubes = || CubeCount::Static(cubes, capacity as u32, 1);
+            let dim = CubeDim::new_1d(UNITS as u32);
+            rate_areas::launch_unchecked(
+                c,
+                cubes(),
+                dim,
+                s.header_arg(),
+                s.rows_arg(),
+                arg(&b.scores, capacity * b.stride),
+                arg(&own.scores, capacity * own.stride),
+                b.stride as u32,
+                own.stride as u32,
+                i.group as u32,
+                shape.size as u32,
+                shape.picks as u32,
+                i.complete,
+            );
+            let (stride, picks) = (own.stride, shape.picks);
+            keep_best(&own.scores, stride, &own.selected, picks, shape.size);
+            mark_areas::launch_unchecked(
+                c,
+                cubes(),
+                dim,
+                s.header_arg(),
+                s.rows_arg(),
+                arg(&own.selected, capacity * shape.picks),
+                arg(&own.kept, capacity * own.stride),
+                own.stride as u32,
+                i.group as u32,
+                shape.size as u32,
+                shape.picks as u32,
+                i.complete,
+            );
+        }
     }
+    keep_best(&b.scores, b.stride, &b.selected, i.picks, 1);
 }

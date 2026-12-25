@@ -18,5 +18,7 @@ pub mod loops;
 pub mod mamba;
 pub mod norm;
 pub mod product;
+pub mod round;
 pub mod stream;
+pub mod vector;
 mod window;

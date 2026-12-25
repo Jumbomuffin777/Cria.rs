@@ -4,6 +4,7 @@ use crate::RuntimeError;
 use crate::expert_cache::upload_parts;
 use cria_kernels::batch::gemm::{Fuse, Geometry, Matrix, RowCount, gemm};
 use cria_kernels::blocks::experts::{Stack, StackFormat};
+use cria_kernels::blocks::latent::HeadMatrices;
 use cria_kernels::blocks::product::{Columns, Fp4Matrix, product_fp4};
 use cria_ocp::{OcpBundle, TensorView};
 use cria_recipes::QuantFormat;
@@ -136,9 +137,9 @@ pub(super) fn load_heads(
     name: &str,
     plain: usize,
     value: usize,
-) -> Result<[Handle; 2], RuntimeError> {
+) -> Result<[HeadMatrices; 2], RuntimeError> {
     let view = bundle.tensor_view(name)?;
-    let latent = shape(&view)?.1;
+    let (rows, latent) = shape(&view)?;
     if !matches!(
         view.entry.format,
         QuantFormat::Bf16 | QuantFormat::Mxfp8E4m3
@@ -159,7 +160,44 @@ pub(super) fn load_heads(
         }
         values.extend(rest.iter().map(bits));
     }
-    Ok([keys, values].map(|all| client.create_from_slice(bytemuck::cast_slice(&all))))
+    let matrices = |all: Vec<u16>, m, k| HeadMatrices {
+        data: client.create_from_slice(bytemuck::cast_slice(&all)),
+        scales: None,
+        heads: rows / (plain + value),
+        m,
+        k,
+    };
+    Ok([
+        matrices(keys, latent, plain),
+        matrices(values, value, latent),
+    ])
+}
+
+/// A matrix whose rows belong to `groups` groups. Each of them reads its own part of the input.
+pub(super) fn load_groups(
+    client: &Client,
+    bundle: &OcpBundle,
+    name: &str,
+    groups: usize,
+) -> Result<HeadMatrices, RuntimeError> {
+    let view = bundle.tensor_view(name)?;
+    let (rows, k) = shape(&view)?;
+    let coded = match view.entry.format {
+        QuantFormat::Bf16 => false,
+        QuantFormat::Mxfp8E4m3 => true,
+        _ => {
+            return Err(RuntimeError::Model(format!(
+                "{name} has to be BF16 or MXFP8"
+            )));
+        }
+    };
+    Ok(HeadMatrices {
+        data: upload_parts(client, &[view.data]),
+        scales: coded.then(|| upload_parts(client, &[view.scales])),
+        heads: groups,
+        m: rows / groups,
+        k,
+    })
 }
 
 impl Linear {

@@ -7,6 +7,7 @@
 
 use super::attention::{PageShape, PageTable};
 use super::index::IndexShape;
+use super::round::{FP8, power};
 use crate::batch::attention::{PAGE, PageFormat, decode, encode, limit};
 use crate::batch::{PLANES, ROW_WORDS, ROWS, Step, UNITS, arg};
 use crate::ops::dequant::{bf16_u16_to_f32_cube, exp_neg_cube};
@@ -212,10 +213,18 @@ fn keep_rows(
     }
 }
 
-/// Turn the last `rotary` channels of every head by the position of its row. A unit takes two
-/// neighbors.
+/// Turn the last `rotary` channels of every head by the position of its row, forwards or back. A unit
+/// takes two neighbors.
 #[cube(launch_unchecked)]
-fn turn_rows(header: &[u32], rope: &[f32], x: &mut [f32], heads: u32, dim: u32, rotary: u32) {
+fn turn_rows(
+    header: &[u32],
+    rope: &[f32],
+    x: &mut [f32],
+    heads: u32,
+    dim: u32,
+    rotary: u32,
+    direction: f32,
+) {
     let row = CUBE_POS_Y;
     let half = rotary / 2u32;
     let pair = CUBE_POS_X * UNITS as u32 + UNIT_POS;
@@ -226,20 +235,21 @@ fn turn_rows(header: &[u32], rope: &[f32], x: &mut [f32], heads: u32, dim: u32, 
     let first = ((row * heads + pair / half + 1u32) * dim - rotary + 2u32 * i) as usize;
     let angle = row * rotary + i;
     let cos = rope[angle as usize];
-    let sin = rope[(angle + half) as usize];
+    let sin = rope[(angle + half) as usize] * direction;
     let a = x[first];
     let b = x[first + 1];
     x[first] = a * cos - b * sin;
     x[first + 1] = b * cos + a * sin;
 }
 
-/// One output of a head's own matrix, whose BF16 weights lie two in a word. With `gated`, it is
-/// multiplied with the sigmoid of its gate.
+/// One output of a head's own matrix. BF16 weights lie two in a word, and MXFP8 codes four. With
+/// `gated`, the output is multiplied with the sigmoid of its gate.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn head_rows(
     header: &[u32],
     weights: &[u32],
+    scales: &[u32],
     x: &[f32],
     gates: &[f32],
     out: &mut [f32],
@@ -249,6 +259,7 @@ fn head_rows(
     stride: u32,
     width: u32,
     gates_at: u32,
+    #[comptime] coded: bool,
     #[comptime] gated: bool,
 ) {
     let row = CUBE_POS_Y;
@@ -257,15 +268,33 @@ fn head_rows(
         terminate!();
     }
     let from = (row * heads + o / m) * stride;
-    let words = k / 2u32;
     let mut sum = 0.0f32;
     let mut j = UNIT_POS_X;
-    while j < words {
-        let word = weights[(o * words + j) as usize];
-        let at = (from + 2u32 * j) as usize;
-        sum += bf16_u16_to_f32_cube(word) * x[at];
-        sum += f32::reinterpret(word & 0xFFFF_0000u32) * x[at + 1];
-        j += 32u32;
+    if coded {
+        // A byte is the exponent of the scale of 32 columns.
+        let words = k / 4u32;
+        while j < words {
+            let word = weights[(o * words + j) as usize];
+            let at = (from + 4u32 * j) as usize;
+            let block = o * (k / 32u32) + j / 8u32;
+            let exponent = scales[(block / 4u32) as usize] >> (block % 4u32 * 8u32);
+            let mut part = 0.0f32;
+            #[unroll]
+            for i in 0..4usize {
+                part += decode(word, i, FP8) * x[at + i];
+            }
+            sum += part * power(exponent & 0xFFu32);
+            j += 32u32;
+        }
+    } else {
+        let words = k / 2u32;
+        while j < words {
+            let word = weights[(o * words + j) as usize];
+            let at = (from + 2u32 * j) as usize;
+            sum += bf16_u16_to_f32_cube(word) * x[at];
+            sum += f32::reinterpret(word & 0xFFFF_0000u32) * x[at + 1];
+            j += 32u32;
+        }
     }
     let mut y = plane_sum(sum);
     if gated {
@@ -504,11 +533,10 @@ fn attend_rows(
 pub struct LatentWeights {
     /// Norm factors of the queries' source, and then of the kept vector.
     pub factors: Handle,
-    /// BF16 matrices of all heads: `[heads, latent, plain]`, for the queries. It is the transpose of what
-    /// makes keys.
-    pub queries: Handle,
-    /// BF16 matrices of all heads that make values: `[heads, value, latent]`.
-    pub values: Handle,
+    /// Matrices for the queries, `[heads, latent, plain]`: the transposed ones of those that make keys.
+    pub queries: HeadMatrices,
+    /// Matrices that make values: `[heads, value, latent]`.
+    pub values: HeadMatrices,
     /// Score of seeing nothing for each head, if the shape has such scores.
     pub sinks: Handle,
 }
@@ -573,7 +601,79 @@ pub fn keep(
     }
 }
 
-/// Turn the last `rotary` channels of `heads` vectors per row, `[capacity, heads, dim]`.
+/// A matrix for each of several heads, or groups of them.
+#[derive(Debug, Clone)]
+pub struct HeadMatrices {
+    /// `[heads, m, k]`: BF16, or MXFP8 codes.
+    pub data: Handle,
+    /// Scales of MXFP8 codes, a byte for every 32 columns.
+    pub scales: Option<Handle>,
+    pub heads: usize,
+    pub m: usize,
+    pub k: usize,
+}
+
+/// Gates for all outputs: rows of some number of values, and the first gate in a row.
+pub type HeadGates<'a> = (&'a Handle, usize, usize);
+
+/// Multiply every head with its own matrix. Rows of `x` hold `heads` vectors of `stride` values, which
+/// start with the `k` channels to read. Writes `[capacity, heads, m]`.
+#[allow(clippy::too_many_arguments)]
+pub fn head_products(
+    c: &Client,
+    s: &Step,
+    capacity: usize,
+    w: &HeadMatrices,
+    x: &Handle,
+    stride: usize,
+    gates: Option<HeadGates<'_>>,
+    out: &Handle,
+) {
+    let (heads, m, k) = (w.heads, w.m, w.k);
+    let coded = w.scales.is_some();
+    assert!(k.is_multiple_of(if coded { 32 } else { 2 }));
+    // Any other buffer can stand in for scales and gates.
+    let scales = match &w.scales {
+        Some(scales) => arg(scales, (heads * m * k / 32).div_ceil(4)),
+        None => arg(&w.data, 1),
+    };
+    let (values, width, first) = gates.unwrap_or((x, 1, 0));
+    unsafe {
+        head_rows::launch_unchecked(
+            c,
+            CubeCount::Static((heads * m).div_ceil(PLANES) as u32, capacity as u32, 1),
+            CubeDim::new_2d(32, PLANES as u32),
+            s.header_arg(),
+            arg(&w.data, heads * m * k / if coded { 4 } else { 2 }),
+            scales,
+            arg(x, capacity * heads * stride),
+            arg(values, capacity * width),
+            arg(out, capacity * heads * m),
+            heads as u32,
+            m as u32,
+            k as u32,
+            stride as u32,
+            width as u32,
+            first as u32,
+            coded,
+            gates.is_some(),
+        );
+    }
+}
+
+/// How many heads a cube takes, and how many planes, if they have to merge vectors of `n` channels in
+/// shared memory.
+pub(super) fn split(c: &Client, heads: usize, n: usize) -> (usize, usize) {
+    let room = c.properties().hardware.max_shared_memory_size;
+    let fits = |&(own, planes): &(usize, usize)| {
+        heads.is_multiple_of(own) && planes * own * (n + 2) * 4 <= room
+    };
+    let sizes = [(4, 8), (2, 8), (4, 4), (2, 4), (1, 8), (1, 4), (1, 2)];
+    sizes.into_iter().find(fits).unwrap_or((1, 1))
+}
+
+/// Turn the last `rotary` channels of `heads` vectors per row, `[capacity, heads, dim]`, or turn them
+/// back.
 #[allow(clippy::too_many_arguments)]
 pub fn turn(
     c: &Client,
@@ -584,6 +684,7 @@ pub fn turn(
     heads: usize,
     dim: usize,
     rotary: usize,
+    back: bool,
 ) {
     unsafe {
         turn_rows::launch_unchecked(
@@ -600,6 +701,7 @@ pub fn turn(
             heads as u32,
             dim as u32,
             rotary as u32,
+            if back { -1.0 } else { 1.0 },
         );
     }
 }
@@ -619,40 +721,9 @@ pub fn attend(
 ) {
     let format = shape.format;
     let (heads, latent, packing) = (a.heads, a.latent, format.packing());
-    let queries = capacity * a.queries();
-    let found = capacity * a.latents();
-    let products = |m: usize| {
-        let cubes = (heads * m).div_ceil(PLANES);
-        let cubes = CubeCount::Static(cubes as u32, capacity as u32, 1);
-        (cubes, CubeDim::new_2d(32, PLANES as u32))
-    };
-    // The merge of the planes needs shared memory for all channels.
-    let room = c.properties().hardware.max_shared_memory_size;
-    let fits = |&(own, planes): &(usize, usize)| {
-        heads.is_multiple_of(own) && planes * own * (latent + 2) * 4 <= room
-    };
-    let sizes = [(4, 8), (2, 8), (4, 4), (2, 4), (1, 8), (1, 4), (1, 2)];
-    let (own, planes) = sizes.into_iter().find(fits).unwrap_or((1, 1));
+    let (own, planes) = split(c, heads, latent);
+    head_products(c, s, capacity, &w.queries, b.query, a.dim(), None, b.found);
     unsafe {
-        let (cubes, dim) = products(latent);
-        head_rows::launch_unchecked(
-            c,
-            cubes,
-            dim,
-            s.header_arg(),
-            arg(&w.queries, heads * latent * a.plain / 2),
-            arg(b.query, queries),
-            // Any other buffer can stand in for gates.
-            arg(b.proj, 1),
-            arg(b.found, found),
-            heads as u32,
-            latent as u32,
-            a.plain as u32,
-            a.dim() as u32,
-            0,
-            0,
-            false,
-        );
         attend_rows::launch_unchecked(
             c,
             CubeCount::Static((heads / own) as u32, capacity as u32, 1),
@@ -660,7 +731,7 @@ pub fn attend(
             s.header_arg(),
             s.rows_arg(),
             arg(&table.ids, table.len),
-            arg(b.query, queries),
+            arg(b.query, capacity * a.queries()),
             arg(b.pages.0, b.pages.1),
             // Without picks, any other buffer can stand in for them.
             b.picks
@@ -668,7 +739,7 @@ pub fn attend(
                     arg(groups, capacity * n)
                 }),
             arg(&w.sinks, if a.sink { heads } else { 1 }),
-            arg(b.found, found),
+            arg(b.found, capacity * a.latents()),
             heads as u32,
             a.dim() as u32,
             latent as u32,
@@ -688,23 +759,7 @@ pub fn attend(
             (a.rotary / packing).div_ceil(32),
             planes,
         );
-        let (cubes, dim) = products(a.value);
-        head_rows::launch_unchecked(
-            c,
-            cubes,
-            dim,
-            s.header_arg(),
-            arg(&w.values, heads * a.value * latent / 2),
-            arg(b.found, found),
-            arg(b.proj, capacity * a.columns()),
-            arg(b.query, capacity * a.values()),
-            heads as u32,
-            a.value as u32,
-            latent as u32,
-            latent as u32,
-            a.columns() as u32,
-            a.gates_at() as u32,
-            a.gate,
-        );
     }
+    let gates = a.gate.then_some((b.proj, a.columns(), a.gates_at()));
+    head_products(c, s, capacity, &w.values, b.found, latent, gates, b.query);
 }

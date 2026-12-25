@@ -1,7 +1,7 @@
 //! The residual stream: blocks add to it, and read it through a norm. Some models have several streams
 //! side by side.
 
-use super::hyper::{OwnWeights, weigh};
+use super::hyper::{OwnWeights, Waiting, weigh};
 use crate::batch::{OUTPUTS, PLANES, ROWS, Step, UNITS, arg, cube_sum};
 use cubecl::{prelude::*, server::Handle};
 
@@ -212,6 +212,8 @@ pub enum Reading {
     Fixed(Handle),
     /// Weights that follow from the streams.
     Own(OwnWeights),
+    /// Those that the last block has made, for streams that are balanced.
+    Waiting,
 }
 
 /// RMS norm with one factor per channel.
@@ -242,9 +244,8 @@ pub struct Added<'a> {
 pub struct Stream {
     pub x: Handle,
     pub count: usize,
-    /// For streams that weight themselves: the weights with which the current block will write,
-    /// `[rows, count]`.
-    pub weights: Option<Handle>,
+    /// For streams that weight themselves.
+    pub waiting: Option<Waiting>,
     /// Input of the next block.
     pub normed: Handle,
     /// A small buffer for bindings that a launch does not use.
@@ -283,12 +284,8 @@ impl Stream {
         gather: bool,
         out: &Handle,
     ) {
-        if let Some(weights) = &self.weights {
-            let read = read.map(|norm| match &norm.mix {
-                Some(Reading::Own(own)) => (norm, own),
-                _ => panic!("streams that weight themselves need a matrix"),
-            });
-            return weigh(c, s, capacity, self, weights, added, read, gather, out);
+        if let Some(waiting) = &self.waiting {
+            return weigh(c, s, capacity, self, waiting, added, read, gather, out);
         }
         let (h, none) = (self.hidden, &self.unused);
         let n = s.max_rows * h;

@@ -10,6 +10,7 @@ use crate::batch::moe::{
 };
 use crate::batch::{PLANES, ROWS, Step, UNITS, arg};
 use crate::ops::dequant::{bf16_u16_to_f32_cube, exp_neg_cube};
+use crate::recurrent::softplus_cube;
 use cubecl::{prelude::*, server::Handle};
 
 /// Planes per cube.
@@ -39,8 +40,18 @@ impl StackFormat {
     }
 }
 
-/// The router's choice for one row, best first: experts with the best `sigmoid(x) + bias`, or with
-/// `early`, the best `x + bias`.
+/// Score of an expert: `sigmoid(x)`, or `sqrt(ln(1 + exp(x)))`.
+#[cube]
+fn score(x: f32, #[comptime] root: bool) -> f32 {
+    if root {
+        f32::sqrt(softplus_cube(x))
+    } else {
+        1.0f32 / (1.0f32 + exp_neg_cube(x))
+    }
+}
+
+/// The router's choice for one row, best first: experts with the best score plus bias, or with `early`, the
+/// best `x + bias`.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn choose_rows(
@@ -55,6 +66,7 @@ fn choose_rows(
     #[comptime] biased: bool,
     #[comptime] early: bool,
     #[comptime] normalize: bool,
+    #[comptime] root: bool,
 ) {
     let row = CUBE_POS_X;
     if row >= header[ROWS] {
@@ -66,16 +78,8 @@ fn choose_rows(
     let mut id = UNIT_POS;
     while id < n as u32 {
         let raw = logits[(line + id) as usize];
-        let score = if early {
-            raw
-        } else {
-            1.0f32 / (1.0f32 + exp_neg_cube(raw))
-        };
-        keys[id as usize] = if biased {
-            score + bias[id as usize]
-        } else {
-            score
-        };
+        let own = if early { raw } else { score(raw, root) };
+        keys[id as usize] = if biased { own + bias[id as usize] } else { own };
         id += UNITS as u32;
     }
     sync_cube();
@@ -91,7 +95,7 @@ fn choose_rows(
         if rank < k as u32 {
             slots[(row * k as u32 + rank) as usize] = id;
             let raw = logits[(line + id) as usize];
-            picked[rank as usize] = 1.0f32 / (1.0f32 + exp_neg_cube(raw));
+            picked[rank as usize] = score(raw, root);
         }
         id += UNITS as u32;
     }
@@ -395,8 +399,10 @@ pub struct Choice {
     pub experts: usize,
     pub picks: usize,
     pub bias: Option<Handle>,
-    /// Add the bias to the router's outputs, and not to their sigmoid.
+    /// Add the bias to the router's outputs, and not to their scores.
     pub bias_logits: bool,
+    /// Scores are roots of a softplus instead of sigmoids.
+    pub root_softplus: bool,
     pub normalize: bool,
     pub scale: f32,
 }
@@ -429,6 +435,7 @@ pub fn choose(
             r.bias.is_some(),
             r.bias_logits,
             r.normalize,
+            r.root_softplus,
         );
     }
 }

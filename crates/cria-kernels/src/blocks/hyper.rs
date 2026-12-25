@@ -1,10 +1,10 @@
 //! Residual streams that weight themselves, also called hyper-connections.
 //!
-//! A matrix reads all streams of a row and gives the weights with which the next block reads them, and
-//! those with which it writes. So the second half of a block's weights has to wait in a buffer until the
-//! block is done.
+//! A matrix reads all streams of a row and gives the weights with which a block reads and writes them. So
+//! some weights have to wait in a buffer until the block is done. Balanced streams also mix with each
+//! other then, and a block reads with weights that were made for the one in front of it.
 
-use super::stream::{Added, NormWeights, Stream};
+use super::stream::{Added, NormWeights, Reading, Stream};
 use crate::batch::{OUTPUTS, PLANES, ROWS, Step, UNITS, arg, cube_sum};
 use crate::ops::dequant::exp_neg_cube;
 use cubecl::{prelude::*, server::Handle};
@@ -16,15 +16,123 @@ pub const TERMS: usize = 3;
 /// How the weights of a block follow from the streams.
 #[derive(Debug, Clone)]
 pub struct OwnWeights {
-    /// A row for each stream to read, and then one for each stream to write: `[weights, streams *
-    /// hidden]`. [`TERMS`] values per weight follow.
+    /// `[weights, streams * hidden]`: a row for each stream to read, and then for the other weights.
+    /// [`TERMS`] values for each of them follow.
     pub matrix: Handle,
-    /// Whether somebody writes. Nobody does at the end of a model.
-    pub writes: bool,
-    /// Added to every weight.
+    pub kind: Weighting,
+    /// Added to the weights, except for some of balanced streams.
     pub least: f32,
     /// Epsilon of the norm in front of the matrix.
     pub eps: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Weighting {
+    /// Weights for reading, which count at once. This is for the end of a model.
+    Read,
+    /// The same, and then weights for writing.
+    Both,
+    /// Weights for reading in the next block, for writing, and for what passes over from each stream to
+    /// each. The last ones are balanced.
+    Balanced {
+        rounds: usize,
+        /// There is no block in front of this one, so it reads the first stream.
+        first: bool,
+    },
+}
+
+/// Weights that wait until a block is done.
+#[derive(Debug, Clone)]
+pub struct Waiting {
+    /// [`Waiting::size`] values for each row.
+    pub weights: Handle,
+    pub balanced: bool,
+}
+
+impl Waiting {
+    /// Weights per row for this many streams.
+    pub fn size(streams: usize, balanced: bool) -> usize {
+        if balanced {
+            (2 + streams) * streams
+        } else {
+            streams
+        }
+    }
+}
+
+/// Weights that count when a block reads: those that it has just made, those that have waited, or the first
+/// stream alone.
+const NEW: u32 = 0;
+const WAITED: u32 = 1;
+const FIRST: u32 = 2;
+
+/// Divide the rows or the columns of the square matrix from `at` on by their sums.
+#[cube]
+fn even_out(
+    m: &mut Array<f32>,
+    #[comptime] at: usize,
+    #[comptime] n: usize,
+    #[comptime] columns: bool,
+    least: f32,
+) {
+    #[unroll]
+    for a in 0..n {
+        let mut sum = least;
+        #[unroll]
+        for b in 0..n {
+            sum += m[at
+                + if comptime!(columns) {
+                    b * n + a
+                } else {
+                    a * n + b
+                }];
+        }
+        #[unroll]
+        for b in 0..n {
+            m[at + if comptime!(columns) {
+                b * n + a
+            } else {
+                a * n + b
+            }] /= sum;
+        }
+    }
+}
+
+/// Bring rows and columns to a sum of one, again and again. At first, the rows are logits.
+#[cube]
+fn balance(
+    m: &mut Array<f32>,
+    #[comptime] at: usize,
+    #[comptime] n: usize,
+    #[comptime] rounds: usize,
+    least: f32,
+) {
+    #[unroll]
+    for a in 0..n {
+        let mut high = f32::new(-1e30f32);
+        #[unroll]
+        for b in 0..n {
+            let v = m[at + a * n + b];
+            high = select(v > high, v, high);
+        }
+        let mut sum = 0.0f32;
+        #[unroll]
+        for b in 0..n {
+            let v = exp_neg_cube(high - m[at + a * n + b]);
+            m[at + a * n + b] = v;
+            sum += v;
+        }
+        #[unroll]
+        for b in 0..n {
+            let v = m[at + a * n + b];
+            m[at + a * n + b] = v / sum + least;
+        }
+    }
+    even_out(m, at, n, true, least);
+    for _ in 1..rounds {
+        even_out(m, at, n, false, least);
+        even_out(m, at, n, true, least);
+    }
 }
 
 /// Add a block's output to the streams of one row with the weights that wait for it. Then find the
@@ -49,6 +157,10 @@ fn weigh_rows(
     eps: f32,
     #[comptime] streams: usize,
     #[comptime] products: usize,
+    #[comptime] balanced: bool,
+    #[comptime] rounds: usize,
+    #[comptime] reads: u32,
+    #[comptime] stride: usize,
     #[comptime] add: bool,
     #[comptime] normed: bool,
     #[comptime] read: bool,
@@ -71,7 +183,7 @@ fn weigh_rows(
     let at = row * h;
     let line = at * streams as u32;
     let width = streams as u32 * h;
-    let waiting = row * streams as u32;
+    let waiting = row * stride as u32;
     let mut partial = Shared::<[f32]>::new_slice(2 * PLANES);
     let mut gain = 1.0f32;
     if comptime!(add && normed) {
@@ -84,13 +196,12 @@ fn weigh_rows(
         }
         gain = 1.0f32 / f32::sqrt(cube_sum(&mut partial, 0, square) / (h as f32) + delta_eps);
     }
-    // Every unit has them before the first one is replaced behind a barrier.
-    let mut write = Array::<f32>::new(streams);
-    if add {
-        #[unroll]
-        for s in 0..streams {
-            write[s] = weights[(waiting + s as u32) as usize];
-        }
+    // Every unit has them before the first one is replaced behind a barrier. Balanced streams have those
+    // for reading first, and those for passing over last.
+    let mut waited = Array::<f32>::new(stride);
+    #[unroll]
+    for i in 0..stride {
+        waited[i] = weights[(waiting + i as u32) as usize];
     }
     // The products with the matrix, and the sum of all squares
     let mut sums = Array::<f32>::new(products + 1);
@@ -98,6 +209,7 @@ fn weigh_rows(
     for p in 0..products + 1 {
         sums[p] = 0.0f32;
     }
+    let mut old = Array::<f32>::new(streams);
     let mut i = UNIT_POS;
     while i < h {
         let mut change = 0.0f32;
@@ -109,13 +221,25 @@ fn weigh_rows(
         }
         #[unroll]
         for s in 0..streams {
+            old[s] = x[(line + s as u32 * h + i) as usize];
+        }
+        #[unroll]
+        for s in 0..streams {
             let channel = s as u32 * h + i;
-            let mut v = x[(line + channel) as usize];
+            let mut v = old[s];
             if add {
-                v += change * write[s];
+                if balanced {
+                    v = change * waited[streams + s];
+                    #[unroll]
+                    for from in 0..streams {
+                        v += waited[2 * streams + from * streams + s] * old[from];
+                    }
+                } else {
+                    v += change * waited[s];
+                }
                 x[(line + channel) as usize] = v;
             }
-            if read {
+            if comptime!(products > 0) {
                 #[unroll]
                 for p in 0..products {
                     sums[p] += matrix[(p as u32 * width + channel) as usize] * v;
@@ -125,7 +249,7 @@ fn weigh_rows(
         }
         i += UNITS as u32;
     }
-    if read {
+    if comptime!(products > 0) {
         let mut parts = Shared::<[f32]>::new_slice(PLANES * (products + 1));
         let plane = UNIT_POS_Y as usize * (products + 1);
         #[unroll]
@@ -149,14 +273,43 @@ fn weigh_rows(
         for p in 0..products {
             let terms = (products as u32 * width) as usize + p * TERMS;
             let score = sums[p] * length * matrix[terms] + matrix[terms + 1];
-            sums[p] = matrix[terms + 2] / (1.0f32 + exp_neg_cube(score)) + least;
+            if comptime!(balanced && p >= 2 * streams) {
+                sums[p] = score;
+            } else {
+                let mut weight = matrix[terms + 2] / (1.0f32 + exp_neg_cube(score));
+                if comptime!(!balanced || p < streams) {
+                    weight += least;
+                }
+                sums[p] = weight;
+            }
         }
-        if comptime!(products > streams) {
+        if balanced {
+            balance(&mut sums, 2 * streams, streams, rounds, least);
+            #[unroll]
+            for p in 0..products {
+                if UNIT_POS == p as u32 {
+                    weights[(waiting + p as u32) as usize] = sums[p];
+                }
+            }
+        } else if comptime!(products > streams) {
             #[unroll]
             for s in 0..streams {
                 if UNIT_POS == s as u32 {
                     weights[(waiting + s as u32) as usize] = sums[streams + s];
                 }
+            }
+        }
+    }
+    if read {
+        let mut reading = Array::<f32>::new(streams);
+        #[unroll]
+        for s in 0..streams {
+            if comptime!(reads == NEW) {
+                reading[s] = sums[s];
+            } else if comptime!(reads == WAITED) {
+                reading[s] = waited[s];
+            } else {
+                reading[s] = f32::new(comptime!(if s == 0 { 1.0f32 } else { 0.0f32 }));
             }
         }
         let mut square = 0.0f32;
@@ -165,7 +318,7 @@ fn weigh_rows(
             let mut v = 0.0f32;
             #[unroll]
             for s in 0..streams {
-                v += sums[s] * x[(line + s as u32 * h + i) as usize];
+                v += reading[s] * x[(line + s as u32 * h + i) as usize];
             }
             square += v * v;
             i += UNITS as u32;
@@ -177,7 +330,7 @@ fn weigh_rows(
             let mut v = 0.0f32;
             #[unroll]
             for s in 0..streams {
-                v += sums[s] * x[(line + s as u32 * h + i) as usize];
+                v += reading[s] * x[(line + s as u32 * h + i) as usize];
             }
             out[(to + i) as usize] = v * gain * factors[i as usize];
             i += UNITS as u32;
@@ -185,24 +338,37 @@ fn weigh_rows(
     }
 }
 
-/// [`Stream::advance`] for streams that weight themselves. `weights` has room for `[rows, streams]`
-/// values, which wait there for the block that reads next.
+/// [`Stream::advance`] for streams that weight themselves.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn weigh(
     c: &Client,
     s: &Step,
     capacity: usize,
     stream: &Stream,
-    weights: &Handle,
+    waiting: &Waiting,
     added: Option<Added<'_>>,
-    read: Option<(&NormWeights, &OwnWeights)>,
+    read: Option<&NormWeights>,
     gather: bool,
     out: &Handle,
 ) {
     let (h, count, none) = (stream.hidden, stream.count, &stream.unused);
     let n = s.max_rows * h;
     let norm = added.and_then(|a| a.norm);
-    let products = read.map_or(count, |(_, own)| if own.writes { 2 * count } else { count });
+    let own = match read.map(|norm| &norm.mix) {
+        None | Some(Some(Reading::Waiting)) => None,
+        Some(Some(Reading::Own(own))) => Some(own),
+        Some(_) => panic!("streams that weight themselves need a matrix"),
+    };
+    let (products, reads, rounds) = match own.map(|own| own.kind) {
+        None => (0, WAITED, 1),
+        Some(Weighting::Read) => (count, NEW, 1),
+        Some(Weighting::Both) => (2 * count, NEW, 1),
+        Some(Weighting::Balanced { rounds, first }) => {
+            let reads = if first { FIRST } else { WAITED };
+            ((2 + count) * count, reads, rounds)
+        }
+    };
+    let stride = Waiting::size(count, waiting.balanced);
     let vector = |v: Option<&Handle>, len: usize| v.map_or(arg(none, 1), |v| arg(v, len));
     unsafe {
         weigh_rows::launch_unchecked(
@@ -214,20 +380,21 @@ pub(super) fn weigh(
             vector(added.map(|a| a.delta), n),
             vector(norm.map(|n| &n.factors), h),
             arg(&stream.x, n * count),
-            arg(weights, s.max_rows * count),
-            vector(
-                read.map(|(_, own)| &own.matrix),
-                products * (count * h + TERMS),
-            ),
-            vector(read.map(|(norm, _)| &norm.factors), h),
+            arg(&waiting.weights, s.max_rows * stride),
+            vector(own.map(|own| &own.matrix), products * (count * h + TERMS)),
+            vector(read.map(|norm| &norm.factors), h),
             arg(out, n),
             h as u32,
             norm.map_or(0.0, |n| n.eps),
-            read.map_or(0.0, |(_, own)| own.eps),
-            read.map_or(0.0, |(_, own)| own.least),
-            read.map_or(0.0, |(norm, _)| norm.eps),
+            own.map_or(0.0, |own| own.eps),
+            own.map_or(0.0, |own| own.least),
+            read.map_or(0.0, |norm| norm.eps),
             count,
             products,
+            waiting.balanced,
+            rounds,
+            reads,
+            stride,
             added.is_some(),
             norm.is_some(),
             read.is_some(),
