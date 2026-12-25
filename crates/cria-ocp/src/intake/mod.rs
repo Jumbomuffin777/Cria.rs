@@ -18,6 +18,8 @@ pub enum SourceDtype {
     Bf16,
     F8E4m3,
     F8E5m2,
+    /// Small integers, which are read as floats.
+    I32,
     /// Two E2M1 codes per byte, with scales per block.
     F4E2m1,
     GgufQ4_0,

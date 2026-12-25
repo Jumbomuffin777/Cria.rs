@@ -126,6 +126,16 @@ fn decode(dtype: Dtype, raw: &[u8]) -> Result<Vec<f32>, OcpError> {
             .iter()
             .map(|&b| f16::from_le_bytes(b).to_f32())
             .collect(),
+        // Tables of small integers, which a float holds exactly
+        Dtype::I32 => {
+            let words = raw.as_chunks::<4>().0.iter();
+            let exact = |&b: &[u8; 4]| {
+                let value = i32::from_le_bytes(b);
+                (value.unsigned_abs() <= 1 << 24).then_some(value as f32)
+            };
+            let values: Option<Vec<f32>> = words.map(exact).collect();
+            values.ok_or_else(|| OcpError::Safetensors("integers beyond 2^24".into()))?
+        }
         Dtype::F8_E4M3 => raw.iter().map(|&b| e4m3_to_f32(b)).collect(),
         Dtype::F8_E5M2 => raw.iter().map(|&b| e5m2_to_f32(b)).collect(),
         _ => {
@@ -140,7 +150,7 @@ fn decode(dtype: Dtype, raw: &[u8]) -> Result<Vec<f32>, OcpError> {
 fn round(name: &str, values: &[f32], scales: &[f32]) -> Result<(Vec<u8>, Vec<u8>), OcpError> {
     let mut codes = Vec::with_capacity(values.len());
     let mut exponents = Vec::with_capacity(scales.len());
-    for (block, &scale) in values.chunks_exact(MXFP8_BLOCK).zip(scales) {
+    for (block, &scale) in values.as_chunks::<MXFP8_BLOCK>().0.iter().zip(scales) {
         // Positive, normal, and with an empty mantissa
         let bits = scale.to_bits();
         if bits & 0x807F_FFFF != 0 || !(1..=254).contains(&(bits >> 23)) {
@@ -179,6 +189,7 @@ impl Codes {
                 }
                 _ => Err(unknown()),
             },
+            Dtype::I32 if s.block.is_none() && s.tensor.is_none() => Ok((Self::Plain, shape)),
             Dtype::F8_E4M3 | Dtype::F8_E5M2 => {
                 let factors = match s {
                     Scales {
@@ -411,6 +422,7 @@ impl SafetensorsSource {
                 )));
             }
             (_, Dtype::F32) => (SourceDtype::F32, 0),
+            (_, Dtype::I32) => (SourceDtype::I32, 0),
             (_, Dtype::BF16) => (SourceDtype::Bf16, 0),
             (_, Dtype::F16) => (SourceDtype::F16, 0),
             (_, Dtype::F8_E4M3) => (SourceDtype::F8E4m3, 0),
