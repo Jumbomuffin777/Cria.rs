@@ -69,8 +69,8 @@ fn pool(seed: u64) -> [u32; 4] {
     let mut pool = [seed as u32, (seed >> 32) as u32, 0, 0].map(&mut hashed);
     for from in 0..4 {
         for to in (0..4).filter(|to| *to != from) {
-            let left = 0xcafe_f00d_u32.wrapping_mul(pool[to]);
-            let mixed = left.wrapping_sub(0x9e37_79b9_u32.wrapping_mul(hashed(pool[from])));
+            let left = 0xca01_f9dd_u32.wrapping_mul(pool[to]);
+            let mixed = left.wrapping_sub(0x4973_f715_u32.wrapping_mul(hashed(pool[from])));
             pool[to] = mixed ^ (mixed >> 16);
         }
     }
@@ -92,5 +92,15 @@ mod tests {
             let drawn = [(); 2].map(|()| (generator.next() >> 11) as f64 / (1u64 << 53) as f64);
             assert_eq!(drawn, expected);
         }
+    }
+
+    /// `default_rng(20014).integers(0, end, size=3)`, as the first lookup of Hy4.1 Flash would draw them
+    /// for 120,818 different numbers.
+    #[test]
+    fn bounded_numbers_are_those_of_numpy() {
+        let mut generator = Generator::new(20_014);
+        let end = i64::MAX as u64 / 120_818 / 2;
+        let factors = [(); 3].map(|()| generator.below(end) * 2 + 1);
+        assert_eq!(factors, [62749575316035, 30426722171175, 18574837598557]);
     }
 }
