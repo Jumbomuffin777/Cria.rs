@@ -77,9 +77,10 @@ impl HostLookup {
         tokens: &[u32],
         x: &mut [f32],
     ) -> Result<(), RuntimeError> {
-        let Some(embeddings) = self.table.embeddings(bundle, tokens)? else {
+        if !self.table.knows(tokens) {
             return Ok(());
-        };
+        }
+        let embeddings = self.table.embeddings(bundle, &[tokens.to_vec()])?;
         let mut value = self.value.apply(&embeddings);
         normalize(&mut value, Some(&self.value_factors), self.eps);
         let h = value.len();

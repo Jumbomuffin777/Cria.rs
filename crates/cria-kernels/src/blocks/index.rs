@@ -3,9 +3,13 @@
 //! Every token leaves a key in the pages of its sequence. When a sequence is longer than the number of
 //! picks, a row compares its queries with all keys up to its own. It keeps the tokens with the largest
 //! weighted sums of positive products, in the order of the sequence.
+//!
+//! Neighbors can also form groups with a common key, which is made when the last of them arrives. Then
+//! a row compares its queries with the groups in front of its own, and picks whole groups.
 
 use crate::batch::attention::{PAGE, decode, encode};
 use crate::batch::{PLANES, ROW_WORDS, ROWS, Step, UNITS, arg};
+use crate::ops::dequant::exp_neg_cube;
 use cubecl::{prelude::*, server::Handle};
 
 const FP8: u32 = 2;
@@ -16,10 +20,14 @@ pub struct IndexShape {
     pub heads: usize,
     /// Channels of a key, and of a query.
     pub dim: usize,
-    /// Tokens to pick.
+    /// Keys to pick.
     pub picks: usize,
+    /// Tokens per key.
+    pub group: usize,
     /// Epsilon of the keys' norm.
     pub eps: f32,
+    /// Whether that norm takes away the mean as well.
+    pub centered: bool,
     /// Store E4M3 codes with a power of two as scale, and round queries the same way.
     pub rounded: bool,
 }
@@ -44,14 +52,17 @@ impl IndexShape {
         }
     }
 
-    /// Words of the keys of a page.
+    /// Words of the keys of a page: those of all tokens, and then those of all groups.
     pub fn page_words(&self) -> usize {
-        PAGE * self.key_words()
+        let groups = if self.group > 1 { PAGE / self.group } else { 0 };
+        PAGE * self.key_words() + groups * self.dim
     }
 
-    /// Whether the kernels can divide the vectors between their lanes.
+    /// Whether the kernels can divide the vectors between their lanes, and the pages between groups.
     pub fn is_supported(&self) -> bool {
         self.dim.is_multiple_of(4)
+            && PAGE.is_multiple_of(self.group)
+            && (self.group == 1 || !self.rounded)
     }
 }
 
@@ -104,6 +115,7 @@ fn prepare_vectors(
     first: u32,
     eps: f32,
     #[comptime] rounded: bool,
+    #[comptime] centered: bool,
 ) {
     let row = CUBE_POS_Y;
     if row >= header[ROWS] {
@@ -112,13 +124,16 @@ fn prepare_vectors(
     let words = n / 4u32;
     if CUBE_POS_X == 0u32 {
         let at = row * (n + heads);
-        let mut sum = 0.0f32;
-        let mut i = UNIT_POS_X;
-        while i < n {
-            sum += keys[(at + i) as usize];
-            i += 32u32;
+        let mut mean = 0.0f32;
+        if centered {
+            let mut sum = 0.0f32;
+            let mut i = UNIT_POS_X;
+            while i < n {
+                sum += keys[(at + i) as usize];
+                i += 32u32;
+            }
+            mean = plane_sum(sum) / (n as f32);
         }
-        let mean = plane_sum(sum) / (n as f32);
         let mut square = 0.0f32;
         let mut i = UNIT_POS_X;
         while i < n {
@@ -189,6 +204,123 @@ fn prepare_vectors(
     }
 }
 
+/// Give the group of a row's token a key, if that token completes it. One matrix turns the keys of its
+/// tokens into values, and another one into weights, with which every channel mixes them on its own. A
+/// plane takes one channel after another.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn pool_rows(
+    header: &[u32],
+    rows: &[u32],
+    table: &[u32],
+    weights: &[f32],
+    rope: &[f32],
+    pages: &mut [u32],
+    n: u32,
+    rotary: u32,
+    table_stride: u32,
+    page_words: u32,
+    first: u32,
+    eps: f32,
+    #[comptime] dim: usize,
+    #[comptime] group: usize,
+) {
+    let row = CUBE_POS_X;
+    if row >= header[ROWS] {
+        terminate!();
+    }
+    let entry = (row * ROW_WORDS as u32) as usize;
+    let (slot, pos) = (rows[entry], rows[entry + 1]);
+    let size = group as u32;
+    if (pos + 1u32) % size != 0u32 {
+        terminate!();
+    }
+    let page = table[(slot * table_stride + pos / PAGE as u32) as usize] * page_words + first;
+    let place = pos % (PAGE as u32) / size;
+    let keys = page + place * size * n;
+    // The matrices of values and weights, what each place adds to the weights, and the norm's factors
+    let gates = n * n;
+    let places = 2u32 * gates;
+    let factors = places + size * n;
+
+    let mut pooled = Shared::<[f32]>::new_slice(dim);
+    let mut values = Array::<f32>::new(group);
+    let mut scores = Array::<f32>::new(group);
+    let mut c = UNIT_POS_Y;
+    while c < n {
+        #[unroll]
+        for t in 0..group {
+            values[t] = 0.0f32;
+            scores[t] = 0.0f32;
+        }
+        let mut j = UNIT_POS_X;
+        while j < n {
+            let value = weights[(c * n + j) as usize];
+            let gate = weights[(gates + c * n + j) as usize];
+            #[unroll]
+            for t in 0..group {
+                let key = f32::reinterpret(pages[(keys + t as u32 * n + j) as usize]);
+                values[t] += value * key;
+                scores[t] += gate * key;
+            }
+            j += 32u32;
+        }
+        let mut high = f32::new(-1e30f32);
+        #[unroll]
+        for t in 0..group {
+            let place = weights[(places + t as u32 * n + c) as usize];
+            let score = plane_sum(scores[t]) + place;
+            values[t] = plane_sum(values[t]);
+            scores[t] = score;
+            high = select(score > high, score, high);
+        }
+        let mut sum = 0.0f32;
+        let mut total = 0.0f32;
+        #[unroll]
+        for t in 0..group {
+            let weight = exp_neg_cube(high - scores[t]);
+            sum += weight * values[t];
+            total += weight;
+        }
+        if UNIT_POS_X == 0u32 {
+            pooled[c as usize] = sum / total;
+        }
+        c += CUBE_DIM_Y;
+    }
+    sync_cube();
+    let mut square = 0.0f32;
+    for c in 0..dim {
+        let v = pooled[c];
+        square += v * v;
+    }
+    let gain = 1.0f32 / f32::sqrt(square / (n as f32) + eps);
+    // The last channels turn with the position of the group's first token, neighbors together.
+    let still = n - rotary;
+    let to = page + PAGE as u32 * n + place * n;
+    let mut c = UNIT_POS;
+    while c < n {
+        let own = pooled[c as usize] * gain * weights[(factors + c) as usize];
+        let mut v = own;
+        if c >= still {
+            let partner = c ^ 1u32;
+            let other = pooled[partner as usize] * gain * weights[(factors + partner) as usize];
+            let angle = row * rotary + (c - still) / 2u32;
+            let cos = rope[angle as usize];
+            let sin = rope[(angle + rotary / 2u32) as usize];
+            v = own * cos + select(c % 2u32 == 1u32, 1.0f32, -1.0f32) * other * sin;
+        }
+        pages[(to + c) as usize] = u32::reinterpret(v);
+        c += UNITS as u32;
+    }
+}
+
+/// Number of keys that a token is compared with: its own and all earlier ones, or those of all groups in
+/// front of its own.
+#[cube]
+fn candidates(pos: u32, group: u32) -> u32 {
+    select(group == 1u32, pos + 1u32, pos / group)
+}
+
 /// Compare the queries of a row with one key. Rows that see their whole sequence need no scores.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
@@ -205,6 +337,7 @@ fn score_tokens(
     first: u32,
     stride: u32,
     picks: u32,
+    group: u32,
     #[comptime] heads: usize,
     #[comptime] dim: usize,
     #[comptime] rounded: bool,
@@ -216,12 +349,14 @@ fn score_tokens(
     let entry = (row * ROW_WORDS as u32) as usize;
     let (slot, pos) = (rows[entry], rows[entry + 1]);
     let t = CUBE_POS_X * CUBE_DIM_Y + UNIT_POS_Y;
-    if pos < picks || t > pos {
+    let count = candidates(pos, group);
+    if count <= picks || t >= count {
         terminate!();
     }
     let n = dim as u32;
-    let page = table[(slot * table_stride + t / PAGE as u32) as usize] * page_words + first;
-    let place = t % (PAGE as u32);
+    let per_page = PAGE as u32 / group;
+    let page = table[(slot * table_stride + t / per_page) as usize] * page_words + first;
+    let place = t % per_page;
     let line = row * heads as u32 * n;
     let mut dots = Array::<f32>::new(heads);
     #[unroll]
@@ -283,7 +418,7 @@ fn sortable(x: f32) -> u32 {
     )
 }
 
-/// Keep the `picks` best tokens of a row, in the order of the sequence. The earlier of equal ones wins.
+/// Keep the `picks` best keys of a row, in the order of the sequence. The earlier of equal ones wins.
 /// The threshold is found bit by bit.
 #[cube(launch_unchecked)]
 fn select_tokens(
@@ -293,12 +428,13 @@ fn select_tokens(
     selected: &mut [u32],
     picks: u32,
     stride: u32,
+    group: u32,
 ) {
     let row = CUBE_POS_X;
     if row >= header[ROWS] {
         terminate!();
     }
-    let count = rows[(row * ROW_WORDS as u32 + 1u32) as usize] + 1u32;
+    let count = candidates(rows[(row * ROW_WORDS as u32 + 1u32) as usize], group);
     if count <= picks {
         terminate!();
     }
@@ -399,9 +535,21 @@ pub struct IndexPages<'a> {
 /// Page ids of every slot: the buffer, its length, and entries per slot.
 pub type Table<'a> = (&'a Handle, usize, usize);
 
-/// Store the keys of all rows. `reach` is the length up to which sequences are searched, or zero if no
-/// row has more tokens than there are picks. Otherwise `b.selected` gets the picks of longer rows, and
-/// `b.queries` has to hold their queries.
+/// What makes the key of a group from those of its tokens.
+#[derive(Debug, Clone)]
+pub struct Pool {
+    /// `[2 * dim + group + 1, dim]`: a matrix for values and one for weights, what each place in the group
+    /// adds to the weights, and the factors of a norm.
+    pub weights: Handle,
+    /// Channels at the end of the key that turn with the position.
+    pub rotary: usize,
+    pub eps: f32,
+}
+
+/// Store the keys of all rows, and of the groups that they complete. `pool` comes with the rotations of
+/// each row's group. `reach` is the length up to which sequences are searched, or zero if every row sees
+/// all of its sequence. Otherwise `b.selected` gets the picks of longer rows, and `b.queries` has to hold
+/// their queries.
 #[allow(clippy::too_many_arguments)]
 pub fn index_tokens(
     c: &Client,
@@ -409,12 +557,13 @@ pub fn index_tokens(
     capacity: usize,
     i: &IndexShape,
     factors: &Handle,
+    pool: Option<(&Pool, &Handle)>,
     table: Table<'_>,
     pages: IndexPages<'_>,
     b: &IndexBuffers,
     reach: usize,
 ) {
-    assert!(i.is_supported() && reach <= b.stride);
+    assert!(i.is_supported() && reach <= b.stride && pool.is_some() == (i.group > 1));
     let ids = || arg(table.0, table.1);
     let keys = || arg(&b.keys, capacity * i.columns());
     let queries = || arg(&b.queries, capacity * i.queries());
@@ -439,13 +588,38 @@ pub fn index_tokens(
             pages.first as u32,
             i.eps,
             i.rounded,
+            i.centered,
         );
+        if let Some((pool, rope)) = pool {
+            pool_rows::launch_unchecked(
+                c,
+                CubeCount::Static(capacity as u32, 1, 1),
+                CubeDim::new_2d(32, PLANES as u32),
+                s.header_arg(),
+                s.rows_arg(),
+                ids(),
+                arg(&pool.weights, (2 * i.dim + i.group + 1) * i.dim),
+                arg(rope, capacity * pool.rotary),
+                arg(pages.data, pages.len),
+                i.dim as u32,
+                pool.rotary as u32,
+                table.2 as u32,
+                pages.words as u32,
+                pages.first as u32,
+                pool.eps,
+                i.dim,
+                i.group,
+            );
+        }
         if reach == 0 {
             return;
         }
+        // The keys of groups follow those of the page's tokens.
+        let first = pages.first + if i.group > 1 { PAGE * i.key_words() } else { 0 };
+        let compared = reach.div_ceil(i.group);
         score_tokens::launch_unchecked(
             c,
-            CubeCount::Static(reach.div_ceil(PLANES) as u32, capacity as u32, 1),
+            CubeCount::Static(compared.div_ceil(PLANES) as u32, capacity as u32, 1),
             CubeDim::new_2d(32, PLANES as u32),
             s.header_arg(),
             s.rows_arg(),
@@ -456,9 +630,10 @@ pub fn index_tokens(
             arg(&b.scores, capacity * b.stride),
             table.2 as u32,
             pages.words as u32,
-            pages.first as u32,
+            first as u32,
             b.stride as u32,
             i.picks as u32,
+            i.group as u32,
             i.heads,
             i.dim,
             i.rounded,
@@ -473,6 +648,7 @@ pub fn index_tokens(
             arg(&b.selected, capacity * i.picks),
             i.picks as u32,
             b.stride as u32,
+            i.group as u32,
         );
     }
 }

@@ -91,7 +91,7 @@ pub struct Segment<'a> {
     /// Sequence position of the first token.
     pub pos: usize,
     pub tokens: &'a [u32],
-    /// The tokens right before `pos`. The lexical memory looks back two tokens.
+    /// The tokens right before `pos`. Lookups of the last tokens read a few of them.
     pub previous: &'a [u32],
     /// Drafts of the slot's previous step that were accepted. Their state is applied first.
     pub replay: usize,

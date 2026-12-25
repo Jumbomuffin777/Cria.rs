@@ -127,6 +127,41 @@ pub(super) fn load_stack(
     Ok((format, stack))
 }
 
+/// The matrices with which heads make keys and values from a kept vector, `[heads * (plain + value),
+/// latent]`, for [`attend`](cria_kernels::blocks::latent::attend): first those of the keys, transposed, and
+/// then those of the values. BF16 holds the values of both formats exactly.
+pub(super) fn load_heads(
+    client: &Client,
+    bundle: &OcpBundle,
+    name: &str,
+    plain: usize,
+    value: usize,
+) -> Result<[Handle; 2], RuntimeError> {
+    let view = bundle.tensor_view(name)?;
+    let latent = shape(&view)?.1;
+    if !matches!(
+        view.entry.format,
+        QuantFormat::Bf16 | QuantFormat::Mxfp8E4m3
+    ) {
+        return Err(RuntimeError::Model(format!(
+            "{name} has to be BF16 or MXFP8"
+        )));
+    }
+    let bits = |v: &f32| (v.to_bits() >> 16) as u16;
+    let (mut keys, mut values) = (Vec::new(), Vec::new());
+    for head in bundle
+        .dequantize(name)?
+        .chunks_exact((plain + value) * latent)
+    {
+        let (own, rest) = head.split_at(plain * latent);
+        for channel in 0..latent {
+            keys.extend(own.iter().skip(channel).step_by(latent).map(bits));
+        }
+        values.extend(rest.iter().map(bits));
+    }
+    Ok([keys, values].map(|all| client.create_from_slice(bytemuck::cast_slice(&all))))
+}
+
 impl Linear {
     pub(super) fn load(
         client: &Client,

@@ -1,6 +1,7 @@
 //! The residual stream: blocks add to it, and read it through a norm. Some models have several streams
 //! side by side.
 
+use super::hyper::{OwnWeights, weigh};
 use crate::batch::{OUTPUTS, PLANES, ROWS, Step, UNITS, arg, cube_sum};
 use cubecl::{prelude::*, server::Handle};
 
@@ -204,11 +205,20 @@ fn mix_rows(
     }
 }
 
+/// How several streams become the input of a norm.
+#[derive(Debug, Clone)]
+pub enum Reading {
+    /// A weight for each of them.
+    Fixed(Handle),
+    /// Weights that follow from the streams.
+    Own(OwnWeights),
+}
+
 /// RMS norm with one factor per channel.
 #[derive(Debug, Clone)]
 pub struct NormWeights {
-    /// Weights of the sum of several streams that goes through the norm.
-    pub mix: Option<Handle>,
+    /// The sum of several streams that goes through the norm.
+    pub mix: Option<Reading>,
     pub factors: Handle,
     /// Added to every channel afterwards.
     pub shift: Option<Handle>,
@@ -222,8 +232,8 @@ pub struct Added<'a> {
     pub norm: Option<&'a NormWeights>,
     /// Factors without a norm. Not used beside one.
     pub gain: Option<&'a Handle>,
-    /// For several streams: what each of them keeps, and then the weight with which it takes up the
-    /// output.
+    /// For several streams with fixed weights: what each of them keeps, and then the weight with which
+    /// it takes up the output.
     pub mix: Option<&'a Handle>,
 }
 
@@ -232,6 +242,9 @@ pub struct Added<'a> {
 pub struct Stream {
     pub x: Handle,
     pub count: usize,
+    /// For streams that weight themselves: the weights with which the current block will write,
+    /// `[rows, count]`.
+    pub weights: Option<Handle>,
     /// Input of the next block.
     pub normed: Handle,
     /// A small buffer for bindings that a launch does not use.
@@ -270,6 +283,13 @@ impl Stream {
         gather: bool,
         out: &Handle,
     ) {
+        if let Some(weights) = &self.weights {
+            let read = read.map(|norm| match &norm.mix {
+                Some(Reading::Own(own)) => (norm, own),
+                _ => panic!("streams that weight themselves need a matrix"),
+            });
+            return weigh(c, s, capacity, self, weights, added, read, gather, out);
+        }
         let (h, none) = (self.hidden, &self.unused);
         let n = s.max_rows * h;
         let norm = added.and_then(|a| a.norm);
@@ -286,7 +306,10 @@ impl Stream {
                 "not known for several streams"
             );
             let write = added.map(|a| a.mix.expect("blocks know how they write"));
-            let reading = read.map(|n| n.mix.as_ref().expect("norms know what they read"));
+            let reading = read.map(|n| match &n.mix {
+                Some(Reading::Fixed(weights)) => weights,
+                _ => panic!("norms know what they read"),
+            });
             unsafe {
                 mix_rows::launch_unchecked(
                     c,

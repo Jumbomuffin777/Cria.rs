@@ -812,12 +812,12 @@ impl Decoder {
                 };
                 parts.push(block.op.part());
             }
-            let lookup = names.iter().skip(1).any(|name| {
+            let lookup = |name: &String| {
                 let block = self.blocks.get(name);
                 block.is_some_and(|block| matches!(block.op, Op::Lookup(_)))
-            });
-            if lookup {
-                return invalid("a lookup belongs at the start of a layer");
+            };
+            if names.iter().skip(1).any(lookup) || (names.len() == 1 && lookup(&names[0])) {
+                return invalid("a lookup belongs in front of the other blocks of a layer");
             }
             let count = parts.len();
             parts.sort_unstable();

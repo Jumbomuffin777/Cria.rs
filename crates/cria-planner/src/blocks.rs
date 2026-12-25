@@ -1,7 +1,10 @@
 //! Memory of the block engine. It allocates exactly this much at start, and nothing later.
 
 use crate::batch::{BatchMemory, BatchShape, KV_PAGE, PICK_PARTS};
-use cria_recipes::{Activation, Attention, Block, Decoder, Index, ModelRecipe, Op};
+use cria_recipes::{
+    Activation, Attention, Block, Decoder, Index, LatentAttention, LatentIndex, Mixing,
+    ModelRecipe, Op,
+};
 
 /// Scores of an index are written in groups of this many tokens.
 const SCORE_GROUP: usize = 8;
@@ -24,6 +27,21 @@ fn blocks<'a>(
 /// The index of an attention block, if a sequence can become long enough to need it.
 fn index(a: &Attention, context: usize) -> Option<Index> {
     a.index.filter(|i| context > i.picks)
+}
+
+/// The same for latent attention.
+fn latent_index(a: &LatentAttention, context: usize) -> Option<LatentIndex> {
+    a.index.filter(|i| context > i.picks)
+}
+
+/// Device memory of a weight with `values` values that takes `bytes` in a bundle. The matrices that make
+/// keys and values from kept vectors are always BF16 there.
+pub(crate) fn weight_bytes(name: &str, values: usize, bytes: u64) -> u64 {
+    if name.ends_with(".kv_up_proj.weight") {
+        2 * values as u64
+    } else {
+        bytes
+    }
 }
 
 /// Bytes of one slot's sequence state beside its pages, which is also the size of a snapshot.
@@ -50,11 +68,9 @@ pub(crate) fn state_bytes(
                 m.inner() * m.state + windows(m.heads, m.kernel, channels, 1)
             }
             // Attention keeps everything in pages.
-            Op::Attention(_)
-            | Op::LatentAttention(_)
-            | Op::Lookup(_)
-            | Op::Mlp(_)
-            | Op::Moe(_) => 0,
+            Op::Attention(_) | Op::LatentAttention(_) | Op::Lookup(_) | Op::Mlp(_) | Op::Moe(_) => {
+                0
+            }
         };
         // Every pass of a loop has a state of its own.
         values * passes
@@ -74,6 +90,12 @@ fn page_bytes(model: &ModelRecipe, d: &Decoder, shape: &BatchShape) -> u64 {
             let key = |i: Index| if i.rounded { i.dim + 4 } else { 4 * i.dim };
             caches * KV_PAGE * (own + index(a, shape.context).map_or(0, key))
         }
+        Op::LatentAttention(a) => {
+            let own = (a.latent + a.rotary) * value + 2 * scale;
+            // A key for every token, and one for every group
+            let keys = |i: LatentIndex| 4 * i.dim * (KV_PAGE + KV_PAGE / i.group);
+            passes * (KV_PAGE * own + latent_index(a, shape.context).map_or(0, keys))
+        }
         _ => 0,
     });
     page.sum::<usize>() as u64 * shape.kv_tokens.div_ceil(KV_PAGE) as u64
@@ -86,10 +108,14 @@ fn buffer_bytes(model: &ModelRecipe, d: &Decoder, shape: &BatchShape) -> u64 {
     let rows = shape.rows.next_power_of_two().max(outputs);
     // Blocks run one after another and share buffers of the largest size.
     let (mut proj, mut query, mut mixed) = (1, 1, 1);
-    let mut ropes: Vec<(u64, usize)> = Vec::new();
+    let streams = d.streams.map_or(1, |s| s.count);
+    // Base, channels, and size of the groups whose first token gives the position
+    let mut ropes: Vec<(u64, usize, usize)> = Vec::new();
     let (mut picks, mut hidden, mut picked) = (0, 0, 0);
     let mut latent = d.loops.as_ref().map_or(0, |l| l.adapter);
     let mut early = false;
+    // Embeddings that were looked up, and whether there are any
+    let mut looked_up = 0;
     // Queries, keys with the heads' weights, and picks of the largest index
     let mut indexed: Option<[usize; 3]> = None;
     let inputs = |a: Activation| if a == Activation::Swiglu { 2 } else { 1 };
@@ -101,7 +127,7 @@ fn buffer_bytes(model: &ModelRecipe, d: &Decoder, shape: &BatchShape) -> u64 {
                 proj = proj.max(queries + 2 * a.kv_heads * a.head_dim + gates);
                 query = query.max(queries);
                 mixed = mixed.max(queries);
-                ropes.extend(a.rope_theta.map(|theta| (theta.to_bits(), a.head_dim)));
+                ropes.extend(a.rope_theta.map(|theta| (theta.to_bits(), a.head_dim, 1)));
                 if let Some(i) = index(a, shape.context) {
                     let [q, k, n] = indexed.unwrap_or_default();
                     let (heads, dim) = (i.heads, i.dim);
@@ -113,7 +139,28 @@ fn buffer_bytes(model: &ModelRecipe, d: &Decoder, shape: &BatchShape) -> u64 {
                 query = query.max(p.values());
                 mixed = mixed.max(p.values());
             }
-            Op::LatentAttention(_) | Op::Lookup(_) => {}
+            Op::LatentAttention(a) => {
+                let values = a.heads * a.value;
+                let gates = if a.gate { values } else { 0 };
+                proj = proj.max(a.query_latent + a.latent + a.rotary + gates);
+                // Values take the place of the queries.
+                query = query.max(a.heads * (a.plain + a.rotary)).max(values);
+                mixed = mixed.max(a.heads * a.latent);
+                latent = latent.max(a.query_latent);
+                let theta = a.rope_theta.to_bits();
+                ropes.push((theta, a.rotary, 1));
+                if let Some(i) = latent_index(a, shape.context) {
+                    ropes.push((theta, a.rotary, i.group));
+                    let [q, k, n] = indexed.unwrap_or_default();
+                    let groups = i.picks / i.group - 1;
+                    let queries = i.heads * i.dim;
+                    indexed = Some([q.max(queries), k.max(i.dim + i.heads), n.max(groups)]);
+                }
+            }
+            Op::Lookup(l) => {
+                proj = proj.max((1 + streams) * h);
+                looked_up += l.rows.len() * l.dim + 1;
+            }
             Op::Mamba2(m) => {
                 proj = proj.max(m.inputs());
                 query = query.max(m.inner());
@@ -137,7 +184,7 @@ fn buffer_bytes(model: &ModelRecipe, d: &Decoder, shape: &BatchShape) -> u64 {
     }
     ropes.sort_unstable();
     ropes.dedup();
-    let ropes: usize = ropes.iter().map(|(_, dim)| dim).sum();
+    let ropes: usize = ropes.iter().map(|(_, dim, _)| dim).sum();
     // The choice of experts with its tiles, their hidden channels and outputs, and the shared expert
     let experts = if picks > 0 {
         picks * (2 + 9) + hidden + picked + h
@@ -150,9 +197,15 @@ fn buffer_bytes(model: &ModelRecipe, d: &Decoder, shape: &BatchShape) -> u64 {
     let scores = shape.context.next_multiple_of(SCORE_GROUP);
     let index = indexed.map_or(0, |sizes| h + sizes.iter().sum::<usize>() + scores);
     // Slot, position and segment, the streams with their normalized sum, and a block's output
-    let streams = d.streams.map_or(1, |s| s.count);
     let mut row = 4 + (streams + 2) * h + proj + query + mixed + ropes + experts + looped + index;
-    row += latent + if early { h } else { 0 };
+    row += latent + if early { h } else { 0 } + looked_up;
+    // Weights that streams have found for a block, until it writes
+    let own = |s: &cria_recipes::Streams| matches!(s.mixing, Mixing::Hyper { .. });
+    row += if d.streams.as_ref().is_some_and(own) {
+        streams
+    } else {
+        0
+    };
     // Row number, logits, and the search result for each part of the vocabulary
     let output = 1 + model.dimensions.vocab_size + PICK_PARTS * 3;
     let slot = 8 + shape.context.div_ceil(KV_PAGE);

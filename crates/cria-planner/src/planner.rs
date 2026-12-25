@@ -263,7 +263,8 @@ pub fn build_plan(
 
     if let Some(m) = manifest {
         for t in &m.tensors {
-            let bytes = t.data_len + t.scale_len;
+            let values = t.logical_shape.iter().product();
+            let bytes = crate::blocks::weight_bytes(&t.name, values, t.data_len + t.scale_len);
             if mapped_only(&t.name) {
                 auxiliary_bytes += bytes;
                 continue;
@@ -299,6 +300,8 @@ pub fn build_plan(
             let rule = matcher.resolve(&spec.name);
             let packed = rule.format.packed_sizes(spec.rows(), spec.cols());
             let bytes = (packed.data_bytes + packed.scale_bytes) as u64;
+            let values = spec.rows() * spec.cols();
+            let bytes = crate::blocks::weight_bytes(&spec.name, values, bytes);
             if mapped_only(&spec.name) {
                 auxiliary_bytes += bytes;
                 continue;

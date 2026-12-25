@@ -7,12 +7,15 @@ use cubecl::{prelude::*, server::Handle};
 const SWIGLU: u32 = 0;
 const SQUARED_RELU: u32 = 1;
 const BENT_RELU: u32 = 2;
+const CUT_SWIGLU: u32 = 3;
 
 /// Function of the hidden channels.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Activation {
     /// `silu(gate) * up`, for rows of `[gate, up]`.
     Swiglu,
+    /// The same with `gate` of at most `limit`, and `up` between `-limit` and `limit`.
+    CutSwiglu { limit: f32 },
     /// `max(up, 0)²`
     SquaredRelu,
     /// `max(y, 0)²` of `y = limit * tanh(up / limit)`
@@ -23,6 +26,7 @@ impl Activation {
     pub(crate) fn code(self) -> u32 {
         match self {
             Self::Swiglu => SWIGLU,
+            Self::CutSwiglu { .. } => CUT_SWIGLU,
             Self::SquaredRelu => SQUARED_RELU,
             Self::BentRelu { .. } => BENT_RELU,
         }
@@ -30,15 +34,15 @@ impl Activation {
 
     pub(crate) fn limit(self) -> f32 {
         match self {
-            Self::BentRelu { limit } => limit,
-            _ => 1.0,
+            Self::BentRelu { limit } | Self::CutSwiglu { limit } => limit,
+            Self::Swiglu | Self::SquaredRelu => 1.0,
         }
     }
 
     /// Inputs per hidden channel.
     pub fn inputs(self) -> usize {
         match self {
-            Self::Swiglu => 2,
+            Self::Swiglu | Self::CutSwiglu { .. } => 2,
             Self::SquaredRelu | Self::BentRelu { .. } => 1,
         }
     }
@@ -55,11 +59,15 @@ fn tanh_positive(x: f32) -> f32 {
     select(x < 0.25f32, x * series, (1.0f32 - rest) / (1.0f32 + rest))
 }
 
-/// A hidden channel. `gate` only counts for gated activations, and `limit` for bent ones.
+/// A hidden channel. `gate` only counts for gated activations, and `limit` for those that have one.
 #[cube]
 pub(crate) fn activated(gate: f32, up: f32, limit: f32, #[comptime] kind: u32) -> f32 {
     if comptime!(kind == SWIGLU) {
         silu_f32_cube(gate) * up
+    } else if comptime!(kind == CUT_SWIGLU) {
+        let gate = select(gate < limit, gate, limit);
+        let up = select(up < limit, up, limit);
+        silu_f32_cube(gate) * select(up > -limit, up, -limit)
     } else {
         let mut positive = select(up > 0.0f32, up, 0.0f32);
         if comptime!(kind == BENT_RELU) {

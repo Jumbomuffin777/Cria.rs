@@ -5,6 +5,7 @@ use super::numpy::Generator;
 use crate::RuntimeError;
 use cria_ocp::{OcpBundle, e4m3_to_f32, f32_to_e4m3_rne};
 use cria_recipes::Lookup;
+use rayon::prelude::*;
 
 /// The part of a lookup that stays on the host. Its table is far larger than the memory of a device,
 /// and only a few rows of it are read for a token.
@@ -69,28 +70,49 @@ impl LookupTable {
         found
     }
 
-    /// Normalized embeddings for the last of `tokens`, one hash after the other. The token that stands
-    /// for missing ones has none.
+    /// Normalized embedding in a row of the table, for one of the hashes.
+    fn embedding(
+        &self,
+        bundle: &OcpBundle,
+        hash: usize,
+        row: usize,
+    ) -> Result<Vec<f32>, RuntimeError> {
+        let mut embedding = bundle.row(&self.name, row)?;
+        // The model was trained with embeddings that are rounded to E4M3.
+        let high = embedding.iter().fold(1e-12f32, |high, v| high.max(v.abs()));
+        let scale = high / 448.0;
+        for v in &mut embedding {
+            *v = e4m3_to_f32(f32_to_e4m3_rne((*v / scale).clamp(-448.0, 448.0))) * scale;
+        }
+        normalize(
+            &mut embedding,
+            Some(&self.norms[hash]),
+            self.settings.eps as f32,
+        );
+        Ok(embedding)
+    }
+
+    /// How many tokens a hash can look at, the current one included.
+    pub(super) fn longest(&self) -> usize {
+        self.settings.longest
+    }
+
+    /// Whether the last of `tokens` has embeddings. The one that stands for missing tokens has none.
+    pub(super) fn knows(&self, tokens: &[u32]) -> bool {
+        tokens.last() != Some(&self.settings.pad)
+    }
+
+    /// Embeddings for the last token of each of these runs, `[runs, hashes, channels]`.
     pub(super) fn embeddings(
         &self,
         bundle: &OcpBundle,
-        tokens: &[u32],
-    ) -> Result<Option<Vec<f32>>, RuntimeError> {
-        if tokens.last() == Some(&self.settings.pad) {
-            return Ok(None);
-        }
-        let mut all = Vec::with_capacity(self.width());
-        for (row, norm) in self.rows(tokens).into_iter().zip(&self.norms) {
-            let mut embedding = bundle.row(&self.name, row)?;
-            // The model was trained with embeddings that are rounded to E4M3.
-            let high = embedding.iter().fold(1e-12f32, |high, v| high.max(v.abs()));
-            let scale = high / 448.0;
-            for v in &mut embedding {
-                *v = e4m3_to_f32(f32_to_e4m3_rne((*v / scale).clamp(-448.0, 448.0))) * scale;
-            }
-            normalize(&mut embedding, Some(norm), self.settings.eps as f32);
-            all.extend(embedding);
-        }
-        Ok(Some(all))
+        runs: &[Vec<u32>],
+    ) -> Result<Vec<f32>, RuntimeError> {
+        let places: Vec<usize> = runs.iter().flat_map(|run| self.rows(run)).collect();
+        let hashes = self.norms.len();
+        // Rows that nobody has read yet come from the disk, one page for each.
+        let found = places.par_iter().enumerate();
+        let found = found.map(|(i, &row)| self.embedding(bundle, i % hashes, row));
+        Ok(found.collect::<Result<Vec<_>, _>>()?.concat())
     }
 }
