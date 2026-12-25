@@ -514,11 +514,11 @@ fn integrated_gpus_are_the_last_choice() {
         gpu(1, false, false),
         gpu(2, false, true),
     ];
-    let all = [shared.clone(), amd, nvidia];
+    let all = [shared, amd, nvidia];
     assert_eq!(first(&all, false), Some(1));
     assert_eq!(first(&all, true), Some(2));
-    assert_eq!(first(&[shared.clone()], false), Some(0));
-    assert_eq!(first(&[shared], true), None);
+    assert_eq!(first(&all[..1], false), Some(0));
+    assert_eq!(first(&all[..1], true), None);
 }
 
 #[cfg(test)]
