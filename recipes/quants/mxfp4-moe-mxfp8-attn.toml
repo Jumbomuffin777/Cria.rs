@@ -26,17 +26,18 @@ match = [
 ]
 format = "fp32"
 
-# The model rounds each of these embeddings with a scale of its own. No format here has that, and
-# rounding them twice would lose more.
+# Models can round each of these embeddings with a scale of its own. No format here has that, and
+# rounding them twice would lose more. So they stay as they were published.
 [[rules]]
 match = ["*.lookup.embed.weight"]
 format = "bf16"
+keep_source = true
 tier_hint = "ram_or_nvme"
 
-# Read from the host's embeddings
 [[rules]]
-match = ["*.lookup.*"]
+match = ["*.lookup.*", "*.self_attn.groups.*"]
 format = "bf16"
+keep_source = true
 tier_hint = "vram"
 pack_layout = "row_major"
 

@@ -4,7 +4,7 @@ use super::normalize;
 use super::numpy::Generator;
 use crate::RuntimeError;
 use cria_ocp::{OcpBundle, e4m3_to_f32, f32_to_e4m3_rne};
-use cria_recipes::Lookup;
+use cria_recipes::{Lookup, LookupForm};
 use rayon::prelude::*;
 
 /// The part of a lookup that stays on the host. Its table is far larger than the memory of a device,
@@ -16,7 +16,7 @@ pub(super) struct LookupTable {
     numbers: Vec<u32>,
     /// Odd factor for each place in a run, the current token first.
     factors: Vec<i64>,
-    /// Norm of the embeddings of every hash.
+    /// Norm of the embeddings of every hash, if they have one.
     norms: Vec<Vec<f32>>,
 }
 
@@ -34,7 +34,12 @@ impl LookupTable {
         let mut generator = Generator::new(l.seed);
         let odd = |_| (generator.below(end) * 2 + 1) as i64;
         let factors = (0..l.longest).map(odd).collect();
-        let norms = (0..l.rows.len()).map(|i| read(format!("embed_norm.{i}.weight")));
+        let normed = if l.form == LookupForm::Normed {
+            l.rows.len()
+        } else {
+            0
+        };
+        let norms = (0..normed).map(|i| read(format!("embed_norm.{i}.weight")));
         Ok(Self {
             settings: l.clone(),
             name: format!("{prefix}.embed.weight"),
@@ -70,7 +75,7 @@ impl LookupTable {
         found
     }
 
-    /// Normalized embedding in a row of the table, for one of the hashes.
+    /// The embedding in a row of the table, for one of the hashes.
     fn embedding(
         &self,
         bundle: &OcpBundle,
@@ -78,17 +83,16 @@ impl LookupTable {
         row: usize,
     ) -> Result<Vec<f32>, RuntimeError> {
         let mut embedding = bundle.row(&self.name, row)?;
+        let Some(norm) = self.norms.get(hash) else {
+            return Ok(embedding);
+        };
         // The model was trained with embeddings that are rounded to E4M3.
         let high = embedding.iter().fold(1e-12f32, |high, v| high.max(v.abs()));
         let scale = high / 448.0;
         for v in &mut embedding {
             *v = e4m3_to_f32(f32_to_e4m3_rne((*v / scale).clamp(-448.0, 448.0))) * scale;
         }
-        normalize(
-            &mut embedding,
-            Some(&self.norms[hash]),
-            self.settings.eps as f32,
-        );
+        normalize(&mut embedding, Some(norm), self.settings.eps as f32);
         Ok(embedding)
     }
 
@@ -97,9 +101,9 @@ impl LookupTable {
         self.settings.longest
     }
 
-    /// Whether the last of `tokens` has embeddings. The one that stands for missing tokens has none.
+    /// Whether the last of `tokens` has embeddings. The one that stands for missing tokens can have none.
     pub(super) fn knows(&self, tokens: &[u32]) -> bool {
-        tokens.last() != Some(&self.settings.pad)
+        self.settings.form == LookupForm::Plain || tokens.last() != Some(&self.settings.pad)
     }
 
     /// Embeddings for the last token of each of these runs, `[runs, hashes, channels]`.
@@ -109,7 +113,7 @@ impl LookupTable {
         runs: &[Vec<u32>],
     ) -> Result<Vec<f32>, RuntimeError> {
         let places: Vec<usize> = runs.iter().flat_map(|run| self.rows(run)).collect();
-        let hashes = self.norms.len();
+        let hashes = self.settings.rows.len();
         // Rows that nobody has read yet come from the disk, one page for each.
         let found = places.par_iter().enumerate();
         let found = found.map(|(i, &row)| self.embedding(bundle, i % hashes, row));

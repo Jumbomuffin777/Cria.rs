@@ -5,6 +5,7 @@ use cria_ocp::{PackOptions, SafetensorsSource, TensorSource, plan_bundle, valida
 use cria_recipes::{ModelRecipe, QuantFormat, QuantRecipe, arch};
 use safetensors::Dtype;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::path::Path;
 
 /// All tensors of a checkpoint, and the recipe that its configuration gives.
@@ -95,7 +96,7 @@ fn notices_changes(tensors: &[(String, Dtype, Vec<usize>)], model: &ModelRecipe,
     changed.push(("extra.weight".into(), Dtype::BF16, vec![1]));
     assert!(refused(changed));
     let mut changed = tensors;
-    changed[at].0 = name.replace("proj", "other");
+    changed[at].0 = format!("other.{name}");
     assert!(refused(changed));
 }
 
@@ -109,18 +110,22 @@ fn dry_run(source: &SafetensorsSource, model: &ModelRecipe) {
     let options = PackOptions::default();
     let (manifest, report) = plan_bundle(source, model, &QuantRecipe::native(), &options).unwrap();
     assert_eq!(manifest.tensors.len(), source.tensors().len());
-    let planes = manifest.tensors.iter().map(|t| t.data_len + t.scale_len);
-    // Values that come with FP8 scales are rounded, which saves nearly half.
-    let rounded = manifest
-        .tensors
+    let published = source
+        .tensors()
         .iter()
-        .filter(|t| t.format == QuantFormat::Mxfp8E4m3);
-    let saved: u64 = rounded.map(|t| t.data_len + 3 * t.scale_len).sum();
-    assert_eq!(planes.sum::<u64>() + saved, report.total_input_bytes);
+        .map(|t| (t.name.as_str(), t.byte_len));
+    let published: HashMap<&str, u64> = published.collect();
+    assert_eq!(published.values().sum::<u64>(), report.total_input_bytes);
     for t in &manifest.tensors {
         // Tables of integers have no such format, and are read as floats.
         let stored = source.stored_format(&t.name).unwrap_or(QuantFormat::Fp32);
         assert_eq!(t.format, stored, "{}", t.name);
+        // Values that come with FP8 scales are rounded. And neighboring rows can share their scales.
+        let (codes, scales) = (t.data_len, t.scale_len);
+        let bytes = published[t.name.as_str()];
+        let rounded = t.format == QuantFormat::Mxfp8E4m3
+            && (bytes == 2 * codes + 4 * scales || bytes == codes + scales.div_ceil(32));
+        assert!(rounded || bytes == codes + scales, "{}", t.name);
         let shard = &manifest.shards[t.shard as usize];
         assert!(t.scale_offset + t.scale_len <= shard.byte_len);
         assert!(t.data_offset + t.data_len <= t.scale_offset);
@@ -245,6 +250,36 @@ fn hy41_flash() {
         "model.layers.2.self_attn.kv_b_proj.weight",
         "model.layers.1.engram_layer.key_projs.3.weight",
         "model.layers.41.self_attn.compressed_indexer.query_projection.weight",
+    ] {
+        notices_changes(&tensors, &model, name);
+    }
+}
+
+#[test]
+fn deepseek_v41_flash() {
+    let Published { tensors, model } = published("deepseek-v4.1-flash");
+    let source = SafetensorsSource::from_headers(tensors.clone(), &model).unwrap();
+    // Two tables with the numbers of all tokens have to be made from the tokenizer.
+    let count = 46_966;
+    assert_eq!(validate_text_tensors(&source, &model).unwrap(), count + 2);
+    let skipped = source.skipped();
+    assert_eq!(skipped["vision encoder"], 266);
+    assert_eq!(skipped["routing of images"], 40);
+    assert_eq!(skipped["separate drafter"], 2401);
+    let experts = 40 * 384 * 3;
+    assert_eq!(kept(&source, QuantFormat::Mxfp4E2m1), experts);
+    assert_eq!(kept(&source, QuantFormat::Mxfp8E4m3), 332);
+    // The weights of the streams, the routers' biases and the sinks
+    assert_eq!(kept(&source, QuantFormat::Fp32), 3 * 2 * 40 + 40 + 40);
+    assert_eq!(
+        kept(&source, QuantFormat::Bf16),
+        count - experts - 332 - 320
+    );
+    dry_run(&source, &model);
+    for name in [
+        "layers.2.attn.wkv.weight",
+        "layers.14.engram.wkv.weight",
+        "layers.39.ffn.experts.383.w2.weight",
     ] {
         notices_changes(&tensors, &model, name);
     }

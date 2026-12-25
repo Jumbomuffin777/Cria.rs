@@ -31,6 +31,9 @@ pub enum OcpError {
     #[error("GGUF error: {0}")]
     Gguf(String),
 
+    #[error("tokenizer error: {0}")]
+    Tokenizer(String),
+
     #[error("invalid OCP shard header: {0}")]
     InvalidHeader(String),
 

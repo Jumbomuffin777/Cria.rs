@@ -44,6 +44,18 @@ class Checkpoint:
         scale = exponents.view(torch.float8_e8m0fnu).float().repeat_interleave(32, dim=1)
         self.values[f"{name}.weight"] = E2M1[codes] * scale
 
+    def fp8(self, name, shape, lines):
+        """E4M3 codes, and a power of two for every 32 columns of `lines` rows."""
+        rows, columns = shape
+        codes = (torch.rand(shape, generator=self.random) * 2 - 1) * 448
+        codes = codes.to(torch.float8_e4m3fn)
+        # The largest values are 0.1 to 0.4.
+        exponents = self.integers(115, 118, (-(-rows // lines), columns // 32)).to(torch.uint8)
+        scales = exponents.view(torch.float8_e8m0fnu)
+        self.tensors[f"{name}.weight"], self.tensors[f"{name}.scale"] = codes, scales
+        scale = scales.float().repeat_interleave(lines, 0)[:rows].repeat_interleave(32, 1)
+        self.values[f"{name}.weight"] = codes.float() * scale
+
     def bf16(self, name, shape, center=0.0, spread=0.1):
         noise = torch.rand(shape, generator=self.random) * 2 - 1
         value = (center + spread * noise).to(torch.bfloat16)

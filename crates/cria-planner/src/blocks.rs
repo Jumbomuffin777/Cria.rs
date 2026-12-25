@@ -67,10 +67,8 @@ pub(crate) fn state_bytes(
                 let channels = m.head_dim + 2 * m.state;
                 m.inner() * m.state + windows(m.heads, m.kernel, channels, 1)
             }
-            // Attention keeps everything in pages.
-            Op::Attention(_) | Op::LatentAttention(_) | Op::Lookup(_) | Op::Mlp(_) | Op::Moe(_) => {
-                0
-            }
+            // Attention keeps everything in pages, and all others nothing.
+            _ => 0,
         };
         // Every pass of a loop has a state of its own.
         values * passes
@@ -157,6 +155,7 @@ fn buffer_bytes(model: &ModelRecipe, d: &Decoder, shape: &BatchShape) -> u64 {
                     indexed = Some([q.max(queries), k.max(i.dim + i.heads), n.max(groups)]);
                 }
             }
+            Op::VectorAttention(_) => {}
             Op::Lookup(l) => {
                 proj = proj.max((1 + streams) * h);
                 looked_up += l.rows.len() * l.dim + 1;

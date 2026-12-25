@@ -6,7 +6,7 @@ use crate::RuntimeError;
 use crate::math::sigmoid;
 use crate::qwen4::linear;
 use cria_ocp::OcpBundle;
-use cria_recipes::Lookup;
+use cria_recipes::{Lookup, LookupForm};
 
 /// A matrix with a bias.
 struct Affine {
@@ -40,7 +40,8 @@ struct Taker {
 pub(super) struct HostLookup {
     table: LookupTable,
     value: Affine,
-    value_factors: Vec<f32>,
+    /// Norm of the value, if it has one.
+    value_factors: Option<Vec<f32>>,
     streams: Vec<Taker>,
     eps: f32,
 }
@@ -53,6 +54,41 @@ impl HostLookup {
         streams: usize,
     ) -> Result<Self, RuntimeError> {
         let read = |name: String| bundle.dequantize(&format!("{prefix}.{name}"));
+        let table = LookupTable::load(bundle, prefix, l)?;
+        let eps = l.eps as f32;
+        if l.form == LookupForm::Plain {
+            let all = read("kv_proj.weight".into())?;
+            let norms = [
+                read("key_norm.weight".into())?,
+                read("stream_norm.weight".into())?,
+            ];
+            let h = norms[0].len() / streams;
+            // The keys of all streams come first, and nothing is added to any of them.
+            let part = |i: usize| {
+                let size = h * table.width();
+                Affine {
+                    matrix: all[i * size..][..size].to_vec(),
+                    bias: vec![0.0; h],
+                }
+            };
+            let taker = |s: usize| {
+                let [key_norm, stream_norm] =
+                    [&norms[0], &norms[1]].map(|n| n[s * h..][..h].to_vec());
+                Taker {
+                    key: part(s),
+                    key_norm,
+                    stream_norm,
+                    factors: vec![0.0; h],
+                }
+            };
+            return Ok(Self {
+                value: part(streams),
+                value_factors: None,
+                streams: (0..streams).map(taker).collect(),
+                table,
+                eps,
+            });
+        }
         let taker = |s: usize| {
             Ok::<_, RuntimeError>(Taker {
                 key: Affine::load(bundle, &format!("{prefix}.key_proj.{s}"))?,
@@ -62,11 +98,11 @@ impl HostLookup {
             })
         };
         Ok(Self {
-            table: LookupTable::load(bundle, prefix, l)?,
+            table,
             value: Affine::load(bundle, &format!("{prefix}.value_proj"))?,
-            value_factors: read("value_factors".into())?,
+            value_factors: Some(read("value_factors".into())?),
             streams: (0..streams).map(taker).collect::<Result<_, _>>()?,
-            eps: l.eps as f32,
+            eps,
         })
     }
 
@@ -82,7 +118,9 @@ impl HostLookup {
         }
         let embeddings = self.table.embeddings(bundle, &[tokens.to_vec()])?;
         let mut value = self.value.apply(&embeddings);
-        normalize(&mut value, Some(&self.value_factors), self.eps);
+        if let Some(factors) = &self.value_factors {
+            normalize(&mut value, Some(factors), self.eps);
+        }
         let h = value.len();
         for (x, s) in x.chunks_exact_mut(h).zip(&self.streams) {
             let mut key = s.key.apply(&embeddings);

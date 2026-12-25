@@ -18,7 +18,7 @@ use crate::math::{sigmoid, silu, softplus};
 use crate::qwen4::linear;
 use cria_ocp::OcpBundle;
 use cria_recipes::{
-    Decoder, DeltaProduct, Loops, Mixing, ModelRecipe, Norm, Output, StepOrder, Streams,
+    Decoder, DeltaProduct, Loops, Mixing, ModelRecipe, Norm, Output, Positions, StepOrder, Streams,
 };
 
 fn decoder(model: &ModelRecipe) -> Result<&Decoder, RuntimeError> {
@@ -92,19 +92,23 @@ impl Mix {
                     keep: logits("keep_mix")?.into_iter().map(keep).collect(),
                 })
             }
-            Mixing::Hyper { .. } => Self::Hyper(HyperMix::load(bundle, prefix, s)?),
+            Mixing::Hyper { .. } | Mixing::Balanced { .. } => {
+                Self::Hyper(HyperMix::load(bundle, prefix, s)?)
+            }
         })
     }
 
-    /// Read how the end of the model weights the streams.
-    fn load_end(bundle: &OcpBundle, s: &Streams) -> Result<Self, RuntimeError> {
+    /// Read how the end of the model weights the streams. The last block has already found that out if
+    /// they are balanced.
+    fn load_end(bundle: &OcpBundle, s: &Streams) -> Result<Option<Self>, RuntimeError> {
         Ok(match s.mixing {
-            Mixing::Fixed { .. } => Self::Fixed(FixedMix {
+            Mixing::Fixed { .. } => Some(Self::Fixed(FixedMix {
                 read: read_weights(bundle, "model.read_mix")?,
                 write: Vec::new(),
                 keep: Vec::new(),
-            }),
-            Mixing::Hyper { .. } => Self::Hyper(HyperMix::load(bundle, "model", s)?),
+            })),
+            Mixing::Hyper { .. } => Some(Self::Hyper(HyperMix::load(bundle, "model", s)?)),
+            Mixing::Balanced { .. } => None,
         })
     }
 }
@@ -126,35 +130,50 @@ struct FixedMix {
 
 /// Weights that a matrix makes from the streams of a token. The end of the model has none for writing.
 struct HyperMix {
-    /// One row for every stream to read, and then one for every stream to write.
+    /// Number of streams.
+    count: usize,
+    /// One row for every stream to read, and then one for every stream to write. Streams that are balanced
+    /// have more rows, for what passes over from each stream to each.
     matrix: Vec<f32>,
-    /// Factors of the products for reading and for writing, and what is added to each product then.
+    /// Factors of the products for reading, writing and passing over, and what is added to each product
+    /// then.
     scale: Vec<f32>,
     bias: Vec<f32>,
-    /// Largest weights for reading and for writing, and what is added to all of them.
-    most: [f32; 2],
+    /// Largest weight for writing.
+    magnitude: f32,
+    /// Added to the weights for reading, and also to those for writing or for passing over.
     least: f32,
     eps: f32,
+    /// How often the weights for passing over are balanced, if there are any.
+    rounds: Option<usize>,
 }
 
 impl HyperMix {
     fn load(bundle: &OcpBundle, prefix: &str, s: &Streams) -> Result<Self, RuntimeError> {
-        let Mixing::Hyper {
-            magnitude,
-            least,
-            eps,
-        } = s.mixing
-        else {
-            unreachable!("the caller matched the kind");
+        let (magnitude, least, eps, rounds) = match s.mixing {
+            Mixing::Hyper {
+                magnitude,
+                least,
+                eps,
+            } => (magnitude, least, eps, None),
+            Mixing::Balanced {
+                magnitude,
+                least,
+                rounds,
+                eps,
+            } => (magnitude, least, eps, Some(rounds)),
+            Mixing::Fixed { .. } => unreachable!("the caller matched the kind"),
         };
         let read = |part: &str| bundle.dequantize(&format!("{prefix}.hyper_connection.{part}"));
         Ok(Self {
             matrix: read("weight")?,
             scale: read("scale")?,
             bias: read("bias")?,
-            most: [1.0, magnitude as f32],
+            count: s.count,
+            magnitude: magnitude as f32,
             least: least as f32,
             eps: eps as f32,
+            rounds,
         })
     }
 }
@@ -290,14 +309,39 @@ fn delta_convolution(
     })
 }
 
-/// Cosines, then sines, of all angles by which position `pos` turns a head.
-fn rotation(theta: f64, dim: usize, pos: usize) -> impl Iterator<Item = f32> {
-    let angle = move |i: usize| {
-        let exponent = (2 * i) as f64 / dim as f64;
-        (pos as f64 / theta.powf(exponent)) as f32
+/// Angle per token of each pair of channels.
+fn speeds(p: &Positions, dim: usize) -> Vec<f64> {
+    let plain = |i: usize| p.theta.powf(-((2 * i) as f64) / dim as f64);
+    let all = (0..dim / 2).map(plain);
+    let Some(yarn) = p.yarn else {
+        return all.collect();
     };
-    let cosines = (0..dim / 2).map(move |i| angle(i).cos());
-    cosines.chain((0..dim / 2).map(move |i| angle(i).sin()))
+    // The pair that makes this many turns within the original context
+    let pair = |rotations: f64| {
+        let longest = yarn.original as f64 / (rotations * std::f64::consts::TAU);
+        dim as f64 * longest.ln() / (2.0 * p.theta.ln())
+    };
+    let low = pair(yarn.fast).floor().max(0.0);
+    let high = pair(yarn.slow).ceil().min((dim - 1) as f64);
+    let width = (high - low).max(1e-3);
+    let slowed = |(i, speed): (usize, f64)| {
+        let share = ((i as f64 - low) / width).clamp(0.0, 1.0);
+        speed * (share / yarn.factor + 1.0 - share)
+    };
+    all.enumerate().map(slowed).collect()
+}
+
+/// Cosines, then sines, of all angles at position `pos`.
+fn turns(speeds: &[f64], pos: usize) -> impl Iterator<Item = f32> {
+    let angle = move |speed: &f64| (pos as f64 * speed) as f32;
+    let cosines = speeds.iter().map(move |speed| angle(speed).cos());
+    cosines.chain(speeds.iter().map(move |speed| angle(speed).sin()))
+}
+
+/// The same for heads of `dim` channels with plain rotary positions.
+fn rotation(theta: f64, dim: usize, pos: usize) -> Vec<f32> {
+    let positions = Positions { theta, yarn: None };
+    turns(&speeds(&positions, dim), pos).collect()
 }
 
 /// Turn the products of the output matrix into logits.

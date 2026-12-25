@@ -6,8 +6,8 @@
 use super::{ModelArchitecture, ScalePart, Source, invalid, layer_of, read, require};
 use crate::{
     Activation, Attention, Block, Decoder, DeltaProduct, Draft, Index, Latent, Mixing, Mlp,
-    ModelDimensions, ModelMeta, ModelRecipe, Moe, Norm, Op, Output, RecipeError, Router, StepOrder,
-    Streams,
+    ModelDimensions, ModelMeta, ModelRecipe, Moe, Norm, Op, Output, RecipeError, Router, Score,
+    StepOrder, Streams,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -259,6 +259,7 @@ impl ModelArchitecture for NemoChonk {
                 activation: Activation::SquaredRelu,
                 limit,
                 router: Router {
+                    score: Score::Sigmoid,
                     bias: m.use_load_balancing_bias,
                     bias_logits,
                     normalize: true,

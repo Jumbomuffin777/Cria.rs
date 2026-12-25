@@ -3,6 +3,7 @@
 //! Checkpoints store quantized weights in many ways. The family says which tensors are scales, and
 //! types and shapes tell how they apply. Codes that a bundle can hold are passed on unchanged.
 
+use super::numbers::token_numbers;
 use crate::{
     OcpError, ShardEntry, SourceDtype, SourceTensorInfo, TensorEntry, TensorSource, e2m1_to_f32,
     e4m3_to_f32, e5m2_to_f32, f32_to_e4m3_rne, ue8m0_to_f32,
@@ -20,6 +21,9 @@ use std::sync::OnceLock;
 
 /// Values that share a scale in MXFP8.
 const MXFP8_BLOCK: usize = 32;
+
+/// Rows that share their scales in checkpoints with square tiles of [`MXFP8_BLOCK`] values.
+const TILE_ROWS: usize = 32;
 
 /// Bytes of a tensor inside a shard.
 #[derive(Debug, Clone)]
@@ -74,6 +78,9 @@ enum Codes {
     /// Full values of a model that was trained to run with MXFP8, and the scale of every block. The
     /// model has the values that rounding leaves.
     Rounded(Region),
+    /// MXFP8 codes. Neighboring rows can share their scales, so there is one line of them for this many
+    /// rows.
+    Shared { scales: Region, rows: usize },
     /// The planes of a block format, as a bundle holds them. NVFP4 has a factor for the whole tensor.
     Blocks {
         format: QuantFormat,
@@ -102,6 +109,8 @@ pub struct SafetensorsSource {
     paths: Vec<PathBuf>,
     tensors: Vec<SourceTensorInfo>,
     index: HashMap<String, Entry>,
+    /// Tables that no file has, see [`TokenTable`](arch::TokenTable).
+    made: HashMap<String, Vec<f32>>,
     integers: BTreeMap<String, Vec<i64>>,
     skipped: BTreeMap<&'static str, usize>,
 }
@@ -190,6 +199,23 @@ impl Codes {
                 _ => Err(unknown()),
             },
             Dtype::I32 if s.block.is_none() && s.tensor.is_none() => Ok((Self::Plain, shape)),
+            Dtype::F8_E4M3
+                if s.tensor.is_none()
+                    && s.block
+                        .as_ref()
+                        .is_some_and(|b| matches!(b.dtype, Dtype::F8_E8M0 | Dtype::U8)) =>
+            {
+                let (&[rows, columns], Some(scales)) = (&shape[..], s.block) else {
+                    return Err(unknown());
+                };
+                let lines = [(1, rows), (TILE_ROWS, rows.div_ceil(TILE_ROWS))];
+                let fits = |lines: usize| scales.shape == [lines, columns / MXFP8_BLOCK];
+                let line = lines.into_iter().find(|(_, lines)| fits(*lines));
+                let (Some((rows, _)), true) = (line, columns.is_multiple_of(MXFP8_BLOCK)) else {
+                    return Err(unknown());
+                };
+                Ok((Self::Shared { scales, rows }, shape))
+            }
             Dtype::F8_E4M3 | Dtype::F8_E5M2 => {
                 let factors = match s {
                     Scales {
@@ -250,7 +276,33 @@ impl SafetensorsSource {
 
     /// Open a checkpoint of `model`'s family.
     pub fn open_of(path: impl AsRef<Path>, model: &ModelRecipe) -> Result<Self, OcpError> {
-        Self::open_with(path.as_ref(), &|name| arch::of(model).source(model, name))
+        let path = path.as_ref();
+        let source = Self::open_with(path, &|name| arch::of(model).source(model, name))?;
+        let dir = if path.is_file() {
+            path.parent()
+        } else {
+            Some(path)
+        };
+        source.with_tables(model, dir)
+    }
+
+    /// Add the tables that follow from the tokenizer in `dir`. Without a folder, they are empty.
+    fn with_tables(mut self, model: &ModelRecipe, dir: Option<&Path>) -> Result<Self, OcpError> {
+        for table in arch::of(model).token_tables(model) {
+            let values = match dir {
+                Some(dir) => token_numbers(dir, &table)?,
+                None => vec![0.0; table.tokens],
+            };
+            self.tensors.push(SourceTensorInfo {
+                name: table.name.clone(),
+                shape: vec![table.tokens],
+                dtype: SourceDtype::F32,
+                byte_len: 4 * table.tokens as u64,
+            });
+            self.made.insert(table.name, values);
+        }
+        self.tensors.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(self)
     }
 
     /// Describe a checkpoint by the type and shape of its tensors. It can be checked and planned like
@@ -272,7 +324,7 @@ impl SafetensorsSource {
         };
         let raw = tensors.into_iter().map(region).collect();
         let names = |name: &str| arch::of(model).source(model, name);
-        Self::catalog("headers".into(), Vec::new(), raw, &names)
+        Self::catalog("headers".into(), Vec::new(), raw, &names)?.with_tables(model, None)
     }
 
     fn open_with(path: &Path, names: &dyn Fn(&str) -> Option<Source>) -> Result<Self, OcpError> {
@@ -333,6 +385,7 @@ impl SafetensorsSource {
             paths,
             tensors: vec![],
             index: HashMap::new(),
+            made: HashMap::new(),
             integers: BTreeMap::new(),
             skipped: BTreeMap::new(),
         };
@@ -415,6 +468,7 @@ impl SafetensorsSource {
         let (codes, shape) = Codes::of(&name, &region, scales)?;
         let (dtype, scale_bytes) = match (&codes, region.dtype) {
             (Codes::Blocks { scales, .. }, _) => (SourceDtype::F4E2m1, scales.len),
+            (Codes::Shared { scales, .. }, _) => (SourceDtype::F8E4m3, scales.len),
             (Codes::Rounded(scales), Dtype::BF16) => (SourceDtype::Bf16, scales.len),
             (Codes::Rounded(_), other) => {
                 return Err(OcpError::Safetensors(format!(
@@ -445,6 +499,21 @@ impl SafetensorsSource {
             )));
         }
         Ok(())
+    }
+
+    /// Scales of `count` rows from `first` on, if every line of them counts for `rows` rows.
+    fn row_scales(
+        &self,
+        scales: &Region,
+        rows: usize,
+        first: usize,
+        count: usize,
+    ) -> Result<Vec<u8>, OcpError> {
+        let width = scales.shape[1];
+        let (low, high) = (first / rows, (first + count).div_ceil(rows));
+        let lines = scales.read(&self.paths, low * width, (high - low) * width)?;
+        let line = |row: usize| &lines[(row / rows - low) * width..][..width];
+        Ok((first..first + count).flat_map(line).copied().collect())
     }
 
     fn entry(&self, name: &str) -> Result<&Entry, OcpError> {
@@ -488,20 +557,21 @@ impl SafetensorsSource {
             })
         });
         let tensors = self.tensors.iter().map(|t| {
-            let entry = self.entry(&t.name)?;
-            let format = match entry.codes {
-                Codes::Rounded(_) => None,
-                _ => self.stored_format(&t.name),
-            };
-            let format = format.ok_or_else(|| {
+            let convert = || {
                 OcpError::Safetensors(format!(
                     "{} has a format that must be converted first, so pack this checkpoint",
                     t.name
                 ))
-            })?;
+            };
+            let entry = self.index.get(&t.name).ok_or_else(convert)?;
+            let format = match entry.codes {
+                Codes::Rounded(_) | Codes::Shared { rows: 2.., .. } => None,
+                _ => self.stored_format(&t.name),
+            };
+            let format = format.ok_or_else(convert)?;
             let rule = matcher.resolve(&t.name).for_source(Some(format));
             let scales = match &entry.codes {
-                Codes::Blocks { scales, .. } => Some(scales),
+                Codes::Blocks { scales, .. } | Codes::Shared { scales, .. } => Some(scales),
                 _ => None,
             };
             Ok(TensorEntry {
@@ -605,7 +675,7 @@ impl TensorSource for SafetensorsSource {
         let entry = self.index.get(name)?;
         match (&entry.codes, entry.region.dtype) {
             (Codes::Blocks { format, .. }, _) => Some(*format),
-            (Codes::Rounded(_), _) => Some(QuantFormat::Mxfp8E4m3),
+            (Codes::Rounded(_) | Codes::Shared { .. }, _) => Some(QuantFormat::Mxfp8E4m3),
             (Codes::Tiles(factors), Dtype::F8_E4M3) if factors.is_one_float() => {
                 Some(QuantFormat::Fp8E4m3)
             }
@@ -641,6 +711,16 @@ impl TensorSource for SafetensorsSource {
             let scales = scales.read(&self.paths, start / block, len / block)?;
             return Ok((codes, scales));
         }
+        if let Codes::Shared { scales, rows } = &entry.codes {
+            let r = &entry.region;
+            let columns = r.shape[1];
+            if !start.is_multiple_of(columns) || !len.is_multiple_of(columns) {
+                return Err(OcpError::InvalidShape(format!("partial rows of {name}")));
+            }
+            let (first, count) = (start / columns, len / columns);
+            let codes = r.read(&self.paths, start, len)?;
+            return Ok((codes, self.row_scales(scales, *rows, first, count)?));
+        }
         if let Codes::Rounded(scales) = &entry.codes {
             if !start.is_multiple_of(MXFP8_BLOCK) || !len.is_multiple_of(MXFP8_BLOCK) {
                 return Err(OcpError::InvalidShape(format!("partial blocks of {name}")));
@@ -654,6 +734,11 @@ impl TensorSource for SafetensorsSource {
         Ok((entry.region.read(&self.paths, start, len)?, Vec::new()))
     }
     fn read_range(&self, name: &str, start: usize, len: usize) -> Result<Vec<f32>, OcpError> {
+        if let Some(values) = self.made.get(name) {
+            let range = values.get(start..start + len);
+            let range = range.ok_or_else(|| OcpError::InvalidShape("source range".into()))?;
+            return Ok(range.to_vec());
+        }
         let entry = self.entry(name)?;
         let r = &entry.region;
         match &entry.codes {
@@ -661,6 +746,20 @@ impl TensorSource for SafetensorsSource {
             Codes::Rounded(_) => {
                 let first = start / MXFP8_BLOCK * MXFP8_BLOCK;
                 let end = (start + len).next_multiple_of(MXFP8_BLOCK);
+                let (codes, scales) = self.read_stored(name, first, end - first)?;
+                let value = |i: usize| {
+                    let i = i - first;
+                    e4m3_to_f32(codes[i]) * ue8m0_to_f32(scales[i / MXFP8_BLOCK])
+                };
+                Ok((start..start + len).map(value).collect())
+            }
+            Codes::Shared { .. } => {
+                if len == 0 {
+                    return Ok(Vec::new());
+                }
+                let columns = r.shape[1];
+                let first = start / columns * columns;
+                let end = (start + len).next_multiple_of(columns);
                 let (codes, scales) = self.read_stored(name, first, end - first)?;
                 let value = |i: usize| {
                     let i = i - first;

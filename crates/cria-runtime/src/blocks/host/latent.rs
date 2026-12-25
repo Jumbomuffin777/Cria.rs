@@ -1,7 +1,7 @@
 //! Latent attention in plain arithmetic.
 
 use super::super::{normalize, rotation};
-use super::Cache;
+use super::{Cache, best, dot, turn_pairs};
 use crate::RuntimeError;
 use crate::math::{sigmoid, softmax_inplace};
 use crate::qwen4::linear;
@@ -44,19 +44,6 @@ pub(super) struct HostLatent {
 /// own key for the index, and the key of its group if it is the last one there.
 pub(super) fn token_len(a: &LatentAttention) -> usize {
     a.latent + a.rotary + a.index.map_or(0, |i| 2 * i.dim)
-}
-
-/// Turn pairs of neighboring channels.
-fn turn_pairs(x: &mut [f32], turns: &[f32]) {
-    let half = x.len() / 2;
-    for (i, pair) in x.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-        let (cos, sin) = (turns[i], turns[i + half]);
-        *pair = [pair[0] * cos - pair[1] * sin, pair[1] * cos + pair[0] * sin];
-    }
-}
-
-fn dot(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b).map(|(a, b)| a * b).sum()
 }
 
 impl HostLatent {
@@ -104,7 +91,7 @@ impl HostLatent {
     pub(super) fn apply(&self, x: &[f32], pos: usize, cache: &mut Cache<'_>) -> Vec<f32> {
         let a = &self.settings;
         let eps = a.eps as f32;
-        let turns: Vec<f32> = rotation(a.rope_theta, a.rotary, pos).collect();
+        let turns: Vec<f32> = rotation(a.rope_theta, a.rotary, pos);
         let mut source = linear(&self.query_down, x);
         normalize(&mut source, Some(&self.query_norm), eps);
         let mut kept = linear(&self.down, x);
@@ -187,7 +174,7 @@ impl HostGroups {
         };
         let mut pooled: Vec<f32> = (0..n).map(channel).collect();
         normalize(&mut pooled, Some(&self.norm), eps);
-        let turns: Vec<f32> = rotation(a.rope_theta, a.rotary, start).collect();
+        let turns: Vec<f32> = rotation(a.rope_theta, a.rotary, start);
         turn_pairs(&mut pooled[n - a.rotary..], &turns);
         cache.token(pos)[own + n..][..n].copy_from_slice(&pooled);
     }
@@ -221,14 +208,8 @@ impl HostGroups {
             heads.map(|(q, w)| dot(q, key).max(0.0) * w).sum::<f32>() + 0.0
         };
         let scores: Vec<f32> = (0..own).map(score).collect();
-        let mut order: Vec<usize> = (0..own).collect();
-        // The sort is stable, so the first of equal groups wins.
-        order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
-        order.truncate(budget);
-        order.sort_unstable();
-        let best = order
-            .into_iter()
-            .flat_map(|g| g * i.group..(g + 1) * i.group);
-        Some(best.chain(own * i.group..pos + 1).collect())
+        let picked = best(&scores, budget).into_iter();
+        let picked = picked.flat_map(|g| g * i.group..(g + 1) * i.group);
+        Some(picked.chain(own * i.group..pos + 1).collect())
     }
 }

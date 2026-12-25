@@ -212,13 +212,19 @@ def nemochonk_flash(folder):
     tiny_nemochonk.nemochonk(folder, large=True)
 
 
+def deepseek_v41(folder):
+    import tiny_deepseek
+
+    tiny_deepseek.deepseek_v41(folder)
+
+
 def hy_v4_flash(folder):
     import tiny_hy4
 
     tiny_hy4.hy_v4_flash(folder)
 
 
-RELEASED = [muse_glimmer, nemotron_h, dory2, nemochonk, nemochonk_flash]
+RELEASED = [muse_glimmer, nemotron_h, dory2, nemochonk, nemochonk_flash, deepseek_v41]
 FAMILIES = {f.__name__: f for f in [*RELEASED, hy_v4_flash]}
 
 

@@ -7,7 +7,7 @@ use super::linear::{Linear, load_heads, load_stack};
 use super::lookup::LookupTable;
 use super::{
     HyperMix, Mix, Passes, decoder, delta_convolution, embedding, ends, finish_logits,
-    norm_factors, normalize, read_weights, rotation,
+    norm_factors, normalize, read_weights, speeds, turns,
 };
 use crate::RuntimeError;
 use crate::executor::{DeviceMemory, Executor, Limits, Output, StepTimes};
@@ -39,7 +39,7 @@ use cria_kernels::blocks::mamba::{MambaShape, MambaWeights, mamba};
 use cria_kernels::blocks::norm::{layer_norm, rms_norm};
 use cria_kernels::blocks::stream::{Added, NormWeights, Reading, Stream};
 use cria_ocp::OcpBundle;
-use cria_recipes::{Decoder, Mixing, ModelRecipe, Op, StepOrder};
+use cria_recipes::{Decoder, LookupForm, Mixing, ModelRecipe, Op, Positions, StepOrder};
 use cubecl::bytes::Bytes;
 use cubecl::prelude::*;
 use cubecl::server::Handle;
@@ -262,10 +262,10 @@ struct Buffers {
     picks: Handle,
 }
 
-/// Rotations of all rows for one base and head size.
+/// Rotations of all rows for the same positions and head size.
 struct Rope {
-    theta: f64,
-    dim: usize,
+    /// Angle per token of each pair of channels.
+    speeds: Vec<f64>,
     /// Size of the groups whose first token gives the position, or one.
     group: usize,
     table: Handle,
@@ -273,7 +273,7 @@ struct Rope {
 
 impl Rope {
     fn angles(&self, pos: usize) -> impl Iterator<Item = f32> {
-        rotation(self.theta, self.dim, pos / self.group * self.group)
+        turns(&self.speeds, pos / self.group * self.group)
     }
 }
 
@@ -339,9 +339,12 @@ fn activation(a: cria_recipes::Activation, limit: Option<f64>) -> Activation {
 /// The weights of streams that weight themselves.
 fn own_weights(c: &Client, mix: &HyperMix) -> OwnWeights {
     let kinds = mix.scale.len();
-    let count = mix.bias.len() / kinds;
+    let most = [1.0, mix.magnitude];
     let terms = mix.bias.iter().enumerate();
-    let terms = terms.flat_map(|(i, bias)| [mix.scale[i / count], *bias, mix.most[i / count]]);
+    let terms = terms.flat_map(|(i, bias)| {
+        let kind = i / mix.count;
+        [mix.scale[kind], *bias, most[kind]]
+    });
     let matrix: Vec<f32> = mix.matrix.iter().copied().chain(terms).collect();
     OwnWeights {
         matrix: floats(c, &matrix),
@@ -434,13 +437,14 @@ impl BlockEngine {
         let passes = passes.transpose()?;
 
         let mut ropes: Vec<Rope> = Vec::new();
-        let mut rope = |theta: f64, dim: usize, group: usize| {
-            let same = |r: &Rope| r.theta == theta && r.dim == dim && r.group == group;
+        let plain = |theta: f64| Positions { theta, yarn: None };
+        let mut rope = |positions: Positions, dim: usize, group: usize| {
+            let speeds = speeds(&positions, dim);
+            let same = |r: &Rope| r.speeds == speeds && r.group == group;
             ropes.iter().position(same).unwrap_or_else(|| {
                 let table = room(rows * dim);
                 ropes.push(Rope {
-                    theta,
-                    dim,
+                    speeds,
                     group,
                     table,
                 });
@@ -518,7 +522,7 @@ impl BlockEngine {
                             None => factors.resize(factors.len() + dim, 1.0),
                         }
                     }
-                    let rope = a.rope_theta.map(|theta| rope(theta, dim, 1));
+                    let rope = a.rope_theta.map(|theta| rope(plain(theta), dim, 1));
                     // Shorter sequences are never searched.
                     let index = a.index.filter(|i| config.context > i.picks);
                     let index = index.map(|i| {
@@ -680,7 +684,7 @@ impl BlockEngine {
                             shape,
                             input_norm: None,
                             key_norm: floats(&c, &key_norm),
-                            pool: Some((pool, rope(a.rope_theta, a.rotary, i.group))),
+                            pool: Some((pool, rope(plain(a.rope_theta), a.rotary, i.group))),
                             queries: linear(&["index.q"])?,
                             keys: linear(&["index.k", "index.head"])?,
                         })
@@ -710,13 +714,23 @@ impl BlockEngine {
                             values,
                             sinks: floats(&c, &sinks),
                         },
-                        rope: rope(a.rope_theta, a.rotary, 1),
+                        rope: rope(plain(a.rope_theta), a.rotary, 1),
                         caches: (0..runs)
                             .map(|_| room(config.pages * pages.words))
                             .collect(),
                         index,
                         out: linear(&["o"])?,
                     })
+                }
+                Op::VectorAttention(_) => {
+                    return Err(RuntimeError::Model(format!(
+                        "{prefix} does not run on the device yet"
+                    )));
+                }
+                Op::Lookup(l) if l.form == LookupForm::Plain => {
+                    return Err(RuntimeError::Model(format!(
+                        "{prefix} does not run on the device yet"
+                    )));
                 }
                 Op::Lookup(l) => {
                     let read = |name: String| bundle.dequantize(&format!("{prefix}.{name}"));
@@ -949,7 +963,13 @@ impl BlockEngine {
             "lm_head.weight"
         };
         let head = Linear::load(&c, &bundle, &[head.to_string()])?;
-        let end = d.streams.map(|s| Mix::load_end(&bundle, &s)).transpose()?;
+        if let Some(Mixing::Balanced { .. }) = d.streams.map(|s| s.mixing) {
+            return Err(RuntimeError::Model(
+                "balanced streams do not run on the device yet".into(),
+            ));
+        }
+        let end = d.streams.map(|s| Mix::load_end(&bundle, &s));
+        let end = end.transpose()?.flatten();
         let final_norm = NormWeights {
             mix: end.as_ref().map(reading),
             ..norm("model.norm.weight".into(), &d.output.norm, h)?

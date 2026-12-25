@@ -4,7 +4,7 @@
 use super::{ModelArchitecture, Source, invalid, layer_of, read, require};
 use crate::{
     Activation, Attention, Block, Decoder, Mamba2, Mlp, ModelDimensions, ModelMeta, ModelRecipe,
-    Moe, Norm, Op, Output, RecipeError, Router,
+    Moe, Norm, Op, Output, RecipeError, Router, Score,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -148,6 +148,7 @@ impl ModelArchitecture for NemotronH {
                         activation: Activation::SquaredRelu,
                         limit: None,
                         router: Router {
+                            score: Score::Sigmoid,
                             bias: true,
                             bias_logits: false,
                             normalize: c.norm_topk_prob,

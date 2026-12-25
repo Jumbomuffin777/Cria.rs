@@ -4,6 +4,8 @@
 
 #[path = "checkpoint.rs"]
 pub mod checkpoint;
+#[path = "deepseek_v41.rs"]
+pub mod deepseek_v41;
 #[path = "dory2.rs"]
 pub mod dory2;
 #[path = "hy_v4_flash.rs"]
@@ -84,6 +86,15 @@ pub const FAMILIES: &[Family] = &[
         quants: &[Some("native"), Some("nvfp4-moe-mxfp8-attn")],
         draft: false,
     },
+    Family {
+        name: "deepseek_v41",
+        write: deepseek_v41::write,
+        vocab: deepseek_v41::VOCAB,
+        layers: deepseek_v41::RATIOS.len(),
+        // Rows share the scales of their FP8 codes, which no bundle does.
+        quants: &[Some("native")],
+        draft: false,
+    },
 ];
 
 /// Checkpoints that `tools/tiny_reference.py` writes, and the recipe to pack them with if they need one.
@@ -94,6 +105,7 @@ pub const REFERENCES: &[(&str, Option<&str>)] = &[
     ("nemochonk", Some("native")),
     ("nemochonk_flash", None),
     ("hy_v4_flash", Some("native")),
+    ("deepseek_v41", Some("native")),
 ];
 
 /// Write the checkpoint of `family` into `dir` and open it, packed with a recipe if one is given.

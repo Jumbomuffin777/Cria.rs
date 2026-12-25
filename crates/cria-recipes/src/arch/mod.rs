@@ -4,6 +4,7 @@
 //! what each of their tensors is for. Everything after that works on recipes and on the tensor names
 //! of bundles. To support a new family, add it to [`FAMILIES`].
 
+mod deepseek_v41;
 mod dory2;
 mod hy_v4_flash;
 mod muse_glimmer;
@@ -11,6 +12,7 @@ mod nemochonk;
 mod nemotron_h;
 mod qwen;
 
+pub use deepseek_v41::DeepSeekV41;
 pub use dory2::Dory2;
 pub use hy_v4_flash::HyV4Flash;
 pub use muse_glimmer::MuseGlimmer;
@@ -55,6 +57,19 @@ pub enum ScalePart {
     Input,
 }
 
+/// A table of the numbers of all tokens, for lookups by their hash, that has to be made from the
+/// tokenizer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenTable {
+    pub name: String,
+    /// Length of the table.
+    pub tokens: usize,
+    /// Token whose number stands for entries without a token.
+    pub pad: u32,
+    /// How many different numbers there have to be.
+    pub numbers: Option<usize>,
+}
+
 /// A family of checkpoints.
 pub trait ModelArchitecture: Sync {
     /// Values of `meta.family` in recipes.
@@ -74,6 +89,11 @@ pub trait ModelArchitecture: Sync {
 
     /// What the published tensor `name` is for. `None` if the family has no such tensor.
     fn source(&self, model: &ModelRecipe, name: &str) -> Option<Source>;
+
+    /// Tables that the published checkpoints of this family leave to their reader.
+    fn token_tables(&self, _model: &ModelRecipe) -> Vec<TokenTable> {
+        Vec::new()
+    }
 
     /// Every weight of the text model, under its name in a bundle.
     fn tensors(&self, model: &ModelRecipe) -> Vec<LogicalTensorSpec> {
@@ -98,6 +118,7 @@ pub const FAMILIES: &[&dyn ModelArchitecture] = &[
     &Dory2,
     &NemoChonk,
     &HyV4Flash,
+    &DeepSeekV41,
 ];
 
 /// The family of a recipe. Unknown names stand for standard decoders.

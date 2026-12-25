@@ -4,8 +4,9 @@
 
 use super::{ModelArchitecture, Source, invalid, layer_of, read, require};
 use crate::{
-    Activation, Block, Decoder, Latent, LatentAttention, LatentIndex, Lookup, Mixing, Mlp,
-    ModelDimensions, ModelMeta, ModelRecipe, Moe, Norm, Op, Output, RecipeError, Router, Streams,
+    Activation, Block, Decoder, Latent, LatentAttention, LatentIndex, Lookup, LookupForm, Mixing,
+    Mlp, ModelDimensions, ModelMeta, ModelRecipe, Moe, Norm, Op, Output, RecipeError, Router,
+    Score, Streams,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -116,12 +117,14 @@ impl Text {
             "a lookup with sizes that do not add up",
         )?;
         Ok(Lookup {
+            form: LookupForm::Normed,
             longest: self.engram_max_ngram_size,
             dim: self.engram_n_embed_per_ngram / heads,
             rows: sizes.concat(),
             seed: self.engram_seed + 10_007 * id as u64,
             pad: self.engram_pad_id,
             tokens: self.engram_lookup_table_size,
+            numbers: None,
             eps,
         })
     }
@@ -245,6 +248,7 @@ impl ModelArchitecture for HyV4Flash {
             activation: Activation::Swiglu,
             limit: Some(c.swiglu_limit),
             router: Router {
+                score: Score::Sigmoid,
                 bias: true,
                 bias_logits: false,
                 normalize: true,
