@@ -1110,13 +1110,12 @@ fn print_batch_plan(plan: &ExecutionPlan) {
         mb(memory.buffer_bytes),
     );
     if let Some(free) = gpu.free_vram_bytes {
+        let planned = gpu.core_weights_bytes + gpu.hot_expert_cache_bytes + memory.total();
         println!(
             "  {:.0} of {:.0} MiB were free, and {:.0} MiB stay free",
             mb(free),
             mb(gpu.total_vram_bytes),
-            mb(free
-                .min(gpu.total_vram_bytes)
-                .saturating_sub(gpu.usable_vram_bytes)),
+            mb(free.saturating_sub(planned)),
         );
     }
     if !gpu.layer_expert_caps.is_empty() {
