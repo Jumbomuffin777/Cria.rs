@@ -64,6 +64,11 @@ fn muse_glimmer_matches_the_host() {
     let tokens = tokens(41, muse_glimmer::VOCAB);
     let mut host = HostBlocks::new(bundle.clone(), limits(2, 64)).unwrap();
     let exact = logits(&mut host, 0, &tokens, 16);
+    let layers: Vec<usize> = (0..muse_glimmer::LAYERS).collect();
+    host.watch(&layers).unwrap();
+    map(&mut host, 0);
+    host.step(&[segment(0, &tokens, 0, 16)]).unwrap();
+    let streams = host.watched().unwrap();
     for (name, client) in clients() {
         let open = |capture| {
             let config = config(2, 64, PageFormat::F32, capture);
@@ -83,6 +88,18 @@ fn muse_glimmer_matches_the_host() {
         };
         let planned = batch_memory(engine.model(), &shape).total();
         assert_eq!(engine.device_bytes() as u64, planned, "{name}");
+        // Layer by layer, so that a mistake shows where it is made
+        let mut watched = open(true);
+        watched.watch(&layers).unwrap();
+        for _ in 0..3 {
+            map(&mut watched, 0);
+            watched.step(&[segment(0, &tokens, 0, 16)]).unwrap();
+            let own = watched.watched().unwrap();
+            for (l, (own, exact)) in own.chunks(16).zip(streams.chunks(16)).enumerate() {
+                let worst = distance(own, exact);
+                assert!(worst < 1e-4, "{name}, layer {l}: {worst}");
+            }
+        }
         let single = logits(&mut engine, 0, &tokens, 1);
         let worst = distance(&single, &exact);
         println!("{name}: largest difference to the host {worst:.2e}");

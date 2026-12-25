@@ -2,10 +2,10 @@
 
     python tools/tiny_reference.py OUT_DIR [family ...]
 
-Every family gets a folder with `config.json`, `model.safetensors` and `reference.safetensors`. The
-weights are random codes in the published format. The official model computes in float32 with exactly
-the values that the codes stand for, decoded here and not by cria.rs. The reference holds a sequence of
-tokens and the logits after each of them.
+Every family gets a folder with `config.json`, `model.safetensors` and `reference.st`. The weights are
+random codes in the published format. The official model computes in float32 with exactly the values
+that the codes stand for, decoded here and not by cria.rs. The reference holds a sequence of tokens and
+the logits after each of them.
 
 Needs the packages in tools/requirements-reference.txt.
 """
@@ -65,7 +65,8 @@ def write(folder, config, checkpoint, tokens, logits):
     tensors = {n: t.contiguous() for n, t in checkpoint.tensors.items()}
     save_file(tensors, folder / "model.safetensors")
     reference = {"tokens": tokens.to(torch.int32), "logits": logits.float().contiguous()}
-    save_file(reference, folder / "reference.safetensors")
+    # Another extension, because every `.safetensors` file belongs to the checkpoint
+    save_file(reference, folder / "reference.st")
     print(f"{folder.name}: {len(tensors)} tensors, {len(tokens)} tokens, logits up to {logits.abs().max():.2f}")
 
 
@@ -91,7 +92,8 @@ def muse_glimmer(folder):
             "rms_norm_eps": 1e-5,
             "post_norm_eps": 1e-8,
             "qk_scale_factor": 3.87,
-            "output_multiplier": 0.5,
+            # Large enough for the cap to matter
+            "output_multiplier": 4.0,
             "final_logit_softcapping": 20.0,
             "sliding_window": 6,
             "layer_types": ["sliding_attention"] * 3 + ["full_attention"],

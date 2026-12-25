@@ -4,7 +4,7 @@
 //! pages for the keys and values of all attention blocks.
 
 use super::linear::Linear;
-use super::{decoder, embedding, finish_logits, norm_factors, rotation};
+use super::{decoder, embedding, ends, finish_logits, norm_factors, rotation};
 use crate::RuntimeError;
 use crate::executor::{DeviceMemory, Executor, Limits, Output, StepTimes};
 use crate::gpu_engine::{BatchConfig, Cleanup, Outputs, Segment, device_memory};
@@ -12,7 +12,9 @@ use crate::paged_kv::PageId;
 use crate::recording::Recorder;
 use cria_kernels::batch::attention::PAGE;
 use cria_kernels::batch::pick::{PICK_WORDS, merge, pick};
-use cria_kernels::batch::{HEADER_WORDS, OUTPUTS, ROW_WORDS, ROWS, SEGMENT_WORDS, Step};
+use cria_kernels::batch::{
+    HEADER_WORDS, OUTPUTS, ROW_WORDS, ROWS, SEGMENT_WORDS, Step, copy_range,
+};
 use cria_kernels::blocks::activate::{Activation, activate};
 use cria_kernels::blocks::attention::{AttentionBuffers, Heads, PageShape, PageTable, attention};
 use cria_kernels::blocks::stream::{Added, NormWeights, Stream};
@@ -101,6 +103,10 @@ pub struct BlockEngine {
     table: PageTable,
     ids: Vec<u32>,
     ids_changed: bool,
+    /// Blocks behind which the stream is kept, with room for its rows: `[blocks, rows, hidden]`.
+    watched: Option<(Vec<usize>, Handle)>,
+    /// Rows of the last step.
+    active: usize,
     /// Device memory of all buffers, without weights.
     bytes: usize,
     times: StepTimes,
@@ -290,6 +296,8 @@ impl BlockEngine {
             },
             ids: vec![0; config.slots * stride],
             ids_changed: true,
+            watched: None,
+            active: 0,
             bytes: allocated.get(),
             times: StepTimes::default(),
             _cleanup: Cleanup(c.clone()),
@@ -392,6 +400,7 @@ impl BlockEngine {
         if std::mem::take(&mut self.ids_changed) {
             self.refresh(&self.table.ids, &self.ids);
         }
+        self.active = n;
         let shape = Shape {
             rows: n.next_power_of_two(),
             outputs: if count > 0 { self.step.max_outputs } else { 0 },
@@ -438,8 +447,15 @@ impl BlockEngine {
         stream.advance(c, s, rows, None, Some(first), false);
         for (i, block) in self.blocks.iter().enumerate() {
             let next = self.blocks.get(i + 1);
+            let places = self.watched.iter().flat_map(|(ends, _)| ends);
+            let places = places.enumerate().filter(|(_, end)| **end == i);
+            let place = places.map(|(place, _)| place).next();
             // Without logits, nothing reads the output of the last block.
-            if next.is_none() && shape.outputs == 0 && matches!(block.op, DeviceOp::Mlp(_)) {
+            if next.is_none()
+                && shape.outputs == 0
+                && place.is_none()
+                && matches!(block.op, DeviceOp::Mlp(_))
+            {
                 return;
             }
             self.run(block, rows);
@@ -447,13 +463,25 @@ impl BlockEngine {
                 delta: &b.delta,
                 norm: block.output_norm.as_ref(),
             });
+            let last = (shape.outputs > 0).then_some(&self.final_norm);
             match next {
                 Some(next) => stream.advance(c, s, rows, added, Some(&next.norm), false),
-                None if shape.outputs > 0 => {
-                    let last = Some(&self.final_norm);
+                None if place.is_some() => {
+                    // Watchers want all rows, also those without logits.
+                    stream.advance(c, s, rows, added, None, false);
+                    if last.is_some() {
+                        stream.advance(c, s, shape.outputs, None, last, true);
+                    }
+                }
+                None if last.is_some() => {
                     stream.advance(c, s, shape.outputs, added, last, true);
                 }
                 None => {}
+            }
+            if let (Some(place), Some((ends, room))) = (place, &self.watched) {
+                let n = s.max_rows * stream.hidden;
+                let to = (room, ends.len() * n, place * n);
+                copy_range(c, (&stream.x, n, 0), to, rows * stream.hidden);
             }
         }
         if shape.outputs > 0 {
@@ -550,6 +578,29 @@ impl Executor for BlockEngine {
         let outputs = self.read(&greedy)?;
         self.times.logits += start.elapsed().as_secs_f64();
         Ok(outputs)
+    }
+
+    fn watch(&mut self, layers: &[usize]) -> Result<(), RuntimeError> {
+        let ends = ends(&self.model, layers)?;
+        if (1..ends.len()).any(|i| ends[..i].contains(&ends[i])) {
+            return Err(RuntimeError::Model("a layer can be watched once".into()));
+        }
+        // Recorded steps do not copy anything yet.
+        self.recorder = Recorder::new(self.config.capture);
+        let n = ends.len() * self.step.max_rows * self.stream.hidden;
+        self.watched = (n > 0).then(|| (ends, self.client.empty(n * 4)));
+        Ok(())
+    }
+
+    fn watched(&self) -> Result<Vec<Vec<f32>>, RuntimeError> {
+        let Some((ends, room)) = &self.watched else {
+            return Ok(Vec::new());
+        };
+        let h = self.stream.hidden;
+        let all = crate::expert_cache::read_f32_handle(&self.client, room.clone())?;
+        let layers = all.chunks(self.step.max_rows * h).take(ends.len());
+        let rows = layers.flat_map(|layer| layer.chunks(h).take(self.active));
+        Ok(rows.map(<[f32]>::to_vec).collect())
     }
 
     fn times(&self) -> StepTimes {

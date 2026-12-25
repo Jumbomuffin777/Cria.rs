@@ -14,7 +14,7 @@ pub fn tokens(n: usize, vocab: usize) -> Vec<u32> {
 
 /// Tokens and logits that `tools/tiny_reference.py` wrote into `folder`.
 pub fn reference(folder: &Path) -> (Vec<u32>, Vec<Vec<f32>>) {
-    let bytes = std::fs::read(folder.join("reference.safetensors")).unwrap();
+    let bytes = std::fs::read(folder.join("reference.st")).unwrap();
     let file = SafeTensors::deserialize(&bytes).unwrap();
     let words = |name: &str| {
         let data = file.tensor(name).unwrap().data();

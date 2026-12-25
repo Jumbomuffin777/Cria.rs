@@ -30,7 +30,7 @@ pub fn config() -> Value {
             "rms_norm_eps": 1e-5,
             "post_norm_eps": 1e-8,
             "qk_scale_factor": 3.87,
-            "output_multiplier": 0.5,
+            "output_multiplier": 4.0,
             "final_logit_softcapping": 20.0,
             "sliding_window": WINDOW,
             "layer_types": [

@@ -28,6 +28,21 @@ fn muse_glimmer_steps_do_not_depend_on_their_shape() {
     assert!(all.all(|x| x.is_finite() && x.abs() <= 20.0));
     assert_eq!(single, logits(&mut engine, 0, &tokens, 7));
     assert_eq!(single, logits(&mut engine, 1, &tokens, 16));
+    // Watching layers shows the stream and changes nothing.
+    engine.watch(&[0, 3]).unwrap();
+    map(&mut engine, 0);
+    let watched = engine.step(&[segment(0, &tokens, 0, 8)]).unwrap();
+    assert!(
+        watched
+            .into_iter()
+            .map(values)
+            .eq(single[..8].iter().cloned())
+    );
+    let streams = engine.watched().unwrap();
+    assert_eq!(streams.len(), 2 * 8);
+    assert_ne!(streams[0], streams[8]);
+    assert!(engine.watch(&[4]).is_err());
+    engine.watch(&[]).unwrap();
     // Both slots in the same steps, with different tokens
     let other: Vec<u32> = tokens.iter().rev().copied().collect();
     (0..2).for_each(|slot| map(&mut engine, slot));

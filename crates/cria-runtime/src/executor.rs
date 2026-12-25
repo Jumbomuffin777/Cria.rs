@@ -138,6 +138,19 @@ pub trait Executor {
         Err(RuntimeError::Model("the model has no draft layer".into()))
     }
 
+    /// Keep the residual stream behind these layers in every step from now on. Drafters that continue
+    /// from hidden states, such as DFlash, need it, and so do comparisons layer by layer.
+    fn watch(&mut self, _layers: &[usize]) -> Result<(), RuntimeError> {
+        Err(RuntimeError::Model(
+            "this engine does not show hidden states".into(),
+        ))
+    }
+
+    /// The watched streams of the last step: every row of the first layer, then of the next.
+    fn watched(&self) -> Result<Vec<Vec<f32>>, RuntimeError> {
+        Ok(Vec::new())
+    }
+
     /// Stop or resume moving often used experts to the device. The CPU rounds sums differently, so
     /// answers only repeat bit for bit while every expert stays where it is.
     fn keep_experts_in_place(&mut self, _fixed: bool) {}

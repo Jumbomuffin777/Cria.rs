@@ -20,6 +20,18 @@ fn decoder(model: &ModelRecipe) -> Result<&Decoder, RuntimeError> {
     decoder.ok_or_else(|| RuntimeError::Model("the model is not described by blocks".into()))
 }
 
+/// Index of the last block of each of these layers.
+fn ends(model: &ModelRecipe, layers: &[usize]) -> Result<Vec<usize>, RuntimeError> {
+    let d = decoder(model)?;
+    let blocks: Vec<usize> = d
+        .sequence(model.dimensions.num_layers)
+        .map(|(layer, _)| layer)
+        .collect();
+    let end = |layer: &usize| blocks.iter().rposition(|l| l == layer);
+    let ends: Option<Vec<_>> = layers.iter().map(end).collect();
+    ends.ok_or_else(|| RuntimeError::Model(format!("the model has no layers {layers:?}")))
+}
+
 /// Factors of a norm over `n` channels with their offset applied. Norms without weights get ones.
 fn norm_factors(
     bundle: &OcpBundle,

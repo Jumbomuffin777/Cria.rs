@@ -1,6 +1,6 @@
 //! The blocks in plain `f32` arithmetic, one token after another.
 
-use super::{decoder, embedding, finish_logits, norm_factors, rotation};
+use super::{decoder, embedding, ends, finish_logits, norm_factors, rotation};
 use crate::RuntimeError;
 use crate::executor::{Executor, Limits, Output, PAGE_TOKENS};
 use crate::gpu_engine::{Outputs, Segment};
@@ -78,6 +78,8 @@ pub struct HostBlocks {
     pages: HashMap<PageId, Vec<f32>>,
     page_len: usize,
     tables: Vec<Vec<PageId>>,
+    /// Blocks behind which the stream is kept, and its rows in the last step.
+    watched: Vec<(usize, Vec<Vec<f32>>)>,
 }
 
 fn turn(head: &mut [f32], rotation: &[f32]) {
@@ -152,6 +154,7 @@ impl HostBlocks {
             },
             tables: vec![Vec::new(); limits.slots],
             pages: HashMap::new(),
+            watched: Vec::new(),
             page_len,
             blocks,
             final_norm,
@@ -252,6 +255,9 @@ impl HostBlocks {
                 norm.apply(&mut y);
             }
             x.iter_mut().zip(y).for_each(|(x, y)| *x += y);
+            for (_, rows) in self.watched.iter_mut().filter(|(block, _)| *block == at) {
+                rows.push(x.clone());
+            }
         }
         self.final_norm.apply(&mut x);
         let mut logits = linear(&self.head, &x);
@@ -287,8 +293,20 @@ impl Executor for HostBlocks {
         self.pages.remove(&page);
     }
 
+    fn watch(&mut self, layers: &[usize]) -> Result<(), RuntimeError> {
+        let ends = ends(&self.model, layers)?;
+        self.watched = ends.into_iter().map(|end| (end, Vec::new())).collect();
+        Ok(())
+    }
+
+    fn watched(&self) -> Result<Vec<Vec<f32>>, RuntimeError> {
+        let rows = self.watched.iter().flat_map(|(_, rows)| rows);
+        Ok(rows.cloned().collect())
+    }
+
     fn step(&mut self, segments: &[Segment<'_>]) -> Result<Vec<Output>, RuntimeError> {
         self.limits.check(segments)?;
+        self.watched.iter_mut().for_each(|(_, rows)| rows.clear());
         let mut outputs = Vec::new();
         for s in segments {
             for (i, &token) in s.tokens.iter().enumerate() {
