@@ -32,7 +32,7 @@ Initial v0.1–v0.2 backends are **`cuda` (LLVM → NVPTX)** and **`vulkan` (`wg
 | `cuda-cpp` | `cubecl-cuda/cpp` | Opts into CUDA C++ transpilation + NVRTC (requires CUDA Toolkit headers/NVRTC; used for C++ backend scaled MMA / custom CUDA C++ hooks). |
 | `cuda-ptx-wmma` | `cubecl-cuda/ptx-wmma` | Enables PTX WMMA path. |
 | `hip` / `rocm` | `cubecl-hip` | AMD ROCm/HIP runtime (`hip-cpp` and `hip-rocwmma` sub-flags). |
-| `vulkan` | alias for `wgpu-spirv` | `cubecl-wgpu` + `spirv` via `wgpu 30` + `ash`. The kernels need subgroups of 32 or 64 lanes, which NVIDIA and AMD have. `cria` refuses other devices. |
+| `vulkan` | alias for `wgpu-spirv` | `cubecl-wgpu` + `spirv` via `wgpu 30` + `ash`. The kernels need subgroups of at least eight lanes, and a row of a cube is as wide as the smallest subgroup, up to 32. NVIDIA, AMD and [Intel Arc](intel-arc.md) have been checked. `cria` refuses devices with fewer lanes. |
 | `metal` | alias for `wgpu-msl` | In `0.11.4`, `metal` routes through `wgpu-msl`. |
 | `metal-native` | `cubecl-metal` | Direct Apple Metal runtime without `wgpu` overhead (renamed to `metal` in `0.12`). |
 | `webgpu` / `wgpu` | `cubecl-wgpu` | WebGPU / wgpu backend. |
