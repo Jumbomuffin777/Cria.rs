@@ -353,7 +353,7 @@ impl CriaTokenizer {
     }
 
     /// `tokenizer.json` of [`Self::bytes`].
-    fn file() -> Value {
+    pub(crate) fn file() -> Value {
         // Bytes that cannot be printed borrow the characters after U+00FF.
         let mut spare = 0;
         let vocab: serde_json::Map<_, _> = (0..=255u8)

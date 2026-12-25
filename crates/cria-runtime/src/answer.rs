@@ -73,6 +73,9 @@ type Tools = HashMap<String, Map<String, Value>>;
 pub struct AnswerReader {
     /// `<think>`, `</think>`, `<tool_call>` and `</tool_call>`, as far as the model has them.
     marks: [Option<u32>; 4],
+    /// `<|start|>`, `<|message|>` and `<|eom|>`, if the model has them. Then every part of an answer is a
+    /// message of its own, and a header names its recipient.
+    frames: [Option<u32>; 3],
     tools: Tools,
     text: TextStream,
     part: Part,
@@ -84,13 +87,21 @@ enum Part {
     Reasoning,
     Text,
     Call(Call),
+    /// In front of a message, with the header so far.
+    Header(String),
 }
 
 impl AnswerReader {
     /// Read the answer to `prompt`, which offers `tools` in the format of OpenAI's chat API.
     pub fn new(tokenizer: &CriaTokenizer, tools: &[Value], prompt: &[u32]) -> Self {
-        let marks = ["<think>", "</think>", "<tool_call>", "</tool_call>"];
-        let marks = marks.map(|m| tokenizer.control_token(m));
+        // Hy4.1 has the same tags with a suffix.
+        let mark = |text: &str| {
+            let suffixed = || tokenizer.control_token(&text.replace('>', ":opensource>"));
+            tokenizer.control_token(text).or_else(suffixed)
+        };
+        let marks = ["<think>", "</think>", "<tool_call>", "</tool_call>"].map(mark);
+        let frames = ["<|start|>", "<|message|>", "<|eom|>"].map(|m| tokenizer.control_token(m));
+        let framed = prompt.iter().rev().find(|t| frames.contains(&Some(**t)));
         // A prompt may open the reasoning block already, perhaps with a line break after it.
         let last = prompt.iter().rev().take(3).map(|&t| Some(t));
         let reasoning = last.into_iter().find(|t| marks[..2].contains(t)) == Some(marks[0]);
@@ -105,9 +116,12 @@ impl AnswerReader {
         };
         Self {
             marks,
+            frames,
             tools: tools.iter().filter_map(properties).collect(),
             text: TextStream::new(tokenizer.clone()),
-            part: if reasoning {
+            part: if framed.is_some() && framed.copied() == frames[0] {
+                Part::Header(String::new())
+            } else if reasoning {
                 Part::Reasoning
             } else {
                 Part::Text
@@ -123,6 +137,23 @@ impl AnswerReader {
 
     /// Add the pieces that `token` completes to `out`.
     pub fn push(&mut self, token: u32, out: &mut Vec<Piece>) -> Result<(), RuntimeError> {
+        if self.frames.contains(&Some(token)) {
+            self.flush(out)?;
+            self.part = match &self.part {
+                Part::Header(header) if self.frames[1] == Some(token) => {
+                    // What a model tells itself is its reasoning.
+                    let recipient = header.rsplit_once("to=").map(|(_, name)| name.trim());
+                    if recipient == Some("self") {
+                        Part::Reasoning
+                    } else {
+                        Part::Text
+                    }
+                }
+                _ => Part::Header(String::new()),
+            };
+            self.blank = true;
+            return Ok(());
+        }
         let [think, think_end, call, call_end] = self.marks.map(|m| m == Some(token));
         let next = match self.part {
             Part::Reasoning if think_end => Part::Text,
@@ -163,8 +194,10 @@ impl AnswerReader {
     }
 
     fn read(&mut self, text: &str, out: &mut Vec<Piece>) {
-        if let Part::Call(call) = &mut self.part {
-            return call.read(text, &self.tools, out);
+        match &mut self.part {
+            Part::Call(call) => return call.read(text, &self.tools, out),
+            Part::Header(header) => return header.push_str(text),
+            Part::Reasoning | Part::Text => {}
         }
         // Line breaks around the markers are layout.
         let text = match self.blank {
@@ -462,16 +495,20 @@ mod tests {
         ]
     }
 
-    /// Read `answer`, in which control tokens are written as text, one byte per token.
     fn pieces(answer: &str, reasoning: bool, complete: bool) -> Vec<Piece> {
-        let tokenizer = CriaTokenizer::bytes();
-        let tokens = tokenizer.encode(answer).unwrap();
-        let prompt = tokenizer.encode(if reasoning {
+        let prompt = if reasoning {
             "a<think>"
         } else {
             "<think></think>\n"
-        });
-        let mut reader = AnswerReader::new(&tokenizer, &tools(), &prompt.unwrap());
+        };
+        read(&CriaTokenizer::bytes(), prompt, answer, complete)
+    }
+
+    /// Read `answer`, in which control tokens are written as text, one byte per token.
+    fn read(tokenizer: &CriaTokenizer, prompt: &str, answer: &str, complete: bool) -> Vec<Piece> {
+        let tokens = tokenizer.encode(answer).unwrap();
+        let prompt = tokenizer.encode(prompt).unwrap();
+        let mut reader = AnswerReader::new(tokenizer, &tools(), &prompt);
         let mut out = Vec::new();
         for token in tokens {
             reader.push(token, &mut out).unwrap();
@@ -510,6 +547,46 @@ mod tests {
         expected.extend(call("write", r#"{"path": "a \"b\"\\c\n", "mode": 7}"#));
         expected.extend(call("write", "{}"));
         assert_eq!(pieces(answer, true, true), expected);
+    }
+
+    /// The tokenizer of these tests with other control tokens.
+    fn renamed(names: &[(&str, &str)]) -> CriaTokenizer {
+        let mut file = CriaTokenizer::file().to_string();
+        for (old, new) in names {
+            file = file.replace(old, new);
+        }
+        CriaTokenizer::from_json_str(&file, None).unwrap()
+    }
+
+    #[test]
+    fn messages_go_to_their_recipients() {
+        let tokenizer = renamed(&[
+            ("<|im_start|>", "<|start|>"),
+            ("<|im_end|>", "<|eom|>"),
+            ("<think>", "<|message|>"),
+        ]);
+        let read = |answer| {
+            let prompt = "<|start|>user<|message|>a<|eom|><|start|>assistant";
+            read(&tokenizer, prompt, answer, true)
+        };
+        let answer =
+            " to=self<|message|>Hm.<|eom|><|start|>assistant to=user<|message|>\nIt is to=self.";
+        let parts = [
+            Piece::Reasoning("Hm.".into()),
+            Piece::Text("It is to=self.".into()),
+        ];
+        assert_eq!(read(answer), parts);
+        // Whatever has another recipient or none is part of the answer.
+        let answer = " to=commentary<|message|>One, <|eom|><|start|>assistant<|message|>two";
+        assert_eq!(read(answer), [Piece::Text("One, two".into())]);
+    }
+
+    #[test]
+    fn thinking_tags_can_have_a_suffix() {
+        let tokenizer = renamed(&[("think>", "think:opensource>")]);
+        let answer = "Hm.</think:opensource>Yes.";
+        let parts = [Piece::Reasoning("Hm.".into()), Piece::Text("Yes.".into())];
+        assert_eq!(read(&tokenizer, "a<think:opensource>", answer, true), parts);
     }
 
     #[test]
