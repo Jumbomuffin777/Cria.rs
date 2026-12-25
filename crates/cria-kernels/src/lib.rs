@@ -11,12 +11,14 @@ pub mod ops;
 pub mod ple;
 pub mod recurrent;
 pub mod resident;
+mod rows;
 pub mod sparse_attention;
 
 pub use collective::*;
 pub use cpu_simd::*;
 pub use launch::*;
 pub use ple::*;
+pub use rows::supports_lanes;
 
 use cria_recipes::QuantFormat;
 use cubecl::{prelude::*, server::Handle};

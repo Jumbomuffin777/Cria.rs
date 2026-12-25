@@ -6,6 +6,7 @@
 use crate::ops::dequant::{
     bf16_u16_to_f32_cube, dot_mxfp4_word, dot_mxfp8_word, load_ue8m0_scale,
 };
+use crate::rows::row_sum;
 use cubecl::prelude::*;
 
 /// Fused MXFP4 (`E2M1`, `k=32`, `UE8M0`) GEMV: `[M, K] × [B, K] -> [B, M]`.
@@ -99,10 +100,10 @@ pub fn gemv_mxfp4_kernel(
         b += 32usize;
     }
 
-    let total0 = plane_sum(acc0);
-    let total1 = plane_sum(acc1);
-    let total2 = plane_sum(acc2);
-    let total3 = plane_sum(acc3);
+    let total0 = row_sum(acc0);
+    let total1 = row_sum(acc1);
+    let total2 = row_sum(acc2);
+    let total3 = row_sum(acc3);
     if UNIT_POS_X == 0u32 {
         out[(batch * m + row0) as usize] = total0;
         if r1_valid {
@@ -192,8 +193,8 @@ pub fn gemv_mxfp8_kernel(
         b += 32usize;
     }
 
-    let total0 = plane_sum(acc0);
-    let total1 = plane_sum(acc1);
+    let total0 = row_sum(acc0);
+    let total1 = row_sum(acc1);
     if UNIT_POS_X == 0u32 {
         out[(batch * m + row0) as usize] = total0;
         if r1_valid {
@@ -235,7 +236,7 @@ pub fn gemv_bf16_kernel(
         j += 32usize;
     }
 
-    let total = plane_sum(acc);
+    let total = row_sum(acc);
     if UNIT_POS_X == 0u32 {
         out[(batch * m + row) as usize] = total;
     }

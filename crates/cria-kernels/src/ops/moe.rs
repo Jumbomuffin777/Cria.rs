@@ -1,6 +1,7 @@
 //! Grouped MoE dispatch kernels (2 GPU dispatches per layer for all active `top_k` experts!).
 
 use crate::ops::dequant::{dot_mxfp4_word, load_ue8m0_scale, silu_f32_cube};
+use crate::rows::row_sum;
 use cubecl::prelude::*;
 
 /// Fused grouped MoE gate + up + SwiGLU projection in MXFP4:
@@ -65,8 +66,8 @@ pub fn grouped_moe_gate_up_swiglu_mxfp4_kernel(
         b += 32usize;
     }
 
-    let g_sum = plane_sum(gate_acc);
-    let u_sum = plane_sum(up_acc);
+    let g_sum = row_sum(gate_acc);
+    let u_sum = row_sum(up_acc);
     if UNIT_POS_X == 0u32 {
         out[(slot * moe_inter + row) as usize] = silu_f32_cube(g_sum) * u_sum;
     }
@@ -135,7 +136,7 @@ pub fn grouped_moe_down_reduce_mxfp4_kernel(
         total_acc += acc * ew;
     }
 
-    let reduced = plane_sum(total_acc);
+    let reduced = row_sum(total_acc);
     if UNIT_POS_X == 0u32 {
         out[row as usize] = reduced;
     }
@@ -215,8 +216,8 @@ pub fn grouped_moe_gate_up_swiglu_nvfp4_kernel(
         b += 32usize;
     }
 
-    let g_sum = plane_sum(gate_acc);
-    let u_sum = plane_sum(up_acc);
+    let g_sum = row_sum(gate_acc);
+    let u_sum = row_sum(up_acc);
     if UNIT_POS_X == 0u32 {
         out[(slot * moe_inter + row) as usize] = silu_f32_cube(g_sum) * u_sum;
     }
@@ -280,7 +281,7 @@ pub fn grouped_moe_down_reduce_nvfp4_kernel(
         total_acc += acc * ew;
     }
 
-    let reduced = plane_sum(total_acc);
+    let reduced = row_sum(total_acc);
     if UNIT_POS_X == 0u32 {
         out[row as usize] = reduced;
     }

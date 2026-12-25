@@ -5,6 +5,7 @@
 //! budget is exceeded all tokens are visible and selection is skipped.
 
 use crate::ops::dequant::exp_neg_cube;
+use crate::rows::row_sum;
 use cubecl::{prelude::*, server::Handle};
 use std::sync::Arc;
 
@@ -52,7 +53,7 @@ fn prepare(
         sum += x * x;
         j += 32u32;
     }
-    let inv = 1.0f32 / f32::sqrt(plane_sum(sum) / (d as f32) + eps);
+    let inv = 1.0f32 / f32::sqrt(row_sum(sum) / (d as f32) + eps);
     let half = rotary / 2u32;
     let row = pos * 2u32 * kv_heads * d + head * d;
     let mut i = UNIT_POS_X;
@@ -112,7 +113,7 @@ fn index(
         sum += x * x;
         j += 32u32;
     }
-    let inv = 1.0f32 / f32::sqrt(plane_sum(sum) / (d as f32) + eps);
+    let inv = 1.0f32 / f32::sqrt(row_sum(sum) / (d as f32) + eps);
     let half = rotary / 2u32;
     // The first `rotary` table entries belong to `pos`, the next to the group's first position.
     let table = select(is_key, rotary, 0u32);
@@ -154,7 +155,7 @@ fn group_scores(query: &[f32], keys: &[f32], scores: &mut [f32], heads: u32, d: 
                 dot += query[(h * d + j) as usize] * keys[(g * d + j) as usize];
                 j += 32u32;
             }
-            let score = plane_sum(dot);
+            let score = row_sum(dot);
             total += select(score > 0.0f32, score, 0.0f32);
         }
         if UNIT_POS_X == 0u32 {
@@ -220,7 +221,7 @@ fn attention_scores(
         dot += query[(h * d + j) as usize] * cache[(key + j) as usize];
         j += 32u32;
     }
-    let total = plane_sum(dot);
+    let total = row_sum(dot);
     if UNIT_POS_X == 0u32 {
         scores[(h * count + t) as usize] = total / f32::sqrt(d as f32);
     }

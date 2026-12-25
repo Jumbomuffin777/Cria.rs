@@ -12,6 +12,7 @@ pub mod pick;
 pub mod recurrent;
 pub mod residual;
 
+use crate::rows::row_sum;
 use cubecl::prelude::*;
 use cubecl::server::Handle;
 
@@ -38,6 +39,7 @@ pub fn kernel_revision() -> u64 {
         include_str!("gemm.rs"),
         include_str!("moe.rs"),
         include_str!("../ops/dequant.rs"),
+        include_str!("../rows.rs"),
     ];
     // FNV-1a
     let bytes = sources.iter().flat_map(|s| s.bytes());
@@ -98,7 +100,7 @@ pub(crate) fn arg(handle: &Handle, len: usize) -> BufferArg {
 /// Add one value per plane in a fixed order. `partial` is overwritten.
 #[cube]
 pub(crate) fn cube_sum(partial: &mut Shared<[f32]>, at: usize, value: f32) -> f32 {
-    let own = plane_sum(value);
+    let own = row_sum(value);
     if UNIT_POS_X == 0u32 {
         partial[at + UNIT_POS_Y as usize] = own;
     }

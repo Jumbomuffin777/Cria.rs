@@ -6,6 +6,7 @@
 
 use super::{PLANES, ROW_WORDS, ROWS, SEGMENT_WORDS, Step, UNITS, arg};
 use crate::ops::dequant::{e4m3_byte_to_f32_cube, exp_neg_cube};
+use crate::rows::{row_count, row_max, row_sum};
 use crate::sparse_attention::{GROUP, QsaShape};
 use cubecl::{prelude::*, server::Handle};
 
@@ -287,7 +288,7 @@ fn prepare_rows(
         sum += v * v;
         j += 32u32;
     }
-    let inv = 1.0f32 / f32::sqrt(plane_sum(sum) / (n as f32) + eps);
+    let inv = 1.0f32 / f32::sqrt(row_sum(sum) / (n as f32) + eps);
 
     if is_kv {
         let head = x - heads;
@@ -313,8 +314,8 @@ fn prepare_rows(
                 value_max = select(v > value_max, v, value_max);
                 i += 32u32;
             }
-            let key_max = plane_max(key_max);
-            let value_max = plane_max(value_max);
+            let key_max = row_max(key_max);
+            let value_max = row_max(value_max);
             key_scale = select(key_max > 0.0f32, key_max / limit(format), 1.0f32);
             value_scale = select(value_max > 0.0f32, value_max / limit(format), 1.0f32);
             if UNIT_POS_X == 0u32 {
@@ -412,7 +413,7 @@ fn score_groups(
                 query[(first + h * n + j) as usize] * f32::reinterpret(pages[(key + j) as usize]);
             j += 32u32;
         }
-        let score = plane_sum(dot);
+        let score = row_sum(dot);
         total += select(score > 0.0f32, score, 0.0f32);
     }
     if UNIT_POS_X == 0u32 {
@@ -455,7 +456,7 @@ fn select_groups(
             above += select(bits >= candidate, 1u32, 0u32);
         }
         let set = (n % 2u32) as usize * PLANES;
-        let own = plane_sum(above);
+        let own = row_count(above);
         if UNIT_POS_X == 0u32 {
             sums[set + UNIT_POS_Y as usize] = own;
         }
@@ -613,7 +614,7 @@ fn attend_rows(
         }
         #[unroll]
         for h in 0..own {
-            let score = plane_sum(dot[h]) * key_scale / root;
+            let score = row_sum(dot[h]) * key_scale / root;
             if score > high[h] {
                 let shrink = exp_neg_cube(score - high[h]);
                 sum[h] *= shrink;

@@ -12,6 +12,7 @@ use super::{PLANES, ROWS, Step, UNITS, arg};
 use crate::ops::dequant::{
     e2m1_nibble_to_f32_cube, e4m3_byte_to_f32_cube, exp_neg_cube, load_ue8m0_scale, silu_f32_cube,
 };
+use crate::rows::row_sum;
 use cubecl::{prelude::*, server::Handle};
 
 /// Marks an expert that is not on the device, and unused entries of a tile.
@@ -305,8 +306,8 @@ fn gate_up_tiles(
         if picks[i] != ABSENT {
             #[unroll]
             for r in 0..run {
-                let gate_sum = plane_sum(gates[i * run + r]);
-                let up_sum = plane_sum(ups[i * run + r]);
+                let gate_sum = row_sum(gates[i * run + r]);
+                let up_sum = row_sum(ups[i * run + r]);
                 if UNIT_POS_X == 0u32 {
                     let to = picks[i] * inner + first + r as u32;
                     out[to as usize] = silu_f32_cube(gate_sum) * up_sum;
@@ -383,7 +384,7 @@ fn down_tiles(
             let weight = weights[picks[i] as usize];
             #[unroll]
             for r in 0..run {
-                let sum = plane_sum(sums[i * run + r]);
+                let sum = row_sum(sums[i * run + r]);
                 if UNIT_POS_X == 0u32 {
                     out[(picks[i] * h + first + r as u32) as usize] = sum * weight;
                 }

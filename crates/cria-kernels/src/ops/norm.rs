@@ -1,6 +1,7 @@
 //! RMSNorm (with BF16 weight), fused SiLU*Mul (SwiGLU), and NeoX RoPE kernels.
 
 use crate::ops::dequant::{bf16_u16_to_f32_cube, silu_f32_cube};
+use crate::rows::row_sum;
 use cubecl::prelude::*;
 
 /// Warp-reduced RMSNorm over a single vector of length `n` using BF16 weights packed in `u32`.
@@ -22,7 +23,7 @@ pub fn rmsnorm_bf16_kernel(
         sq += v * v;
         i += 32usize;
     }
-    let sum_sq = plane_sum(sq);
+    let sum_sq = row_sum(sq);
     let inv_rms = 1.0f32 / f32::sqrt(sum_sq / (n as f32) + eps);
 
     let mut j = UNIT_POS_X as usize;

@@ -11,6 +11,7 @@
 use crate::ops::dequant::{
     bf16_u16_to_f32_cube, e4m3_lane_to_f32_cube, load_ue8m0_scale, silu_f32_cube,
 };
+use crate::rows::row_sum;
 use cubecl::{prelude::*, server::Handle};
 use std::cmp::min;
 
@@ -89,7 +90,7 @@ fn finish(
 ) {
     #[unroll]
     for i in 0..run * tile {
-        let total = plane_sum(acc[i]);
+        let total = row_sum(acc[i]);
         if UNIT_POS_X == 0u32 {
             if split {
                 partial[UNIT_POS_Y as usize * run * tile + i] = total;

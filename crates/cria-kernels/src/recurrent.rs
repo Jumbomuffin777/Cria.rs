@@ -4,6 +4,7 @@
 //! a sequence state is cheap and a checkpoint never changes. All dimensions are element counts.
 
 use crate::ops::dequant::{exp_neg_cube, silu_f32_cube};
+use crate::rows::row_sum;
 use cubecl::{prelude::*, server::Handle};
 use std::sync::Arc;
 
@@ -153,7 +154,7 @@ fn gated_head_norm(x: &[f32], w: &[f32], z: &[f32], out: &mut [f32], width: u32,
         sum += v * v;
         j += 32usize;
     }
-    let inv = 1.0f32 / f32::sqrt(plane_sum(sum) / (width as f32) + eps);
+    let inv = 1.0f32 / f32::sqrt(row_sum(sum) / (width as f32) + eps);
     let mut i = UNIT_POS_X as usize;
     while i < width as usize {
         let gate = 1.0f32 + exp_neg_cube(z[start + i]);
@@ -319,7 +320,7 @@ fn lexical_gate(key: &[f32], query: &[f32], value: &[f32], out: &mut [f32], widt
         dot += key[start + j] * query[start + j];
         j += 32usize;
     }
-    let raw = plane_sum(dot) / f32::sqrt(width as f32);
+    let raw = row_sum(dot) / f32::sqrt(width as f32);
     let magnitude = select(raw < 0.0f32, -raw, raw);
     let root = f32::sqrt(select(magnitude < 0.000001f32, 0.000001f32, magnitude));
     let signed = select(raw < 0.0f32, -root, select(raw > 0.0f32, root, 0.0f32));

@@ -286,11 +286,14 @@ fn draft_layer_follows_the_sequence(engine: &GpuEngine, prompt: &[u32], expected
         }
     };
 
-    // Token by token, with a chain of wrong guesses after every one.
-    let mut single = Vec::new();
+    // Token by token, with a chain of wrong guesses after every one. With a draft layer, two kernels finish
+    // the streams instead of one, and AMD's compiler rounds them differently.
+    let (mut single, mut model) = (Vec::new(), Vec::new());
     for t in 0..n {
         let logits = step(&mut batch, &[segment(0, prompt, t, t + 1)]);
-        assert_eq!(logits[0], expected[t], "the draft layer changes the model");
+        let error = relative_error(&logits[0], &expected[t]);
+        assert!(error < 2e-6, "the draft layer changes the model: {error}");
+        model.extend(logits);
         single.push(pass(&mut batch, 0, 0, t, &prompt[t + 1..t + 2]));
         for guess in 1..4 {
             let wrong = [(prompt[t + 1] + 7 * guess as u32) % 250];
@@ -307,10 +310,11 @@ fn draft_layer_follows_the_sequence(engine: &GpuEngine, prompt: &[u32], expected
         if to == from {
             break;
         }
-        step(
+        let logits = step(
             &mut batch,
             &[segment(2, prompt, 0, 3), segment(1, prompt, from, to)],
         );
+        assert_eq!(logits[3..], model[from..to], "guesses change the model");
         let logits = pass(&mut batch, 1, 3, from, &prompt[from + 1..to + 1]);
         assert_eq!(logits, single[to - 1], "draft after token {to}");
         batch.clear_slot(2);
@@ -661,7 +665,7 @@ fn cuda() -> Client {
 
 #[cfg(feature = "vulkan")]
 fn vulkan() -> Client {
-    let gpu = cubecl::device::WgpuDeviceKind::DiscreteGpu(0);
+    let gpu = cubecl::device::WgpuDeviceKind::DefaultDevice;
     let device = cubecl::device::WgpuDevice::new(gpu).on(cubecl::device::WgpuBackend::Vulkan);
     cubecl::Device::Wgpu(device).client()
 }

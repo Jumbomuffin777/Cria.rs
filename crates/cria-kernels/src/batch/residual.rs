@@ -5,6 +5,7 @@ use super::gemm::ROW_GROUP;
 use super::moe::ABSENT;
 use super::{OUTPUTS, PLANES, ROWS, Step, UNITS, arg, cube_sum};
 use crate::ops::dequant::{bf16_u16_to_f32_cube, exp_neg_cube};
+use crate::rows::row_sum;
 use cubecl::{prelude::*, server::Handle};
 use std::cmp::min;
 
@@ -229,7 +230,7 @@ fn collapse_streams(
             let mut sum = 0.0f32;
             #[unroll]
             for b in 0..streams {
-                let gate = 1.0f32 + exp_neg_cube(plane_sum(acc[b * tile + t]));
+                let gate = 1.0f32 + exp_neg_cube(row_sum(acc[b * tile + t]));
                 sum += normed[(row * streams + b) * h as usize + i as usize] / gate;
             }
             if UNIT_POS_X == 0u32 {

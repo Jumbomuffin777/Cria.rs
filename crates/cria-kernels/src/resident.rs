@@ -1,4 +1,5 @@
 //! Device-side decode primitives. All dimensions are element counts.
+use crate::rows::row_sum;
 use cubecl::{prelude::*, server::Handle};
 
 #[cube(launch_unchecked)]
@@ -87,7 +88,7 @@ fn prepare(
         ss += val * val;
         j += 32usize;
     }
-    let inv = 1.0f32 / f32::sqrt(plane_sum(ss) / (d as f32) + eps);
+    let inv = 1.0f32 / f32::sqrt(row_sum(ss) / (d as f32) + eps);
     let half = width / 2usize;
     let mut i = UNIT_POS_X as usize;
     while i < half {
@@ -127,7 +128,7 @@ fn score(q: &[f32], kv: &[f32], scores: &mut [f32], nq: u32, nk: u32, d: u32, co
         dot += q[q0 + j] * kv[k0 + j];
         j += 32usize;
     }
-    let total = plane_sum(dot);
+    let total = row_sum(dot);
     if UNIT_POS_X == 0u32 {
         scores[(h * count + t) as usize] = total / f32::sqrt(d as f32);
     }
@@ -325,7 +326,7 @@ fn group_norm(x: &[f32], w: &[f32], out: &mut [f32], width: u32, eps: f32) {
         ss += v * v;
         j += 32usize;
     }
-    let inv = 1.0f32 / f32::sqrt(plane_sum(ss) / (width as f32) + eps);
+    let inv = 1.0f32 / f32::sqrt(row_sum(ss) / (width as f32) + eps);
     let mut i = UNIT_POS_X as usize;
     while i < width as usize {
         out[start + i] = x[start + i] * inv * w[start + i];
