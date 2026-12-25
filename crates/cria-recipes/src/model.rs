@@ -361,7 +361,9 @@ impl ModelRecipe {
 
     /// Both planning and dispatch must agree on the layout and placement of contiguous KV.
     pub fn uses_device_kv(&self) -> bool {
-        self.residual.kind == ResidualKind::Standard
+        // Models that are lists of blocks have no pattern of layers, and always keep pages.
+        self.decoder.is_none()
+            && self.residual.kind == ResidualKind::Standard
             && (0..self.dimensions.num_layers).all(|l| {
                 matches!(
                     self.layer_pattern.kind_at(l),
