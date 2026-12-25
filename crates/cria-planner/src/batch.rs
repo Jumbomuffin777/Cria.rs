@@ -1,4 +1,4 @@
-//! Memory of batched Qwen4 steps. All of it is allocated at start and never grows.
+//! Memory of batched steps. All of it is allocated at start and never grows.
 
 use cria_recipes::{LayerKind, ModelRecipe, QSA_GROUP};
 use serde::{Deserialize, Serialize};
@@ -9,7 +9,7 @@ pub const KV_PAGE: usize = 16;
 /// Raw index keys kept per slot and attention layer.
 const INDEX_TAIL: usize = 16;
 /// Parts of the vocabulary that the device searches for the best token.
-const PICK_PARTS: usize = 16;
+pub(crate) const PICK_PARTS: usize = 16;
 
 /// Storage of keys and values in VRAM, from exact to compact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,7 +25,7 @@ pub enum KvFormat {
 
 impl KvFormat {
     /// Bytes of one value, and of the scale of one head.
-    fn bytes(self) -> (usize, usize) {
+    pub(crate) fn bytes(self) -> (usize, usize) {
         match self {
             Self::F32 => (4, 0),
             Self::Fp16 => (2, 0),
@@ -86,6 +86,9 @@ fn attention_layers(model: &ModelRecipe, draft_layer: bool) -> usize {
 
 /// Bytes of one slot's sequence state, which is also the size of a snapshot.
 pub fn slot_state_bytes(model: &ModelRecipe, drafts: usize, draft_layer: bool) -> u64 {
+    if let Some(d) = &model.decoder {
+        return crate::blocks::state_bytes(model, d, drafts, draft_layer);
+    }
     let q = model.qwen4.as_ref().expect("Qwen4 model");
     let lin = model.linear_attention.as_ref().expect("validated");
     let matrices = lin.num_v_heads * lin.key_head_dim * lin.value_head_dim;
@@ -101,12 +104,7 @@ pub fn slot_state_bytes(model: &ModelRecipe, drafts: usize, draft_layer: bool) -
 }
 
 /// Bytes of `tokens` tokens of keys, values and index keys over all layers, in whole pages.
-pub fn kv_bytes(
-    model: &ModelRecipe,
-    format: KvFormat,
-    tokens: usize,
-    draft_layer: bool,
-) -> u64 {
+pub fn kv_bytes(model: &ModelRecipe, format: KvFormat, tokens: usize, draft_layer: bool) -> u64 {
     let q = model.qwen4.as_ref().expect("Qwen4 model");
     let attn = model.attention.as_ref().expect("validated");
     let (value, scale) = format.bytes();
@@ -173,16 +171,14 @@ fn buffer_bytes(model: &ModelRecipe, shape: &BatchShape) -> u64 {
 
 /// Device memory of a batch engine, without weights.
 pub fn batch_memory(model: &ModelRecipe, shape: &BatchShape) -> BatchMemory {
+    if let Some(d) = &model.decoder {
+        return crate::blocks::memory(model, d, shape);
+    }
     let slot = slot_state_bytes(model, shape.drafts, shape.draft_layer);
     BatchMemory {
         state_bytes: shape.slots as u64 * slot,
         snapshot_bytes: shape.snapshots as u64 * slot,
-        page_bytes: kv_bytes(
-            model,
-            shape.kv_format,
-            shape.kv_tokens,
-            shape.draft_layer,
-        ),
+        page_bytes: kv_bytes(model, shape.kv_format, shape.kv_tokens, shape.draft_layer),
         buffer_bytes: buffer_bytes(model, shape),
     }
 }

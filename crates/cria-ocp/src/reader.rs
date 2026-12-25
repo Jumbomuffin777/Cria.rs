@@ -1,9 +1,10 @@
 //! Zero-copy `mmap` reader and SHA-256 verifier for packed `.cria` bundles.
 
 use crate::{
-    ExpertSliceEntry, Manifest, OcpError, OcpShardHeader, PAGE_ALIGN, TensorEntry,
-    dequantize_tensor,
+    ExpertSliceEntry, Manifest, OcpError, OcpShardHeader, PAGE_ALIGN, SafetensorsSource,
+    SourceInfo, TensorEntry, TensorSource, dequantize_tensor, validate_text_tensors,
 };
+use cria_recipes::{Engine, QuantRecipe, SCHEMA_VERSION, arch};
 use memmap2::Mmap;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -27,9 +28,14 @@ pub struct OcpBundle {
 }
 
 impl OcpBundle {
+    /// Open a bundle, or a published checkpoint whose weights already have formats of a bundle.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, OcpError> {
         let root = dir.as_ref().to_path_buf();
-        let manifest_text = std::fs::read_to_string(root.join("cria.manifest.json"))?;
+        let packed = root.join("cria.manifest.json");
+        if !packed.exists() && arch::config_file(&root).is_some() {
+            return Self::open_checkpoint(root);
+        }
+        let manifest_text = std::fs::read_to_string(packed)?;
         let manifest: Manifest = serde_json::from_str(&manifest_text)?;
 
         let mut mmaps = Vec::with_capacity(manifest.shards.len());
@@ -46,7 +52,44 @@ impl OcpBundle {
             }
             mmaps.push(mmap);
         }
+        Self::index(root, manifest, mmaps)
+    }
 
+    /// Read weights right from the files of a checkpoint.
+    fn open_checkpoint(root: PathBuf) -> Result<Self, OcpError> {
+        let model = arch::recipe_of(&root)?;
+        if model.engine() != Engine::Blocks {
+            return Err(OcpError::Safetensors(format!(
+                "{} checkpoints must be packed first",
+                model.meta.family
+            )));
+        }
+        let source = SafetensorsSource::open_of(&root, &model)?;
+        validate_text_tensors(&source, &model)?;
+        let quant = QuantRecipe::native();
+        let (shards, tensors) = source.as_shards(&quant)?;
+        let mut mmaps = Vec::with_capacity(shards.len());
+        for path in source.paths() {
+            // SAFETY: published checkpoints are not modified while they are in use.
+            mmaps.push(unsafe { Mmap::map(&File::open(path)?)? });
+        }
+        let manifest = Manifest {
+            schema_version: SCHEMA_VERSION,
+            model_recipe: model,
+            quant_recipe: quant,
+            source: SourceInfo {
+                format: source.format_name().to_string(),
+                repo_or_path: source.source_path().to_string(),
+            },
+            integer_metadata: source.integer_metadata(),
+            shards,
+            tensors,
+            expert_slices: Vec::new(),
+        };
+        Self::index(root, manifest, mmaps)
+    }
+
+    fn index(root: PathBuf, manifest: Manifest, mmaps: Vec<Mmap>) -> Result<Self, OcpError> {
         let mut tensor_index = HashMap::with_capacity(manifest.tensors.len());
         for (i, t) in manifest.tensors.iter().enumerate() {
             if tensor_index.insert(t.name.clone(), i).is_some() {
@@ -78,15 +121,20 @@ impl OcpBundle {
             .ok_or_else(|| OcpError::TensorNotFound(name.to_string()))?;
         let entry = &self.manifest.tensors[idx];
         let invalid = || OcpError::InvalidShape(format!("tensor {name} out of shard bounds"));
-        let mmap = self.mmaps.get(entry.shard as usize).ok_or_else(invalid)?;
-        let plane = |start: u64, len: u64| {
+        let plane = |shard: u32, start: u64, len: u64| {
+            let mmap = self.mmaps.get(shard as usize)?;
             let end = usize::try_from(start.checked_add(len)?).ok()?;
             mmap.get(usize::try_from(start).ok()?..end)
         };
         Ok(TensorView {
             entry,
-            data: plane(entry.data_offset, entry.data_len).ok_or_else(invalid)?,
-            scales: plane(entry.scale_offset, entry.scale_len).ok_or_else(invalid)?,
+            data: plane(entry.shard, entry.data_offset, entry.data_len).ok_or_else(invalid)?,
+            scales: plane(
+                entry.scale_shard.unwrap_or(entry.shard),
+                entry.scale_offset,
+                entry.scale_len,
+            )
+            .ok_or_else(invalid)?,
         })
     }
 
@@ -140,8 +188,42 @@ impl OcpBundle {
         )
     }
 
+    /// Values of one row of a matrix.
+    pub fn row(&self, name: &str, row: usize) -> Result<Vec<f32>, OcpError> {
+        let view = self.tensor_view(name)?;
+        let &[rows, cols] = &view.entry.logical_shape[..] else {
+            return Err(OcpError::InvalidShape(format!("{name} is no matrix")));
+        };
+        if row >= rows {
+            return Err(OcpError::InvalidShape(format!("{name} has no row {row}")));
+        }
+        let part = |plane: &[u8]| {
+            let width = plane.len() / rows;
+            row * width..(row + 1) * width
+        };
+        let padded = view.entry.padded_shape.last().copied().unwrap_or(cols);
+        dequantize_tensor(
+            &view.data[part(view.data)],
+            &view.scales[part(view.scales)],
+            view.entry.tensor_scale,
+            &[1, cols],
+            &[1, padded],
+            view.entry.format,
+        )
+    }
+
     pub fn verify_all_sha256(&self) -> Result<(), OcpError> {
         use rayon::prelude::*;
+        if self
+            .manifest
+            .shards
+            .iter()
+            .any(|s| s.payload_sha256.is_empty())
+        {
+            return Err(OcpError::InvalidHeader(
+                "a checkpoint that was not packed has no checksums".into(),
+            ));
+        }
         let shards = self.manifest.shards.par_iter().zip(&self.mmaps);
         shards.try_for_each(|(shard, mmap)| {
             let header = OcpShardHeader::from_bytes(mmap)?;

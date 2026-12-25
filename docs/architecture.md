@@ -349,3 +349,13 @@ Each recipe under `recipes/hardware/` captures `[meta]`, `[backend]`, `[compute]
   - MTP achieves **≥ 1.6× decode speedup** with lossless acceptance.
   - 16-slot 30-minute soak test passes OpenAI + Anthropic SDK conformance suites with zero VRAM leak (±1% on drain).
 - **Results:** [v0.4 benchmarks](v0.4-benchmarks.md).
+
+### v0.5 — More Model Architectures
+- **Deliverables:**
+  - A registry, `cria_recipes::arch`, with one file per family. A family turns a published configuration into a recipe with a `[decoder]` section, and says what every published tensor is for.
+  - `BlockEngine` for devices and `HostBlocks` for the CPU. Both run any list of blocks: attention with local and global positions, latent and vector attention, indexes that pick tokens or groups of them, Mamba-2, Gated DeltaProduct, experts, n-gram lookups, streams with learned weights, and layers that run several times.
+  - Published NVFP4, MXFP4 and FP8 codes stay as they are.
+- **Verification Gates:**
+  - Every tensor in the real shard headers has a place, with the right type, shape and scales.
+  - A small model with the same architecture gives the logits of the official code on CUDA **and** Vulkan.
+- **Results:** [which models run](models.md).

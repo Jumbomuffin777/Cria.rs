@@ -16,7 +16,10 @@ use cria_kernels::{
 };
 #[cfg(any(feature = "vulkan", feature = "cuda"))]
 use cria_ocp::dequantize_tensor;
-use cria_ocp::{OcpBundle, PackOptions, open_source, pack_bundle, quantize_tensor};
+use cria_ocp::{
+    OcpBundle, PackOptions, PackReport, open_source, open_source_of, pack_bundle, plan_bundle,
+    quantize_tensor,
+};
 use cria_planner::{
     ExecutionPlan, MemoryTopology, PlanRequest, build_auto_plan, build_plan, probe_system,
 };
@@ -24,16 +27,16 @@ use cria_planner::{
 use cria_planner::{KvFormat, SystemProbe};
 use cria_recipes::{HardwareRecipe, ModelRecipe, QuantFormat, QuantRecipe};
 use cria_runtime::{
-    ChatMessage, CriaTokenizer, Qwen4State, ReasoningEffort, ReferenceEngine, Tuning, top1_argmax,
+    ChatMessage, CriaTokenizer, HostBlocks, Limits, PAGE_TOKENS, Qwen4State, ReasoningEffort,
+    ReferenceEngine, SlotConfig, SlotManager, Tuning, top1_argmax,
 };
 #[cfg(any(feature = "vulkan", feature = "cuda"))]
 use cria_runtime::{
-    DrafterChoice, GpuEngine, PAGE_TOKENS, Request, Sampling, Serving, ServingOptions, SlotConfig,
-    SlotManager, SlotMetrics, SlotStatus, StepTimes, TieredExpertConfig, kl_divergence,
-    open_planned, open_serving,
+    DrafterChoice, GpuEngine, Request, Sampling, Serving, ServingOptions, SlotMetrics, SlotStatus,
+    StepTimes, TieredExpertConfig, kl_divergence, open_planned, open_serving,
 };
 use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -51,6 +54,32 @@ struct Cli {
     command: Commands,
 }
 
+/// How to run a model with looped layers.
+#[derive(clap::Args, Clone, Copy)]
+struct LoopArgs {
+    /// Passes through the looped layers, for models that have them. More take longer and answer better.
+    /// By default as many as the checkpoint says.
+    #[arg(long)]
+    passes: Option<usize>,
+    /// Only keep the keys and values of the last pass. That saves memory, but answers can differ a
+    /// little, and there are no guesses.
+    #[arg(long)]
+    share_loop_keys: bool,
+}
+
+fn open_bundle(path: &Path, loops: LoopArgs) -> Result<Arc<OcpBundle>> {
+    let mut bundle = OcpBundle::open(path)?;
+    let decoder = &mut bundle.manifest.model_recipe.decoder;
+    match decoder {
+        Some(decoder) => decoder.set_loop(loops.passes, loops.share_loop_keys)?,
+        None if loops.passes.is_some() || loops.share_loop_keys => {
+            bail!("this model has no loop")
+        }
+        None => {}
+    }
+    Ok(Arc::new(bundle))
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Probe local GPUs (CUDA, Vulkan/Metal), CPU SIMD, RAM, and storage throughput.
@@ -66,12 +95,17 @@ enum Commands {
     Pack {
         #[arg(long)]
         input: PathBuf,
+        /// Model recipe. By default it follows from the configuration in `--input`.
         #[arg(long)]
-        model: PathBuf,
+        model: Option<PathBuf>,
+        /// Quantization recipe. By default all weights keep the format they were published in.
         #[arg(long)]
-        quant: PathBuf,
+        quant: Option<PathBuf>,
+        #[arg(long, required_unless_present = "dry_run")]
+        output: Option<PathBuf>,
+        /// Check every tensor and lay out the bundle, but read no weights and write nothing.
         #[arg(long)]
-        output: PathBuf,
+        dry_run: bool,
         /// Maximum shard size in GiB before rolling to a new `.ocp` file.
         #[arg(long, default_value_t = 4.0)]
         max_shard_gb: f64,
@@ -193,6 +227,8 @@ enum Commands {
         /// Execution backend: `vulkan`, `cuda`, or `reference`.
         #[arg(long, default_value = "vulkan")]
         backend: String,
+        #[command(flatten)]
+        loops: LoopArgs,
         /// Optional BF16 Safetensors checkpoint to verify KL-divergence & top-1 parity against.
         #[arg(long)]
         verify_parity: Option<PathBuf>,
@@ -367,19 +403,42 @@ fn main() -> Result<()> {
             model,
             quant,
             output,
+            dry_run,
             max_shard_gb,
             verify,
             no_copy_tokenizer,
         } => {
-            let model_recipe = ModelRecipe::from_file(&model)
-                .with_context(|| format!("failed to load model recipe {}", model.display()))?;
-            let quant_recipe = QuantRecipe::from_file(&quant)
-                .with_context(|| format!("failed to load quant recipe {}", quant.display()))?;
-            let source = open_source(&input)
+            let model_recipe = match model {
+                Some(path) => ModelRecipe::from_file(&path)
+                    .with_context(|| format!("failed to load model recipe {}", path.display()))?,
+                None => cria_recipes::arch::recipe_of(&input)
+                    .context("without --model, the input needs a config.json or params.json")?,
+            };
+            let quant_recipe = match quant {
+                Some(path) => QuantRecipe::from_file(&path)
+                    .with_context(|| format!("failed to load quant recipe {}", path.display()))?,
+                None => QuantRecipe::native(),
+            };
+            let source = open_source_of(&input, &model_recipe)
                 .with_context(|| format!("failed to open source {}", input.display()))?;
             let opts = PackOptions {
                 max_shard_bytes: (max_shard_gb * 1024.0 * 1024.0 * 1024.0) as u64,
                 verify,
+            };
+            for (why, count) in source.skipped() {
+                println!("Left out: {count} tensors ({why})");
+            }
+            let Some(output) = output.filter(|_| !dry_run) else {
+                let (_, report) =
+                    plan_bundle(source.as_ref(), &model_recipe, &quant_recipe, &opts)?;
+                println!("{} fits {}. Nothing was written.", input.display(), {
+                    model_recipe
+                        .meta
+                        .display_name
+                        .unwrap_or(model_recipe.meta.id)
+                });
+                print_pack_report(&report);
+                return Ok(());
             };
             let report = pack_bundle(source.as_ref(), &model_recipe, &quant_recipe, &output, opts)?;
             if !no_copy_tokenizer && input.is_dir() {
@@ -393,6 +452,7 @@ fn main() -> Result<()> {
                 for (dir, fname) in [
                     (tokenizer_dir, "tokenizer.json"),
                     (tokenizer_dir, "tokenizer_config.json"),
+                    (tokenizer_dir, "chat_template.jinja"),
                     (&input, "generation_config.json"),
                 ] {
                     let src_f = dir.join(fname);
@@ -402,19 +462,11 @@ fn main() -> Result<()> {
                 }
             }
             println!("Packed {} -> {}", input.display(), output.display());
+            print_pack_report(&report);
             println!(
-                "  Tensors: {} | Shards: {} | Expert slices: {}",
-                report.tensor_count, report.shard_count, report.expert_slice_count
+                "  Time: {:.2}s ({:.1} MB/s)",
+                report.elapsed_secs, report.throughput_mb_s
             );
-            println!(
-                "  Input: {:.2} MiB -> Output: {:.2} MiB | {:.2}s ({:.1} MB/s)",
-                mb(report.total_input_bytes),
-                mb(report.total_output_bytes),
-                report.elapsed_secs,
-                report.throughput_mb_s
-            );
-            println!("  Formats: {:?}", report.format_counts);
-            println!("  Tier bytes: {:?}", report.tier_bytes);
         }
         Commands::Inspect {
             bundle,
@@ -606,6 +658,7 @@ fn main() -> Result<()> {
             drafts,
             vram_budget,
             backend,
+            loops,
             verify_parity,
         } => {
             let tok_opt = if let Some(ref tp) = tokenizer {
@@ -621,7 +674,7 @@ fn main() -> Result<()> {
                 None
             };
 
-            let ocp = Arc::new(OcpBundle::open(&bundle)?);
+            let ocp = open_bundle(&bundle, loops)?;
             let model = ocp.manifest.model_recipe.clone();
             let prompt_ids: Vec<u32> = if let Some(ref text) = prompt {
                 let tok = tok_opt.as_ref().ok_or_else(|| {
@@ -663,6 +716,16 @@ fn main() -> Result<()> {
             if backend == "reference" {
                 if plan.is_some() || slots != 1 || !matches!(kv_format.as_str(), "auto" | "f32") {
                     bail!("reference backend supports only a single f32 slot without a GPU plan");
+                }
+                if model.engine() == cria_recipes::Engine::Blocks {
+                    let generated = run_blocks_on_host(ocp, &prompt_ids, max_tokens, &eos_ids)?;
+                    match &tok_opt {
+                        Some(tok) => {
+                            println!("Output (reference): {}", tok.decode(&generated, true)?)
+                        }
+                        None => println!("Generated tokens (reference): {generated:?}"),
+                    }
+                    return Ok(());
                 }
                 let mut state = Qwen4State::new(&model);
                 let src = open_source(verify_parity.as_deref().unwrap_or(&bundle))?;
@@ -714,7 +777,11 @@ fn main() -> Result<()> {
                 let tiered = max_vram_experts.is_some() || max_ram_experts.is_some();
                 let batched = match &plan {
                     Some(plan) => plan.batch.is_some(),
-                    None => model.qwen4.is_some() && !tiered,
+                    None => match model.engine() {
+                        cria_recipes::Engine::Sequential => false,
+                        cria_recipes::Engine::Qwen4 => !tiered,
+                        cria_recipes::Engine::Blocks => true,
+                    },
                 };
                 let format = parse_kv_format(&kv_format)?;
                 if batched || slots > 1 || !matches!(format, None | Some(KvFormat::F32)) {
@@ -982,6 +1049,48 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Continue a prompt on the CPU in full precision, with the most likely tokens.
+fn run_blocks_on_host(
+    bundle: Arc<OcpBundle>,
+    prompt: &[u32],
+    max_tokens: usize,
+    stop: &[u32],
+) -> Result<Vec<u32>> {
+    let context = prompt.len() + max_tokens;
+    let limits = Limits {
+        slots: 1,
+        rows: context,
+        outputs: 1,
+        context,
+        pages: context.div_ceil(PAGE_TOKENS),
+        drafts: 0,
+        snapshots: 0,
+        vocab: 0,
+        recurrent: false,
+    };
+    let engine = HostBlocks::new(bundle, limits)?;
+    let mut slots = SlotManager::new(Box::new(engine), SlotConfig::default());
+    slots.submit_prompt(prompt.to_vec(), max_tokens, stop.to_vec())?;
+    let output = slots.run_to_completion()?.pop();
+    Ok(output
+        .context("the prompt gave no answer")?
+        .generated_tokens)
+}
+
+fn print_pack_report(report: &PackReport) {
+    println!(
+        "  Tensors: {} | Shards: {} | Expert slices: {}",
+        report.tensor_count, report.shard_count, report.expert_slice_count
+    );
+    println!(
+        "  Input: {:.2} MiB -> Output: {:.2} MiB",
+        mb(report.total_input_bytes),
+        mb(report.total_output_bytes),
+    );
+    println!("  Formats: {:?}", report.format_counts);
+    println!("  Tier bytes: {:?}", report.tier_bytes);
 }
 
 fn bench_cpu_simd(op: &str, m: usize, k: usize, iters: usize, warmup: usize) -> Result<()> {

@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
@@ -48,7 +48,7 @@ half = { version = "2.7", features = ["bytemuck", "serde"] }
 hex = "0.4"
 libloading = "0.9"
 memmap2 = "0.9"
-minijinja = { version = "3.1", features = ["preserve_order", "serde"] }
+minijinja = { version = "3.1", features = ["loop_controls", "preserve_order", "serde"] }
 minijinja-contrib = { version = "3.1", default-features = false, features = ["pycompat"] }
 parking_lot = "0.13"
 pollster = "0.4"

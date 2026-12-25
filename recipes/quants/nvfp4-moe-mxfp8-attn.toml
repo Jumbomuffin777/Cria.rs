@@ -9,6 +9,38 @@ format = "bf16"
 tier_hint = "vram"
 pack_layout = "row_major"
 
+# Published in full precision, because it decides between experts with close scores
+[[rules]]
+match = ["*.mlp.gate.bias"]
+format = "fp32"
+
+# Small, published in full precision, and part of every token's path
+[[rules]]
+match = [
+    "model.hyper_connection.*",
+    "*.self_attn.hyper_connection.*",
+    "*.mlp.hyper_connection.*",
+    "*.self_attn.sink",
+    "*.self_attn.index.pool.*",
+    "*.lookup.tokens",
+]
+format = "fp32"
+
+# Models can round each of these embeddings with a scale of its own. No format here has that, and
+# rounding them twice would lose more. So they stay as they were published.
+[[rules]]
+match = ["*.lookup.embed.weight"]
+format = "bf16"
+keep_source = true
+tier_hint = "ram_or_nvme"
+
+[[rules]]
+match = ["*.lookup.*", "*.self_attn.groups.*"]
+format = "bf16"
+keep_source = true
+tier_hint = "vram"
+pack_layout = "row_major"
+
 [[rules]]
 match = [
     "*norm*",
@@ -23,6 +55,7 @@ match = [
     "*vision*",
     "*conv1d*",
     "*A_log*",
+    "*.linear_attn.D",
     "*dt_bias*",
 ]
 format = "bf16"

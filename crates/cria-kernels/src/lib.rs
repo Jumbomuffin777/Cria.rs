@@ -4,6 +4,7 @@
 //! (such as `cria-cli`) select concrete runtimes (`cuda`, `vulkan`, `hip`, `metal-native`, `cpu`).
 
 pub mod batch;
+pub mod blocks;
 pub mod collective;
 pub mod cpu_simd;
 pub mod launch;
@@ -117,9 +118,11 @@ pub fn quant_scheme_for(format: QuantFormat) -> Option<QuantScheme> {
                 .with_mode(QuantMode::Symmetric)
                 .per_tensor(ScaleDtype::F32),
         ),
-        QuantFormat::Mxfp6E3m2 | QuantFormat::Mxfp6E2m3 | QuantFormat::Bf16 | QuantFormat::Fp16 => {
-            None
-        }
+        QuantFormat::Mxfp6E3m2
+        | QuantFormat::Mxfp6E2m3
+        | QuantFormat::Bf16
+        | QuantFormat::Fp16
+        | QuantFormat::Fp32 => None,
     }
 }
 

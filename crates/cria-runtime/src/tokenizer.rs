@@ -1,10 +1,12 @@
 //! Real Hugging Face `tokenizer.json` (`tokenizers = "1.0"`) + Jinja2 chat template support.
 
 use crate::json::python_json;
-use crate::{ChatMessage, RuntimeError};
-use minijinja::Environment;
-use minijinja::value::Serde;
+use crate::{ChatMessage, ReasoningEffort, RuntimeError};
+use minijinja::syntax::SyntaxConfig;
+use minijinja::value::{Kwargs, Serde};
+use minijinja::{Environment, ErrorKind};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::path::Path;
 use tokenizers::{DecodeOptions, EncodeOptions, Tokenizer};
 
@@ -55,21 +57,116 @@ impl TokenizerConfig {
     }
 }
 
+/// The stop tokens in `generation_config.json`, given as one number or as a list.
+fn published_stops(json: &str) -> Vec<u32> {
+    let file: Value = serde_json::from_str(json).unwrap_or_default();
+    let ids = match &file["eos_token_id"] {
+        Value::Array(ids) => ids.iter().collect(),
+        id => vec![id],
+    };
+    let ids = ids.into_iter().filter_map(Value::as_u64);
+    ids.filter_map(|id| id.try_into().ok()).collect()
+}
+
+/// Jinja as Transformers sets it up. Templates rely on it, down to the line breaks behind a tag. The
+/// current date is missing, so templates leave it out, and prompts stay the same from day to day.
+fn environment() -> Environment<'static> {
+    let mut env = Environment::new();
+    let syntax = SyntaxConfig::builder()
+        .trim_blocks(true)
+        .lstrip_blocks(true)
+        .build();
+    env.set_syntax(syntax.expect("the usual delimiters"));
+    env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
+    env.add_filter("tojson", |value: minijinja::Value, options: Kwargs| {
+        if options.get::<Option<bool>>("ensure_ascii")? == Some(true) {
+            let message = "tojson only writes text as it is";
+            return Err(minijinja::Error::new(ErrorKind::InvalidOperation, message));
+        }
+        options.assert_all_used()?;
+        let json = serde_json::to_value(&value).unwrap_or_default();
+        Ok(minijinja::Value::from_safe_string(python_json(&json)))
+    });
+    // In Python, nothing is not a list without entries.
+    env.add_test("iterable", |value: minijinja::Value| {
+        !value.is_none() && value.try_iter().is_ok()
+    });
+    env.add_function(
+        "raise_exception",
+        |message: String| -> Result<minijinja::Value, minijinja::Error> {
+            Err(minijinja::Error::new(ErrorKind::InvalidOperation, message))
+        },
+    );
+    env
+}
+
+/// Transformers has tags of its own around what a model wrote itself. They print nothing, so tags that every
+/// engine knows can take their place.
+fn plain_tags(template: &str) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some((before, tag)) = rest.split_once("{%") {
+        let Some((tag, after)) = tag.split_once("%}") else {
+            break;
+        };
+        let word = tag.trim_matches(|c: char| "+-".contains(c) || c.is_whitespace());
+        let tag = match word {
+            "generation" => tag.replace(word, "if true"),
+            "endgeneration" => tag.replace(word, "endif"),
+            _ => tag.to_string(),
+        };
+        out.extend([before, "{%", &tag, "%}"]);
+        rest = after;
+    }
+    out + rest
+}
+
+/// How a template names an effort, or the closest one that it knows.
+fn effort_name(template: &str, effort: ReasoningEffort) -> Option<&'static str> {
+    if !template.contains("reasoning_effort") {
+        return None;
+    }
+    let names: &[&str] = match effort {
+        ReasoningEffort::Off => &["no_think", "none", "low"],
+        ReasoningEffort::Low => &["low", "high"],
+        ReasoningEffort::High => &["high"],
+        ReasoningEffort::Xhigh => &["max", "xhigh", "high"],
+    };
+    let known = |name: &&str| {
+        ['"', '\'']
+            .iter()
+            .any(|q| template.contains(&format!("{q}{name}{q}")))
+    };
+    names.iter().copied().find(known)
+}
+
 /// Wrapper around pure-Rust Hugging Face `tokenizers = "1.0"` + `minijinja` chat templates. Clones
 /// share the vocabulary.
 #[derive(Clone)]
 pub struct CriaTokenizer {
     inner: Tokenizer,
     config: TokenizerConfig,
+    /// Tokens that end an answer, as far as the model was published with a list of them.
+    stops: Vec<u32>,
 }
 
 impl CriaTokenizer {
-    /// Load `tokenizer.json` and optional sibling `tokenizer_config.json` from `dir`.
+    /// Load `tokenizer.json` from `dir`, and what else is there for chats: `tokenizer_config.json`,
+    /// `chat_template.jinja` and `generation_config.json`.
     pub fn from_dir(dir: impl AsRef<Path>) -> Result<Self, RuntimeError> {
         let dir = dir.as_ref();
         let tok_path = dir.join("tokenizer.json");
         let cfg_path = dir.join("tokenizer_config.json");
-        Self::from_files(&tok_path, cfg_path.exists().then_some(cfg_path.as_path()))
+        let mut tokenizer =
+            Self::from_files(&tok_path, cfg_path.exists().then_some(cfg_path.as_path()))?;
+        // Newer checkpoints keep the template in a file of its own, which then counts.
+        if let Ok(template) = std::fs::read_to_string(dir.join("chat_template.jinja")) {
+            tokenizer.config.chat_template = Some(template);
+        }
+        if let Ok(json) = std::fs::read_to_string(dir.join("generation_config.json")) {
+            tokenizer.stops = published_stops(&json);
+        }
+        Ok(tokenizer)
     }
 
     /// Load from explicit `tokenizer.json` and optional `tokenizer_config.json` paths.
@@ -99,7 +196,12 @@ impl CriaTokenizer {
             }
             _ => TokenizerConfig::default(),
         };
-        Ok(Self { inner, config })
+        let stops = Vec::new();
+        Ok(Self {
+            inner,
+            config,
+            stops,
+        })
     }
 
     /// Load directly from in-memory JSON strings.
@@ -112,7 +214,12 @@ impl CriaTokenizer {
         let config = tokenizer_config_json
             .map(TokenizerConfig::from_json_str)
             .unwrap_or_default();
-        Ok(Self { inner, config })
+        let stops = Vec::new();
+        Ok(Self {
+            inner,
+            config,
+            stops,
+        })
     }
 
     /// Read `tokenizer.json`. Some files do not mark every `<|...|>` as special, and message text could
@@ -138,6 +245,11 @@ impl CriaTokenizer {
     /// Encode text into token IDs using `tokenizers = "1.0"`.
     pub fn encode(&self, text: &str) -> Result<Vec<u32>, RuntimeError> {
         self.encode_with(text, &EncodeOptions::default())
+    }
+
+    /// Encode a prompt that already has all its control tokens as text.
+    pub(crate) fn encode_prompt(&self, text: &str) -> Result<Vec<u32>, RuntimeError> {
+        self.encode_with(text, &EncodeOptions::no_specials())
     }
 
     /// Encode untrusted text. Special-token strings are split like any other text.
@@ -168,36 +280,39 @@ impl CriaTokenizer {
             .map_err(|e| RuntimeError::Model(format!("tokenize decode failed: {e}")))
     }
 
-    /// Render chat messages using `tokenizer_config.json`'s Jinja2 template or built-in ChatML.
-    /// Without a template there is no way to show tools.
+    /// Render chat messages with the model's own template, or as ChatML if it has none. ChatML has no place
+    /// for tools.
     pub fn apply_chat_template(
         &self,
         messages: &[ChatMessage],
         tools: &[Value],
         add_generation_prompt: bool,
-        enable_thinking: bool,
+        effort: ReasoningEffort,
     ) -> Result<String, RuntimeError> {
-        let rendered = self.config.chat_template.as_ref().map(|template| {
-            let mut env = Environment::new();
-            env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
-            env.add_filter("tojson", |value: minijinja::Value| {
-                let json = serde_json::to_value(&value).unwrap_or_default();
-                minijinja::Value::from_safe_string(python_json(&json))
+        let thinking = effort != ReasoningEffort::Off;
+        if let Some(template) = &self.config.chat_template {
+            use minijinja::Value;
+            // Templates ask whether there is a list of tools, and not whether it is empty.
+            let tools = (!tools.is_empty()).then(|| Value::from(Serde(tools)));
+            let bos = self.config.bos_token.as_deref().unwrap_or("");
+            let eos = self.config.eos_token.as_deref().unwrap_or("<|im_end|>");
+            let mut values = BTreeMap::from([
+                ("messages", Value::from(Serde(messages))),
+                ("tools", Value::from(tools)),
+                ("add_generation_prompt", Value::from(add_generation_prompt)),
+                ("enable_thinking", Value::from(thinking)),
+                ("bos_token", Value::from(bos)),
+                ("eos_token", Value::from(eos)),
+            ]);
+            if let Some(name) = effort_name(template, effort) {
+                values.insert("reasoning_effort", Value::from(name));
+            }
+            let template = plain_tags(template);
+            // Another format would work badly without anybody noticing.
+            let rendered = environment().render_str(&template, values);
+            return rendered.map_err(|e| {
+                RuntimeError::Model(format!("the chat template of this model failed: {e:#}"))
             });
-            env.add_template("chat", template)?;
-            env.get_template("chat")?.render(minijinja::context! {
-                messages => minijinja::Value::from(Serde(messages)),
-                tools => minijinja::Value::from(Serde(tools)),
-                add_generation_prompt => add_generation_prompt,
-                enable_thinking => enable_thinking,
-                bos_token => self.config.bos_token.as_deref().unwrap_or(""),
-                eos_token => self.config.eos_token.as_deref().unwrap_or("<|im_end|>"),
-            })
-        });
-        match rendered {
-            Some(Ok(text)) => return Ok(text),
-            Some(Err(e)) => tracing::warn!("the chat template does not work, using ChatML: {e}"),
-            None => {}
         }
         if !tools.is_empty() || messages.iter().any(|m| !m.tool_calls.is_empty()) {
             return Err(RuntimeError::Model(
@@ -216,7 +331,7 @@ impl CriaTokenizer {
         }
         if add_generation_prompt {
             out.push_str("<|im_start|>assistant\n");
-            if !enable_thinking {
+            if !thinking {
                 out.push_str("<think>\n\n</think>\n\n");
             }
         }
@@ -242,7 +357,7 @@ impl CriaTokenizer {
     }
 
     /// `tokenizer.json` of [`Self::bytes`].
-    fn file() -> Value {
+    pub(crate) fn file() -> Value {
         // Bytes that cannot be printed borrow the characters after U+00FF.
         let mut spare = 0;
         let vocab: serde_json::Map<_, _> = (0..=255u8)
@@ -291,7 +406,7 @@ impl CriaTokenizer {
         &self.inner
     }
 
-    /// Resolve common EOS / stop token IDs present in this tokenizer's vocabulary.
+    /// Tokens that end an answer: those that the model was published with, and common ones in its vocabulary.
     pub fn eos_token_ids(&self) -> Vec<u32> {
         let mut ids = Vec::new();
         let mut push_tok = |tok: &str| {
@@ -306,6 +421,11 @@ impl CriaTokenizer {
         }
         for tok in ["<|im_end|>", "<|endoftext|>", "</s>"] {
             push_tok(tok);
+        }
+        for &id in &self.stops {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
         }
         ids
     }
@@ -359,7 +479,7 @@ mod tests {
         let tools = [json!({"type": "function", "function": {"name": "f"}})];
         assert_eq!(
             tokenizer
-                .apply_chat_template(&messages, &tools, true, false)
+                .apply_chat_template(&messages, &tools, true, ReasoningEffort::Off)
                 .unwrap(),
             "{\"type\": \"function\", \"function\": {\"name\": \"f\"}}\nU:hi;C:f{\"b\": 1, \"a\": [2]};tool:ok;AFalse"
         );
@@ -367,13 +487,93 @@ mod tests {
         tokenizer.config = TokenizerConfig::default();
         assert!(
             tokenizer
-                .apply_chat_template(&messages, &[], true, false)
+                .apply_chat_template(&messages, &[], true, ReasoningEffort::Off)
                 .is_err()
         );
         assert!(
             tokenizer
-                .apply_chat_template(&messages[..1], &[], true, false)
+                .apply_chat_template(&messages[..1], &[], true, ReasoningEffort::Off)
                 .is_ok()
         );
+    }
+
+    fn with_template(template: &str) -> CriaTokenizer {
+        let mut tokenizer = CriaTokenizer::bytes();
+        tokenizer.config.chat_template = Some(template.into());
+        tokenizer
+    }
+
+    #[test]
+    fn templates_behave_like_in_transformers() {
+        // Line breaks behind tags do not count, and neither do spaces in front of them.
+        let template = "{% for m in messages %}\n    {% if m.role == 'tool' %}\n{% continue %}\n    {% endif %}\n\
+            {%- generation %}\n{{ m.content }}\n  {% endgeneration -%}\n|{% endfor %}\n\
+            {{ reasoning_effort }}, {{ tools is none }}, {{ tools is iterable }}, {{ strftime_now is defined }}\n";
+        let tokenizer = with_template(&format!("{template}{{# 'high' or \"max\" #}}"));
+        let messages: Vec<ChatMessage> = serde_json::from_value(json!([
+            {"role": "user", "content": "a"},
+            {"role": "tool", "content": "b"},
+            {"role": "user", "content": "<c>"},
+        ]))
+        .unwrap();
+        let render = |effort| tokenizer.apply_chat_template(&messages, &[], true, effort);
+        let text = render(ReasoningEffort::Xhigh).unwrap();
+        assert_eq!(text, "a\n|<c>\n|max, True, False, False\n");
+        // Without a name for it, the closest one counts, or none at all.
+        assert!(render(ReasoningEffort::Low).unwrap().contains("|high,"));
+        assert!(render(ReasoningEffort::Off).unwrap().contains("|, True"));
+        // A template that refuses a chat or does not work is an error.
+        for template in [
+            "{{ raise_exception('no such role') }}",
+            "{% unknown %}",
+            "{{ messages | tojson(ensure_ascii=true) }}",
+        ] {
+            let answer = with_template(template).apply_chat_template(
+                &messages,
+                &[],
+                true,
+                ReasoningEffort::Off,
+            );
+            let message = answer.unwrap_err().to_string();
+            assert!(message.contains("chat template"), "{message}");
+        }
+    }
+
+    #[test]
+    fn stop_tokens_come_with_the_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: String| std::fs::write(dir.path().join(name), text).unwrap();
+        write("tokenizer.json", CriaTokenizer::file().to_string());
+        let stops = || CriaTokenizer::from_dir(dir.path()).unwrap().eos_token_ids();
+        assert_eq!(stops(), [257]);
+        write(
+            "generation_config.json",
+            json!({"eos_token_id": [7, 257]}).to_string(),
+        );
+        assert_eq!(stops(), [257, 7]);
+        write(
+            "generation_config.json",
+            json!({"eos_token_id": 9}).to_string(),
+        );
+        assert_eq!(stops(), [257, 9]);
+        write(
+            "generation_config.json",
+            json!({"eos_token_id": null}).to_string(),
+        );
+        assert_eq!(stops(), [257]);
+    }
+
+    #[test]
+    fn prompts_get_no_second_start_token() {
+        let mut file = CriaTokenizer::file();
+        file["post_processor"] = json!({
+            "type": "TemplateProcessing",
+            "single": [{"SpecialToken": {"id": "<|im_start|>", "type_id": 0}}, {"Sequence": {"id": "A", "type_id": 0}}],
+            "pair": [{"Sequence": {"id": "A", "type_id": 0}}, {"Sequence": {"id": "B", "type_id": 0}}],
+            "special_tokens": {"<|im_start|>": {"id": "<|im_start|>", "ids": [256], "tokens": ["<|im_start|>"]}},
+        });
+        let tokenizer = CriaTokenizer::from_json_str(&file.to_string(), None).unwrap();
+        assert_eq!(tokenizer.encode("a").unwrap(), [256, 97]);
+        assert_eq!(tokenizer.encode_prompt("<|im_start|>a").unwrap(), [256, 97]);
     }
 }

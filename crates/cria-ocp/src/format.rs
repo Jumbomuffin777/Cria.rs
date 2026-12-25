@@ -118,6 +118,9 @@ pub struct TensorEntry {
     pub shard: u32,
     pub data_offset: u64,
     pub data_len: u64,
+    /// Shard of the scales, if it is not that of the codes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale_shard: Option<u32>,
     pub scale_offset: u64,
     pub scale_len: u64,
     pub tensor_scale: Option<f32>,

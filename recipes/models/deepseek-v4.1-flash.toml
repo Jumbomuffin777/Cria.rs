@@ -1,0 +1,184 @@
+schema_version = 1
+
+[meta]
+id = "deepseek-v4.1-flash"
+family = "deepseek_v41"
+display_name = "DeepSeek V4.1 Flash"
+
+[dimensions]
+vocab_size = 129280
+hidden_size = 5120
+num_layers = 40
+intermediate_size = 2304
+rms_norm_eps = 1e-20
+tie_word_embeddings = false
+max_position_embeddings = 1048576
+
+[decoder]
+layers = [
+    ["near_attention", "experts"], ["lookup_1", "near_attention", "experts"],
+    ["attention_making_groups_of_2", "experts"], ["attention_to_groups_of_2", "experts"],
+    ["attention_to_groups_of_2", "experts"], ["attention_to_groups_of_2", "experts"],
+    ["attention_to_groups_of_2", "experts"], ["attention_to_groups_of_2", "experts"],
+    ["attention_making_groups_of_2", "experts"], ["attention_to_groups_of_2", "experts"],
+    ["attention_to_groups_of_2", "experts"], ["attention_to_groups_of_2", "experts"],
+    ["attention_to_groups_of_2", "experts"], ["attention_to_groups_of_2", "experts"],
+    ["lookup_14", "attention_making_groups_of_2", "experts"],
+    ["attention_to_groups_of_2", "experts"], ["attention_to_groups_of_2", "experts"],
+    ["attention_to_groups_of_2", "experts"], ["attention_to_groups_of_2", "experts"],
+    ["attention_to_groups_of_2", "experts"], ["attention_making_groups_of_1", "experts"],
+    ["attention_to_groups_of_1", "experts"], ["attention_to_groups_of_1", "experts"],
+    ["attention_to_groups_of_1", "experts"], ["attention_picking_groups_of_1", "experts"],
+    ["attention_to_groups_of_1", "experts"], ["attention_to_groups_of_1", "experts"],
+    ["attention_to_groups_of_1", "experts"], ["attention_picking_groups_of_1", "experts"],
+    ["attention_to_groups_of_1", "experts"], ["attention_to_groups_of_1", "experts"],
+    ["attention_to_groups_of_1", "experts"], ["attention_picking_groups_of_1", "experts"],
+    ["attention_to_groups_of_1", "experts"], ["attention_to_groups_of_1", "experts"],
+    ["attention_to_groups_of_1", "experts"], ["attention_picking_groups_of_1", "experts"],
+    ["attention_to_groups_of_1", "experts"], ["attention_to_groups_of_1", "experts"],
+    ["attention_to_groups_of_1", "experts"],
+]
+
+[decoder.streams]
+count = 4
+mixing = { type = "balanced", magnitude = 2.0, least = 1e-6, rounds = 20, eps = 1e-20 }
+
+[decoder.output]
+norm = { eps = 1e-20 }
+
+[decoder.blocks.near_attention]
+type = "vector_attention"
+norm = { eps = 1e-20 }
+heads = 64
+dim = 512
+rotary = 64
+query_latent = 1280
+eps = 1e-20
+positions = { theta = 1e4 }
+window = 128
+out_groups = 8
+out_latent = 1024
+
+# Layers 2, 8 and 14 each make vectors that the layers up to the next one read as well.
+[decoder.blocks.attention_making_groups_of_2]
+type = "vector_attention"
+norm = { eps = 1e-20 }
+heads = 64
+dim = 512
+rotary = 64
+query_latent = 1280
+eps = 1e-20
+positions = { theta = 1.6e5, yarn = { factor = 16.0, original = 65536, fast = 32.0, slow = 1.0 } }
+window = 128
+out_groups = 8
+out_latent = 1024
+groups = { size = 2, source = true, index = { heads = 32, dim = 128, picks = 512 } }
+
+[decoder.blocks.attention_to_groups_of_2]
+type = "vector_attention"
+norm = { eps = 1e-20 }
+heads = 64
+dim = 512
+rotary = 64
+query_latent = 1280
+eps = 1e-20
+positions = { theta = 1.6e5, yarn = { factor = 16.0, original = 65536, fast = 32.0, slow = 1.0 } }
+window = 128
+out_groups = 8
+out_latent = 1024
+groups = { size = 2 }
+
+# From layer 20 on, all layers read its vectors.
+[decoder.blocks.attention_making_groups_of_1]
+type = "vector_attention"
+norm = { eps = 1e-20 }
+heads = 64
+dim = 512
+rotary = 64
+query_latent = 1280
+eps = 1e-20
+positions = { theta = 1.6e5, yarn = { factor = 16.0, original = 65536, fast = 32.0, slow = 1.0 } }
+window = 128
+out_groups = 8
+out_latent = 1024
+[decoder.blocks.attention_making_groups_of_1.groups]
+size = 1
+source = true
+index = { heads = 32, dim = 128, picks = 512, areas = { size = 8, picks = 2048, source = true } }
+
+[decoder.blocks.attention_picking_groups_of_1]
+type = "vector_attention"
+norm = { eps = 1e-20 }
+heads = 64
+dim = 512
+rotary = 64
+query_latent = 1280
+eps = 1e-20
+positions = { theta = 1.6e5, yarn = { factor = 16.0, original = 65536, fast = 32.0, slow = 1.0 } }
+window = 128
+out_groups = 8
+out_latent = 1024
+[decoder.blocks.attention_picking_groups_of_1.groups]
+size = 1
+index = { heads = 32, dim = 128, picks = 512, areas = { size = 8, picks = 2048 } }
+
+[decoder.blocks.attention_to_groups_of_1]
+type = "vector_attention"
+norm = { eps = 1e-20 }
+heads = 64
+dim = 512
+rotary = 64
+query_latent = 1280
+eps = 1e-20
+positions = { theta = 1.6e5, yarn = { factor = 16.0, original = 65536, fast = 32.0, slow = 1.0 } }
+window = 128
+out_groups = 8
+out_latent = 1024
+groups = { size = 1 }
+
+[decoder.blocks.experts]
+type = "moe"
+norm = { eps = 1e-20 }
+experts = 384
+picks = 6
+hidden = 2304
+activation = "swiglu"
+limit = 10.0
+router = { score = "root_softplus", bias = true, normalize = true, scale = 1.5 }
+shared = 2304
+shared_limit = 10.0
+
+# Every hash has a prime number of rows, and no number occurs twice.
+[decoder.blocks.lookup_1]
+type = "lookup"
+norm = { eps = 1e-20, weight = false }
+form = "plain"
+longest = 4
+dim = 256
+rows = [
+    16000057, 16000079, 16000081, 16000097, 16000121, 16000129, 16000133, 16000183,
+    16000189, 16000207, 16000211, 16000253, 16000277, 16000289, 16000307, 16000321,
+    16000339, 16000381, 16000393, 16000399, 16000403, 16000409, 16000447, 16000463,
+]
+seed = 10007
+pad = 2
+tokens = 129280
+numbers = 99092
+eps = 1e-20
+
+[decoder.blocks.lookup_14]
+type = "lookup"
+norm = { eps = 1e-20, weight = false }
+form = "plain"
+longest = 4
+dim = 256
+rows = [
+    16000477, 16000487, 16000499, 16000507, 16000511, 16000573, 16000609, 16000627,
+    16000667, 16000669, 16000693, 16000697, 16000711, 16000729, 16000759, 16000769,
+    16000781, 16000799, 16000813, 16000819, 16000841, 16000877, 16000879, 16000889,
+]
+seed = 140098
+pad = 2
+tokens = 129280
+numbers = 99092
+eps = 1e-20

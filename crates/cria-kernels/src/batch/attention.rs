@@ -33,7 +33,7 @@ const FP8: u32 = 2;
 const INT8: u32 = 3;
 
 impl PageFormat {
-    fn code(self) -> u32 {
+    pub(crate) fn code(self) -> u32 {
         match self {
             Self::F32 => F32,
             Self::F16 => F16,
@@ -51,7 +51,7 @@ impl PageFormat {
         }
     }
 
-    fn scaled(self) -> bool {
+    pub(crate) fn scaled(self) -> bool {
         matches!(self, Self::Fp8 | Self::Int8)
     }
 }
@@ -126,13 +126,13 @@ fn encode_e4m3(x: f32) -> u32 {
 
 /// Largest magnitude a scaled code can hold.
 #[cube]
-fn limit(#[comptime] format: u32) -> f32 {
+pub(crate) fn limit(#[comptime] format: u32) -> f32 {
     let value = comptime!(if format == INT8 { 127.0f32 } else { 448.0f32 });
     f32::new(value)
 }
 
 #[cube]
-fn encode(x: f32, #[comptime] n: usize, #[comptime] format: u32) -> u32 {
+pub(crate) fn encode(x: f32, #[comptime] n: usize, #[comptime] format: u32) -> u32 {
     if comptime!(format == F32) {
         u32::reinterpret(x)
     } else if comptime!(format == F16) {
@@ -147,7 +147,7 @@ fn encode(x: f32, #[comptime] n: usize, #[comptime] format: u32) -> u32 {
 }
 
 #[cube]
-fn decode(word: u32, #[comptime] n: usize, #[comptime] format: u32) -> f32 {
+pub(crate) fn decode(word: u32, #[comptime] n: usize, #[comptime] format: u32) -> f32 {
     if comptime!(format == F32) {
         f32::reinterpret(word)
     } else if comptime!(format == F16) {

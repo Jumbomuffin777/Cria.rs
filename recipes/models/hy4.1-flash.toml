@@ -1,0 +1,148 @@
+schema_version = 1
+
+[meta]
+id = "hy4.1-flash"
+family = "hy_v4_flash"
+display_name = "Hy4.1 Flash"
+
+[dimensions]
+vocab_size = 120832
+hidden_size = 3072
+num_layers = 42
+intermediate_size = 13824
+rms_norm_eps = 1e-5
+tie_word_embeddings = false
+max_position_embeddings = 1048576
+
+[decoder]
+layers = [
+    ["picked_attention", "mlp"], ["lookup_1", "picked_attention", "experts"],
+    ["near_attention", "experts"], ["near_attention", "experts"], ["near_attention", "experts"],
+    ["picked_attention", "experts"], ["near_attention", "experts"], ["near_attention", "experts"],
+    ["near_attention", "experts"], ["picked_attention", "experts"], ["near_attention", "experts"],
+    ["lookup_11", "near_attention", "experts"], ["near_attention", "experts"],
+    ["picked_attention", "experts"], ["near_attention", "experts"], ["near_attention", "experts"],
+    ["near_attention", "experts"], ["picked_attention", "experts"], ["near_attention", "experts"],
+    ["near_attention", "experts"], ["near_attention", "experts"],
+    ["lookup_21", "picked_attention", "experts"], ["near_attention", "experts"],
+    ["near_attention", "experts"], ["near_attention", "experts"], ["picked_attention", "experts"],
+    ["near_attention", "experts"], ["near_attention", "experts"], ["near_attention", "experts"],
+    ["picked_attention", "experts"], ["near_attention", "experts"],
+    ["lookup_31", "near_attention", "experts"], ["near_attention", "experts"],
+    ["picked_attention", "experts"], ["near_attention", "experts"], ["near_attention", "experts"],
+    ["near_attention", "experts"], ["picked_attention", "experts"], ["near_attention", "experts"],
+    ["near_attention", "experts"], ["near_attention", "experts"], ["picked_attention", "experts"],
+]
+streams = { count = 4, mixing = { type = "hyper", magnitude = 2.0, least = 1e-6, eps = 1e-5 } }
+
+[decoder.output]
+norm = { eps = 1e-5 }
+
+[decoder.blocks.picked_attention]
+type = "latent_attention"
+norm = { eps = 1e-5 }
+output_norm = { eps = 1e-5 }
+heads = 32
+plain = 192
+rotary = 64
+value = 256
+latent = 512
+query_latent = 1024
+eps = 1e-5
+rope_theta = 1e7
+sink = true
+gate = true
+index = { heads = 16, dim = 128, picks = 2048, group = 4, eps = 1e-5 }
+
+[decoder.blocks.near_attention]
+type = "latent_attention"
+norm = { eps = 1e-5 }
+output_norm = { eps = 1e-5 }
+heads = 64
+plain = 192
+rotary = 64
+value = 256
+latent = 512
+query_latent = 1024
+eps = 1e-5
+rope_theta = 1e4
+window = 512
+sink = true
+gate = true
+
+[decoder.blocks.mlp]
+type = "mlp"
+norm = { eps = 1e-5 }
+output_norm = { eps = 1e-5 }
+hidden = 13824
+activation = "swiglu"
+
+[decoder.blocks.experts]
+type = "moe"
+norm = { eps = 1e-5 }
+output_norm = { eps = 1e-5 }
+experts = 512
+picks = 16
+hidden = 1536
+activation = "swiglu"
+limit = 10.0
+router = { bias = true, normalize = true, scale = 3.998 }
+shared = 1536
+latent = { channels = 1536 }
+
+# The epsilon is the precision of BF16.
+[decoder.blocks.lookup_1]
+type = "lookup"
+norm = { eps = 1e-5, weight = false }
+longest = 3
+dim = 96
+rows = [
+    10312007, 10312021, 10312039, 10312069, 10312091, 10312121, 10312123, 10312147,
+    10312177, 10312187, 10312207, 10312213, 10312229, 10312241, 10312249, 10312259,
+]
+seed = 20014
+pad = 120002
+tokens = 120818
+eps = 0.0078125
+
+[decoder.blocks.lookup_11]
+type = "lookup"
+norm = { eps = 1e-5, weight = false }
+longest = 3
+dim = 96
+rows = [
+    10312277, 10312283, 10312301, 10312343, 10312373, 10312397, 10312409, 10312453,
+    10312457, 10312483, 10312507, 10312513, 10312531, 10312543, 10312567, 10312571,
+]
+seed = 120084
+pad = 120002
+tokens = 120818
+eps = 0.0078125
+
+[decoder.blocks.lookup_21]
+type = "lookup"
+norm = { eps = 1e-5, weight = false }
+longest = 3
+dim = 96
+rows = [
+    10312613, 10312619, 10312633, 10312657, 10312681, 10312699, 10312723, 10312747,
+    10312759, 10312789, 10312811, 10312823, 10312867, 10312873, 10312889, 10312903,
+]
+seed = 220154
+pad = 120002
+tokens = 120818
+eps = 0.0078125
+
+[decoder.blocks.lookup_31]
+type = "lookup"
+norm = { eps = 1e-5, weight = false }
+longest = 3
+dim = 96
+rows = [
+    10312909, 10312919, 10312927, 10312957, 10312979, 10313011, 10313021, 10313057,
+    10313063, 10313117, 10313123, 10313129, 10313161, 10313179, 10313189, 10313201,
+]
+seed = 320224
+pad = 120002
+tokens = 120818
+eps = 0.0078125

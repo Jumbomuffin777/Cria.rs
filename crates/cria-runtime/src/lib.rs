@@ -3,6 +3,7 @@
 //! and real Hugging Face `tokenizers 1.0` + Jinja2 chat template support.
 
 pub mod answer;
+pub mod blocks;
 pub mod chat;
 pub mod executor;
 pub mod expert_cache;
@@ -23,6 +24,7 @@ pub mod tokenizer;
 pub mod tuning;
 
 pub use answer::*;
+pub use blocks::*;
 pub use chat::*;
 pub use executor::*;
 pub use expert_cache::*;

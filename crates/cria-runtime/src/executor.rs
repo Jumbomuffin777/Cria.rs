@@ -34,6 +34,39 @@ pub struct Limits {
     pub recurrent: bool,
 }
 
+impl Limits {
+    /// Whether a step can run these segments.
+    pub fn check(&self, segments: &[Segment<'_>]) -> Result<(), RuntimeError> {
+        let fail = |why: &str| Err(RuntimeError::Model(why.into()));
+        let mut used = vec![false; self.slots];
+        if segments.is_empty() || segments.len() > self.slots {
+            return fail("a step needs one segment per active slot");
+        }
+        for s in segments {
+            if s.slot >= used.len() || std::mem::replace(&mut used[s.slot], true) {
+                return fail("a slot can only have one segment per step");
+            }
+            if s.tokens.is_empty() || s.pos + s.tokens.len() > self.context {
+                return fail("segment outside the context");
+            }
+            if s.certain == 0
+                || s.certain > s.tokens.len()
+                || s.tokens.len() - s.certain > self.drafts
+                || s.replay > self.drafts
+            {
+                return fail("invalid draft counts");
+            }
+            if s.tokens.iter().any(|&t| t as usize >= self.vocab) {
+                return fail("token outside vocabulary");
+            }
+        }
+        if segments.iter().map(|s| s.tokens.len()).sum::<usize>() > self.rows {
+            return fail("too many tokens for one step");
+        }
+        Ok(())
+    }
+}
+
 /// Result of a row that was asked for one.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Output {
@@ -103,6 +136,19 @@ pub trait Executor {
         _segments: &[DraftSegment<'_>],
     ) -> Result<Vec<Prediction>, RuntimeError> {
         Err(RuntimeError::Model("the model has no draft layer".into()))
+    }
+
+    /// Keep the residual stream behind these layers in every step from now on. Drafters that continue
+    /// from hidden states, such as DFlash, need it, and so do comparisons layer by layer.
+    fn watch(&mut self, _layers: &[usize]) -> Result<(), RuntimeError> {
+        Err(RuntimeError::Model(
+            "this engine does not show hidden states".into(),
+        ))
+    }
+
+    /// The watched streams of the last step: every row of the first layer, then of the next.
+    fn watched(&self) -> Result<Vec<Vec<f32>>, RuntimeError> {
+        Ok(Vec::new())
     }
 
     /// Stop or resume moving often used experts to the device. The CPU rounds sums differently, so

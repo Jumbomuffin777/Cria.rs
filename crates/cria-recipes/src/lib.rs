@@ -4,10 +4,13 @@
 //! - [`QuantRecipe`]: top-down per-tensor mixed-precision OCP Microscaling rules.
 //! - [`HardwareRecipe`]: backend, compute capabilities, tiles, multi-GPU policy, and host tiers.
 
+pub mod arch;
+pub mod decoder;
 pub mod hardware;
 pub mod model;
 pub mod quant;
 
+pub use decoder::*;
 pub use hardware::*;
 pub use model::*;
 pub use quant::*;
@@ -126,6 +129,153 @@ mod tests {
             }
         }
         assert!(count >= 5, "expected at least 5 built-in hardware recipes");
+    }
+
+    #[test]
+    fn families_are_found_by_configuration_and_recipe() {
+        for (kind, family) in [
+            ("qwen3_moe", "qwen3_moe"),
+            ("qwen4_moe", "qwen4_moe"),
+            ("muse_glimmer", "muse_glimmer"),
+            ("nemotron_h", "nemotron_h"),
+        ] {
+            let found = arch::detect(&serde_json::json!({ "model_type": kind })).unwrap();
+            assert!(found.families().contains(&family), "{kind}");
+        }
+        assert!(arch::detect(&serde_json::json!({ "model_type": "gpt2" })).is_none());
+        assert!(arch::detect(&serde_json::json!({})).is_none());
+        for file in std::fs::read_dir(recipes_root().join("models")).unwrap() {
+            let model = ModelRecipe::from_file(file.unwrap().path()).unwrap();
+            let family = arch::of(&model);
+            assert!(family.families().contains(&model.meta.family.as_str()));
+        }
+    }
+
+    #[test]
+    fn qwen4_configuration_finds_the_built_in_recipe() {
+        let text = serde_json::json!({
+            "vocab_size": 248320, "hidden_size": 2048, "num_hidden_layers": 40
+        });
+        let mut config = serde_json::json!({ "model_type": "qwen4_moe", "text_config": text });
+        let family = arch::detect(&config).unwrap();
+        let recipe = family.recipe(&config).unwrap();
+        assert_eq!(recipe.meta.id, "qwen4-35b-a3b");
+        assert_eq!(recipe.engine(), Engine::Qwen4);
+        config["text_config"]["num_hidden_layers"] = 41.into();
+        assert!(family.recipe(&config).is_err());
+    }
+
+    /// The recipe files for reading and planning say the same as the published configurations.
+    #[test]
+    fn recipes_match_published_configurations() {
+        for (config, recipe) in [
+            (
+                include_str!("../../cria-ocp/tests/headers/muse-glimmer-1.5-30b-nvfp4.json"),
+                "muse-glimmer-1.5-30b.toml",
+            ),
+            (
+                include_str!("../../cria-ocp/tests/headers/nemotron-cascade-3-30b-a3b.json"),
+                "nemotron-cascade-3-30b-a3b.toml",
+            ),
+            (
+                include_str!("../../cria-ocp/tests/headers/nemotron-dory2-4b-bf16.json"),
+                "nemotron-dory2-4b.toml",
+            ),
+            (
+                include_str!("../../cria-ocp/tests/headers/nemochonk-nano-95b-a7b.json"),
+                "nemochonk-nano-95b-a7b.toml",
+            ),
+            (
+                include_str!("../../cria-ocp/tests/headers/nemochonk-flash-422b-a24b.json"),
+                "nemochonk-flash-422b-a24b.toml",
+            ),
+            (
+                include_str!("../../cria-ocp/tests/headers/hy4.1-flash.json"),
+                "hy4.1-flash.toml",
+            ),
+            (
+                include_str!("../../cria-ocp/tests/headers/deepseek-v4.1-flash.json"),
+                "deepseek-v4.1-flash.toml",
+            ),
+            (
+                include_str!("../../cria-ocp/tests/headers/glm-5.4.json"),
+                "glm-5.4.toml",
+            ),
+        ] {
+            let config: serde_json::Value = serde_json::from_str(config).unwrap();
+            let read = arch::detect(&config).unwrap().recipe(&config).unwrap();
+            read.validate().unwrap();
+            let path = recipes_root().join("models").join(recipe);
+            let written = ModelRecipe::from_file(path).unwrap();
+            assert_eq!(read.engine(), Engine::Blocks);
+            assert_eq!(
+                read.expected_tensor_specs(),
+                written.expected_tensor_specs(),
+                "{recipe}"
+            );
+            let layers = read.dimensions.num_layers;
+            let (a, b) = (&read.dimensions, &written.dimensions);
+            assert_eq!(a.max_position_embeddings, b.max_position_embeddings);
+            let (read, written) = (read.decoder.unwrap(), written.decoder.unwrap());
+            assert!(
+                read.sequence(layers).eq(written.sequence(layers)),
+                "{recipe}"
+            );
+            assert_eq!(read.input_norm, written.input_norm);
+            assert_eq!(read.loops, written.loops);
+            assert_eq!(read.cycles, written.cycles);
+            assert_eq!(read.streams, written.streams);
+            assert_eq!(read.draft, written.draft);
+            assert!(
+                read.draft_sequence().eq(written.draft_sequence()),
+                "{recipe}"
+            );
+            assert_eq!(read.output, written.output);
+        }
+    }
+
+    /// A setting that changes results is never ignored.
+    #[test]
+    fn unknown_settings_are_refused() {
+        let muse = include_str!("../../cria-ocp/tests/headers/muse-glimmer-1.5-30b-nvfp4.json");
+        let mut config: serde_json::Value = serde_json::from_str(muse).unwrap();
+        config["text_config"]["attention_bias"] = true.into();
+        assert!(arch::detect(&config).unwrap().recipe(&config).is_err());
+        let cascade = include_str!("../../cria-ocp/tests/headers/nemotron-cascade-3-30b-a3b.json");
+        let dory = include_str!("../../cria-ocp/tests/headers/nemotron-dory2-4b-bf16.json");
+        for (config, key, value) in [
+            (cascade, "mlp_hidden_act", serde_json::json!("gelu")),
+            (cascade, "n_group", 4.into()),
+            (cascade, "moe_latent_size", 512.into()),
+            (cascade, "hybrid_override_pattern", "MEX".into()),
+            (dory, "recurrent_kv_cache_mode", "first_loop".into()),
+            (dory, "loop_input_mixing", false.into()),
+            (dory, "n_output_layers", 13.into()),
+        ] {
+            let mut config: serde_json::Value = serde_json::from_str(config).unwrap();
+            let family = arch::detect(&config).unwrap();
+            assert!(family.recipe(&config).is_ok());
+            config[key] = value;
+            assert!(family.recipe(&config).is_err(), "{key}");
+        }
+    }
+
+    #[test]
+    fn loops_have_a_limit() {
+        let path = recipes_root().join("models/nemotron-dory2-4b.toml");
+        let mut looped = ModelRecipe::from_file(path).unwrap().decoder.unwrap();
+        assert_eq!([13, 14, 37, 38].map(|l| looped.passes(l)), [1, 4, 4, 1]);
+        looped.set_loop(Some(2), false).unwrap();
+        assert_eq!(looped.passes(14), 2);
+        looped.set_loop(None, true).unwrap();
+        assert_eq!(looped.passes(14), 2);
+        assert!(looped.loops.as_ref().unwrap().share_keys);
+        for passes in [0, 5] {
+            assert!(looped.set_loop(Some(passes), false).is_err());
+        }
+        looped.loops = None;
+        assert!(looped.set_loop(Some(1), false).is_err());
+        assert!(looped.set_loop(None, false).is_ok());
     }
 
     #[test]

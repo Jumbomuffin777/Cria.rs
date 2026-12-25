@@ -8,12 +8,57 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
       - run: cargo test --workspace --locked
       # The tests above built the scripted server that the SDKs talk to.
       - run: |
           python3 -m venv "$RUNNER_TEMP/sdk"
           "$RUNNER_TEMP/sdk/bin/pip" install -q -r crates/cria-server/tests/sdk/requirements.txt
           "$RUNNER_TEMP/sdk/bin/python" -m pytest crates/cria-server/tests/sdk
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+  # Small checkpoints in published layouts, against the official code of each model.
+  reference:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # The test is built while the official code runs.
+      - run: |
+          cargo test -p cria-runtime --test blocks --test chats --locked --no-run &
+          build=$!
+          python3 -m venv "$RUNNER_TEMP/reference"
+          "$RUNNER_TEMP/reference/bin/pip" install -q -r tools/requirements-reference.txt
+          "$RUNNER_TEMP/reference/bin/python" tools/tiny_reference.py "$RUNNER_TEMP/tiny"
+          "$RUNNER_TEMP/reference/bin/python" tools/chat_reference.py "$RUNNER_TEMP/chats"
+          # The code of these models is not in a release yet.
+          "$RUNNER_TEMP/reference/bin/pip" install -q -r tools/requirements-hy4.txt
+          "$RUNNER_TEMP/reference/bin/python" tools/tiny_reference.py "$RUNNER_TEMP/tiny" hy_v4_flash
+          "$RUNNER_TEMP/reference/bin/pip" install -q --force-reinstall --no-deps -r tools/requirements-glm5.txt
+          "$RUNNER_TEMP/reference/bin/python" tools/tiny_reference.py "$RUNNER_TEMP/tiny" glm_loop
+          wait "$build"
+      # With these, a machine with a GPU can run tests/blocks_v05_parity.rs without the official code.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tiny-reference
+          path: ${{ runner.temp }}/tiny
+          retention-days: 14
+      - run: cargo test -p cria-runtime --test blocks --test chats --locked -- --include-ignored --nocapture
+        env:
+          CRIA_TINY: ${{ runner.temp }}/tiny
+          CRIA_CHATS: ${{ runner.temp }}/chats
+  # There is no GPU here. But a software driver can load every small model and compile its kernels.
+  device:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy libvulkan1 mesa-vulkan-drivers
+      - run: cargo test -p cria-cli --features vulkan --test blocks_v05_parity --locked models_load_without_a_gpu -- --ignored --nocapture

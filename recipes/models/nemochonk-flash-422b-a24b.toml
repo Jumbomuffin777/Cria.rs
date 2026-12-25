@@ -1,0 +1,111 @@
+schema_version = 1
+
+[meta]
+id = "nemochonk-flash-422b-a24b"
+family = "nemochonk"
+display_name = "NemoChonk Flash 422B A24B"
+
+[dimensions]
+vocab_size = 262144
+hidden_size = 5632
+num_layers = 92
+intermediate_size = 22528
+rms_norm_eps = 1e-5
+tie_word_embeddings = false
+max_position_embeddings = 1048576
+
+[decoder]
+layers = [
+    ["delta_product"], ["mlp"], ["delta_product"], ["mlp"], ["delta_product"], ["attention"],
+    ["experts"], ["delta_product"], ["experts"], ["delta_product"], ["experts"], ["delta_product"],
+    ["attention"], ["experts"], ["delta_product"], ["experts"], ["delta_product"], ["experts"],
+    ["delta_product"], ["attention"], ["experts"], ["delta_product"], ["experts"],
+    ["delta_product"], ["experts"], ["delta_product"], ["attention"], ["experts"],
+    ["delta_product"], ["experts"], ["delta_product"], ["experts"], ["delta_product"],
+    ["attention"], ["experts"], ["delta_product"], ["experts"], ["delta_product"], ["experts"],
+    ["delta_product"], ["attention"], ["experts"], ["delta_product"], ["experts"],
+    ["delta_product"], ["experts"], ["delta_product"], ["attention"], ["experts"],
+    ["delta_product"], ["experts"], ["delta_product"], ["experts"], ["delta_product"], ["experts"],
+    ["delta_product"], ["attention"], ["experts"], ["delta_product"], ["experts"],
+    ["delta_product"], ["experts"], ["delta_product"], ["attention"], ["experts"],
+    ["delta_product"], ["experts"], ["delta_product"], ["experts"], ["delta_product"],
+    ["attention"], ["experts"], ["delta_product"], ["experts"], ["delta_product"], ["experts"],
+    ["delta_product"], ["attention"], ["experts"], ["delta_product"], ["experts"],
+    ["delta_product"], ["experts"], ["delta_product"], ["attention"], ["experts"],
+    ["delta_product"], ["experts"], ["delta_product"], ["mlp"], ["delta_product"], ["mlp"],
+]
+streams = { count = 3, mixing = { type = "fixed", max_forget = 0.1 } }
+
+[decoder.output]
+norm = { eps = 1e-5 }
+
+[decoder.draft]
+layers = [["draft_attention", "draft_ffn"]]
+norm = { eps = 1e-5 }
+depth = 3
+
+[decoder.blocks.delta_product]
+type = "delta_product"
+norm = { eps = 1e-5 }
+key_heads = 40
+value_heads = 40
+key_dim = 128
+value_dim = 64
+steps = 3
+kernel = 4
+order = "heads_first"
+eps = 1e-5
+floor = -20.0
+
+# Without rotary positions. The recurrent layers tell tokens apart by their order.
+[decoder.blocks.attention]
+type = "attention"
+norm = { eps = 1e-5 }
+heads = 32
+kv_heads = 1
+head_dim = 256
+index = { heads = 8, dim = 128, picks = 2048, eps = 1e-6, rounded = true }
+
+[decoder.blocks.mlp]
+type = "mlp"
+norm = { eps = 1e-5 }
+hidden = 22528
+activation = "squared_relu"
+limit = 16.0
+
+# The router and the picked experts read what the block in front of them read.
+[decoder.blocks.experts]
+type = "moe"
+norm = { eps = 1e-5 }
+experts = 512
+picks = 10
+hidden = 7168
+activation = "squared_relu"
+limit = 16.0
+router = { bias = true, bias_logits = true, normalize = true, scale = 3.16 }
+shared = 7168
+shared_limit = 16.0
+latent = { channels = 1536, eps = 1e-5 }
+early = true
+
+[decoder.blocks.draft_attention]
+type = "attention"
+norm = { eps = 1e-5 }
+heads = 32
+kv_heads = 1
+head_dim = 256
+index = { heads = 8, dim = 128, picks = 2048, eps = 1e-6, rounded = true }
+
+[decoder.blocks.draft_ffn]
+type = "moe"
+norm = { eps = 1e-5 }
+experts = 512
+picks = 10
+hidden = 7168
+activation = "squared_relu"
+limit = 16.0
+router = { bias = true, bias_logits = true, normalize = true, scale = 3.16 }
+shared = 7168
+shared_limit = 16.0
+latent = { channels = 1536, eps = 1e-5 }
+early = false

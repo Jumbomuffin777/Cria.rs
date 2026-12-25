@@ -1,0 +1,3 @@
+# Pull request 52355, which adds GLM-5.4. It has the same version number as the one for Hy4.1, so pip only
+# replaces that with --force-reinstall.
+transformers @ https://github.com/huggingface/transformers/archive/253bd4a79290501c0b8872347e2ce5a15a237566.zip

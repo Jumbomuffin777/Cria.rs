@@ -19,7 +19,7 @@ use cubecl::{prelude::*, server::Handle};
 pub const ABSENT: u32 = u32::MAX;
 
 /// Picks per tile.
-const TILE: usize = 8;
+pub(crate) const TILE: usize = 8;
 
 /// Planes per cube.
 const EXPERT_PLANES: usize = 4;
@@ -88,7 +88,7 @@ fn route_rows(
 /// Collect picks of the same expert. `tiles` starts with the tile count, then holds an expert and
 /// its picks per tile. Tiles are numbered by their first pick.
 #[cube(launch_unchecked)]
-fn group_picks(
+pub(crate) fn group_picks(
     header: &[u32],
     slots: &[u32],
     tiles: &mut [u32],
@@ -154,7 +154,7 @@ fn group_picks(
 
 /// Scale of a block. NVFP4 planes start with their expert's tensor-wide factor.
 #[cube]
-fn block_scale(scales: &[u32], block: u32, expert: u32, count: u32, #[comptime] nv: bool) -> f32 {
+pub(crate) fn block_scale(scales: &[u32], block: u32, expert: u32, count: u32, #[comptime] nv: bool) -> f32 {
     if nv {
         let tensor = f32::reinterpret(scales[(expert * (count / 4u32 + 1u32)) as usize]);
         let word = scales[(expert + 1u32 + block / 4u32) as usize];
@@ -167,7 +167,7 @@ fn block_scale(scales: &[u32], block: u32, expert: u32, count: u32, #[comptime] 
 /// Values of all sixteen codes. Neighboring entries lie in different memory banks, so the lanes of
 /// a plane can look up any mix of codes at once. That is cheaper than assembling each float.
 #[cube]
-fn code_table() -> Shared<[f32]> {
+pub(crate) fn code_table() -> Shared<[f32]> {
     let mut table = Shared::<[f32]>::new_slice(16usize);
     if UNIT_POS < 16u32 {
         table[UNIT_POS as usize] = e2m1_nibble_to_f32_cube(UNIT_POS);
@@ -178,7 +178,7 @@ fn code_table() -> Shared<[f32]> {
 
 /// Decode the low four codes in `bits` into `w`, starting at `at`.
 #[cube]
-fn decode_four(
+pub(crate) fn decode_four(
     table: &Shared<[f32]>,
     w: &mut Array<f32>,
     #[comptime] at: usize,
@@ -194,7 +194,7 @@ fn decode_four(
 
 /// Add four neighboring weights times activations to a running sum.
 #[cube]
-fn add_four(sum: f32, w: &Array<f32>, #[comptime] at: usize, v: Vector<f32, Const<4>>) -> f32 {
+pub(crate) fn add_four(sum: f32, w: &Array<f32>, #[comptime] at: usize, v: Vector<f32, Const<4>>) -> f32 {
     let mut sum = sum;
     sum += w[at] * v.extract(0usize);
     sum += w[at + 1] * v.extract(1usize);
@@ -205,7 +205,7 @@ fn add_four(sum: f32, w: &Array<f32>, #[comptime] at: usize, v: Vector<f32, Cons
 
 /// Expert and picks of tile `t`. Without grouping, every pick is its own tile.
 #[cube]
-fn open_tile(tiles: &[u32], picks: &mut Array<u32>, t: u32, #[comptime] tile: usize) -> u32 {
+pub(crate) fn open_tile(tiles: &[u32], picks: &mut Array<u32>, t: u32, #[comptime] tile: usize) -> u32 {
     if comptime!(tile > 1) {
         let entry = (1u32 + t * (tile as u32 + 1u32)) as usize;
         #[unroll]
@@ -220,7 +220,7 @@ fn open_tile(tiles: &[u32], picks: &mut Array<u32>, t: u32, #[comptime] tile: us
 }
 
 #[cube]
-fn tile_count(header: &[u32], tiles: &[u32], #[comptime] k: usize, #[comptime] tile: usize) -> u32 {
+pub(crate) fn tile_count(header: &[u32], tiles: &[u32], #[comptime] k: usize, #[comptime] tile: usize) -> u32 {
     if comptime!(tile > 1) {
         tiles[0]
     } else {
