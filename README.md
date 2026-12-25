@@ -1,6 +1,8 @@
 # cria.rs
 
 > **v0.4** serves many requests at once and speaks the chat APIs of OpenAI and Anthropic. It adds batched steps, chunked prompts, guesses from the model's own draft layer, tuned kernels and recorded steps. See [the server](docs/server.md), [how it schedules and plans](docs/serving.md), [the measurements](docs/v0.4-benchmarks.md) and [validation and limits](docs/stabilization.md).
+>
+> **v0.5** adds more text models, which are described as lists of blocks. Only Qwen4 has been checked with real weights. [Which models run, and how sure that is](docs/models.md) has the details.
 
 **cria.rs** is a Rust-native universal **OCP Microscaling** (`MXFP4` / `MXFP6` / `MXFP8` / `NVFP4` / `BF16`) intake, asymmetric multi-GPU & 3-tier memory planner, and cross-vendor LLM inference runtime powered by **CubeCL**.
 

@@ -202,7 +202,7 @@ fn nemochonk_nano_95b_a7b() {
     assert_eq!(kept(&source, QuantFormat::Bf16), 940);
     dry_run(&source, &model);
     for name in [
-        "layers.6.routed_expert_down_proj.weight",
+        "layers.5.routed_expert_down_proj.weight",
         "layers.5.attention.indexer.weights_proj.weight",
     ] {
         notices_changes(&tensors, &model, name);

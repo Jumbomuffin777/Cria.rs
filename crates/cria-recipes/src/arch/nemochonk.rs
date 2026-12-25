@@ -402,22 +402,23 @@ fn weight_name(model: &ModelRecipe, name: &str) -> Option<String> {
     let decoder = model.decoder.as_ref()?;
     let is_draft = name.starts_with("mtp_");
     let (layer, rest) = layer_of(name.strip_prefix("mtp_").unwrap_or(name))?;
-    // Every published layer is one block. Only the draft layers have two, and their names tell which.
+    // Names tell which kind of block they belong to. Draft layers have one of each. Otherwise every
+    // block has a number, but those with experts are stored under that of the block in front of them.
     let is_mixer = rest.starts_with("attention");
+    let fits = |block: &Block| (block.op.part() != "mlp") == is_mixer;
     let (prefix, block) = if is_draft {
         let mut blocks = decoder.draft_sequence().filter(|(l, _)| *l == layer);
-        let (_, block) = blocks.find(|(_, b)| (b.op.part() != "mlp") == is_mixer)?;
+        let (_, block) = blocks.find(|(_, block)| fits(block))?;
         (Decoder::draft_prefix(layer, block), block)
     } else {
-        if layer >= model.dimensions.num_layers {
-            return None;
-        }
-        let block = decoder.layer(layer).next()?;
+        let last = if is_mixer { layer } else { layer + 1 };
+        let mut layers = (layer..=last).filter(|&l| l < model.dimensions.num_layers);
+        let (layer, block) = layers.find_map(|l| {
+            let block = decoder.layer(l).next()?;
+            fits(block).then_some((l, block))
+        })?;
         (Decoder::prefix(layer, block), block)
     };
-    if (block.op.part() != "mlp") != is_mixer {
-        return None;
-    }
     let of_attention = matches!(block.op, Op::Attention(_));
     let part = match rest {
         "attention_norm.weight" | "ffn_norm.weight" => "input_norm.weight".to_string(),

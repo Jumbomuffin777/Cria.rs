@@ -259,7 +259,8 @@ def nemochonk(folder, large):
     c.bf16("norm.weight", (dim,), center=1.0)
     c.bf16("wide_residual_readout.read_logit", (3,), spread=1.0)
     for i, kind in enumerate(pattern):
-        layer = f"layers.{i}"
+        # Blocks with experts are published under the number of the block in front of them.
+        layer = f"layers.{i - 1 if kind == 'E' else i}"
         part = "attention" if kind in "M*" else "ffn"
         c.bf16(f"{layer}.{part}_norm.weight", (dim,), center=1.0)
         connection = f"{layer}.{part}_connection"

@@ -136,7 +136,8 @@ pub fn write(dir: &Path) {
     c.bf16("norm.weight", &[HIDDEN], 1.0, 0.1);
     c.bf16("wide_residual_readout.read_logit", &[3], 0.0, 1.0);
     for (l, kind) in PATTERN.chars().enumerate() {
-        let layer = format!("layers.{l}");
+        // Blocks with experts are published under the number of the block in front of them.
+        let layer = format!("layers.{}", if kind == 'E' { l - 1 } else { l });
         let part = if "M*".contains(kind) {
             "attention"
         } else {
