@@ -7,6 +7,7 @@
 use super::stream::{Added, NormWeights, Reading, Stream};
 use crate::batch::{OUTPUTS, PLANES, ROWS, Step, UNITS, arg, cube_sum};
 use crate::ops::dequant::exp_neg_cube;
+use crate::rows::row_sum;
 use cubecl::{prelude::*, server::Handle};
 
 /// Values that describe a weight beside its row of the matrix: a factor, an offset, and the largest
@@ -254,7 +255,7 @@ fn weigh_rows(
         let plane = UNIT_POS_Y as usize * (products + 1);
         #[unroll]
         for p in 0..products + 1 {
-            let own = plane_sum(sums[p]);
+            let own = row_sum(sums[p]);
             if UNIT_POS_X == 0u32 {
                 parts[plane + p] = own;
             }

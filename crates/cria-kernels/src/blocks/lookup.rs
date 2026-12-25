@@ -5,6 +5,7 @@
 
 use crate::batch::{PLANES, ROWS, Step, UNITS, arg};
 use crate::ops::dequant::exp_neg_cube;
+use crate::rows::row_sum;
 use cubecl::{prelude::*, server::Handle};
 
 /// Sums over all channels that a stream needs before it can change.
@@ -67,7 +68,7 @@ fn take_rows(
     let plane = UNIT_POS_Y as usize * SUMS;
     #[unroll]
     for i in 0..SUMS {
-        let own = plane_sum(sums[i]);
+        let own = row_sum(sums[i]);
         if UNIT_POS_X == 0u32 {
             parts[plane + i] = own;
         }

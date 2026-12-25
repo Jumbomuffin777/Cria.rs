@@ -4,6 +4,7 @@ use crate::batch::arg;
 use crate::batch::gemm::{Geometry, ROW_GROUP, RowCount};
 use crate::batch::moe::{add_four, code_table, decode_four};
 use crate::ops::dequant::{e4m3_byte_to_f32_cube, load_ue8m0_scale};
+use crate::rows::row_sum;
 use cubecl::{prelude::*, server::Handle};
 use std::cmp::min;
 
@@ -94,7 +95,7 @@ fn four_bit_product(
     }
     #[unroll]
     for i in 0..run * tile {
-        let total = plane_sum(acc[i]);
+        let total = row_sum(acc[i]);
         if UNIT_POS_X == 0u32 {
             let row = first + (i / tile) as u32;
             if row < m {

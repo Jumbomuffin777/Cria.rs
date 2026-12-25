@@ -11,6 +11,7 @@ use crate::batch::moe::{
 use crate::batch::{PLANES, ROWS, Step, UNITS, arg};
 use crate::ops::dequant::{bf16_u16_to_f32_cube, e4m3_byte_to_f32_cube, exp_neg_cube};
 use crate::recurrent::softplus_cube;
+use crate::rows::row_sum;
 use cubecl::{prelude::*, server::Handle};
 
 /// Planes per cube.
@@ -255,10 +256,10 @@ fn hidden_tiles(
         if picks[i] != ABSENT {
             #[unroll]
             for r in 0..run {
-                let up_sum = plane_sum(ups[i * run + r]);
+                let up_sum = row_sum(ups[i * run + r]);
                 let mut gate_sum = 0.0f32;
                 if gated {
-                    gate_sum = plane_sum(gates[i * run + r]);
+                    gate_sum = row_sum(gates[i * run + r]);
                 }
                 if UNIT_POS_X == 0u32 {
                     let to = picks[i] * inner + first + r as u32;
@@ -344,7 +345,7 @@ fn output_tiles(
             let weight = weights[picks[i] as usize];
             #[unroll]
             for r in 0..run {
-                let sum = plane_sum(sums[i * run + r]);
+                let sum = row_sum(sums[i * run + r]);
                 if UNIT_POS_X == 0u32 {
                     let row = first + r as u32;
                     if row < h {

@@ -10,6 +10,7 @@ use crate::batch::recurrent::{Place, StateBuffer};
 use crate::batch::{PLANES, SEGMENT_WORDS, SEGMENTS, Step, UNITS, arg};
 use crate::ops::dequant::exp_neg_cube;
 use crate::recurrent::softplus_cube;
+use crate::rows::row_sum;
 use cubecl::{prelude::*, server::Handle};
 
 /// Added to the squared length of keys and queries.
@@ -68,7 +69,7 @@ fn unit_vector(to: &mut Array<f32>, mixed: &Shared<[f32]>, from: u32, #[comptime
         to[m] = v;
         square += v * v;
     }
-    let gain = 1.0f32 / f32::sqrt(plane_sum(square) + TINY);
+    let gain = 1.0f32 / f32::sqrt(row_sum(square) + TINY);
     #[unroll]
     for m in 0..parts {
         to[m] *= gain;
@@ -218,7 +219,7 @@ fn delta_rows(
                     have += matrix[c * parts + m] * key[m];
                 }
                 let want = mixed[(values + c as u32) as usize];
-                let delta = share * (want - plane_sum(have));
+                let delta = share * (want - row_sum(have));
                 #[unroll]
                 for m in 0..parts {
                     matrix[c * parts + m] += delta * key[m];
@@ -233,7 +234,7 @@ fn delta_rows(
             for m in 0..parts {
                 sum += matrix[c * parts + m] * key[m];
             }
-            let y = plane_sum(sum) / root;
+            let y = row_sum(sum) / root;
             if live && UNIT_POS_X == c as u32 {
                 out[(row * gates + h * dv as u32 + mine + c as u32) as usize] = y;
             }

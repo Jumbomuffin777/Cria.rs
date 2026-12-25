@@ -11,6 +11,7 @@ use super::round::{FP8, e4m3_exponent, power};
 use crate::batch::attention::{PAGE, decode, encode};
 use crate::batch::{PLANES, ROW_WORDS, ROWS, Step, UNITS, arg};
 use crate::ops::dequant::exp_neg_cube;
+use crate::rows::{row_count, row_max, row_sum};
 use cubecl::{prelude::*, server::Handle};
 
 /// Sizes of an index.
@@ -135,7 +136,7 @@ fn prepare_vectors(
                 sum += keys[(at + i) as usize];
                 i += 32u32;
             }
-            mean = plane_sum(sum) / (n as f32);
+            mean = row_sum(sum) / (n as f32);
         }
         let mut square = 0.0f32;
         let mut i = UNIT_POS_X;
@@ -144,7 +145,7 @@ fn prepare_vectors(
             square += v * v;
             i += 32u32;
         }
-        let gain = 1.0f32 / f32::sqrt(plane_sum(square) / (n as f32) + eps);
+        let gain = 1.0f32 / f32::sqrt(row_sum(square) / (n as f32) + eps);
         let entry = (row * ROW_WORDS as u32) as usize;
         let (slot, pos) = (rows[entry], rows[entry + 1]);
         let page = table[(slot * table_stride + pos / PAGE as u32) as usize] * page_words;
@@ -158,7 +159,7 @@ fn prepare_vectors(
                 high = select(v > high, v, high);
                 i += 32u32;
             }
-            let exponent = e4m3_exponent(plane_max(high));
+            let exponent = e4m3_exponent(row_max(high));
             let inverse = power(254u32 - exponent);
             let to = page + first + place * (words + 1u32);
             let mut word = UNIT_POS_X;
@@ -202,7 +203,7 @@ fn prepare_vectors(
             high = select(v > high, v, high);
             i += 32u32;
         }
-        let exponent = e4m3_exponent(plane_max(high));
+        let exponent = e4m3_exponent(row_max(high));
         let scale = power(exponent);
         let inverse = power(254u32 - exponent);
         let mut i = UNIT_POS_X;
@@ -279,8 +280,8 @@ fn pool_rows(
         #[unroll]
         for t in 0..group {
             let place = weights[(places + t as u32 * n + c) as usize];
-            let score = plane_sum(scores[t]) + place;
-            values[t] = plane_sum(values[t]);
+            let score = row_sum(scores[t]) + place;
+            values[t] = row_sum(values[t]);
             scores[t] = score;
             high = select(score > high, score, high);
         }
@@ -419,7 +420,7 @@ fn score_tokens(
     let mut total = 0.0f32;
     #[unroll]
     for h in 0..heads {
-        let dot = plane_sum(dots[h]);
+        let dot = row_sum(dots[h]);
         let positive = select(dot > 0.0f32, dot, 0.0f32);
         total += positive * scale * weights[(own + h as u32) as usize];
     }
@@ -566,7 +567,7 @@ fn select_tokens(
             above += select(bits >= candidate, 1u32, 0u32);
         }
         let set = (n % 2u32) as usize * PLANES;
-        let own = plane_sum(above);
+        let own = row_count(above);
         if UNIT_POS_X == 0u32 {
             sums[set + UNIT_POS_Y as usize] = own;
         }

@@ -9,6 +9,7 @@ use crate::batch::recurrent::{Place, StateBuffer};
 use crate::batch::{PLANES, SEGMENT_WORDS, SEGMENTS, Step, UNITS, arg};
 use crate::ops::dequant::exp_neg_cube;
 use crate::recurrent::softplus_cube;
+use crate::rows::row_sum;
 use cubecl::{prelude::*, server::Handle};
 
 /// Values per head in [`MambaWeights::heads`].
@@ -153,7 +154,7 @@ fn mamba_rows(
                 vector[c * parts + m] = v;
                 sum += v * output[m];
             }
-            let y = plane_sum(sum) + skip * x;
+            let y = row_sum(sum) + skip * x;
             if live && UNIT_POS_X == c as u32 {
                 out[(row * inner + h * d as u32 + mine + c as u32) as usize] = y;
             }

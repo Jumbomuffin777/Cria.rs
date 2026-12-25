@@ -2,6 +2,7 @@
 
 use crate::batch::attention::{decode, encode};
 use crate::batch::{ROWS, Step, arg};
+use crate::rows::row_max;
 use cubecl::{prelude::*, server::Handle};
 
 pub(super) const FP8: u32 = 2;
@@ -80,7 +81,7 @@ fn round_rows(header: &[u32], x: &mut [f32], n: u32, least: f32, #[comptime] fou
     }
     let at = (row * n + block * BLOCK as u32 + UNIT_POS_X) as usize;
     let v = x[at];
-    let high = plane_max(size(v));
+    let high = row_max(size(v));
     let high = select(high > least, high, least);
     if four_bit {
         let scale = power(e2m1_exponent(high));

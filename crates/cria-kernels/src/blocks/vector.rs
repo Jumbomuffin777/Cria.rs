@@ -9,6 +9,7 @@ use super::round::{FP8, decode_e2m1, e2m1_exponent, e4m3_exponent, encode_e2m1, 
 use crate::batch::attention::{PAGE, PageFormat, decode, encode};
 use crate::batch::{ROW_WORDS, ROWS, Step, UNITS, arg};
 use crate::ops::dequant::exp_neg_cube;
+use crate::rows::{row_max, row_sum};
 use cubecl::{prelude::*, server::Handle};
 
 /// Channels that a lane takes at once: two words of E4M3 codes, or one of E2M1 codes.
@@ -167,7 +168,7 @@ fn keep_rows(
         square += v * v;
         i += 32u32;
     }
-    let gain = 1.0f32 / f32::sqrt(plane_sum(square) / (n as f32) + eps);
+    let gain = 1.0f32 / f32::sqrt(row_sum(square) / (n as f32) + eps);
     if keeps {
         let entry = (row * ROW_WORDS as u32) as usize;
         let (slot, pos) = (rows[entry], rows[entry + 1]);
@@ -193,7 +194,7 @@ fn keep_rows(
                 let own = size(value);
                 high = select(own > high, own, high);
             }
-            let exponent = e4m3_exponent(plane_max(high));
+            let exponent = e4m3_exponent(row_max(high));
             let scale = power(exponent);
             if inside {
                 let mut codes = 0u32;
@@ -337,7 +338,7 @@ fn pool_rows(
         square += v * v;
         c += 32u32;
     }
-    let gain = 1.0f32 / f32::sqrt(plane_sum(square) / (dim as f32) + eps);
+    let gain = 1.0f32 / f32::sqrt(row_sum(square) / (dim as f32) + eps);
     let mut c = UNIT_POS_X;
     while c < dim {
         out[(row * dim + c) as usize] *= gain * factors[c as usize];
@@ -404,7 +405,7 @@ fn store_groups(
                 let own = size(value);
                 high = select(own > high, own, high);
             }
-            let code = encode(plane_max(high) / 6.0f32, 0usize, FP8);
+            let code = encode(row_max(high) / 6.0f32, 0usize, FP8);
             let scale = decode(code, 0usize, FP8);
             if inside {
                 let mut word_codes = 0u32;
@@ -431,7 +432,7 @@ fn store_groups(
             square += v * v;
             i += 32u32;
         }
-        let gain = 1.0f32 / f32::sqrt(plane_sum(square) / (n as f32) + eps);
+        let gain = 1.0f32 / f32::sqrt(row_sum(square) / (n as f32) + eps);
         let to = page + keys_at + place * n;
         // A lane has one channel of every block.
         let mut i = UNIT_POS_X;
@@ -448,7 +449,7 @@ fn store_groups(
                 rotary,
                 gain,
             );
-            let scale = power(e2m1_exponent(plane_max(size(v))));
+            let scale = power(e2m1_exponent(row_max(size(v))));
             let v = decode_e2m1(encode_e2m1(v / scale)) * scale;
             pages[(to + i) as usize] = u32::reinterpret(v);
             i += 32u32;
@@ -589,7 +590,7 @@ fn attend_rows(
         }
         #[unroll]
         for h in 0..own {
-            let score = plane_sum(dot[h]) / root;
+            let score = row_sum(dot[h]) / root;
             if score > high[h] {
                 let shrink = exp_neg_cube(score - high[h]);
                 sum[h] *= shrink;

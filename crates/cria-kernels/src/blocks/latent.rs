@@ -11,6 +11,7 @@ use super::round::{FP8, power};
 use crate::batch::attention::{PAGE, PageFormat, decode, encode, limit};
 use crate::batch::{PLANES, ROW_WORDS, ROWS, Step, UNITS, arg};
 use crate::ops::dequant::{bf16_u16_to_f32_cube, exp_neg_cube};
+use crate::rows::{row_max, row_sum};
 use cubecl::{prelude::*, server::Handle};
 
 /// Sizes of latent attention.
@@ -148,7 +149,7 @@ fn keep_rows(
         square += v * v;
         i += 32u32;
     }
-    let gain = 1.0f32 / f32::sqrt(plane_sum(square) / (n as f32) + eps);
+    let gain = 1.0f32 / f32::sqrt(row_sum(square) / (n as f32) + eps);
     if keeps {
         let entry = (row * ROW_WORDS as u32) as usize;
         let (slot, pos) = (rows[entry], rows[entry + 1]);
@@ -178,8 +179,8 @@ fn keep_rows(
                 rotary_high = select(turned > rotary_high, turned, rotary_high);
                 i += 32u32;
             }
-            let latent_high = plane_max(latent_high);
-            let rotary_high = plane_max(rotary_high);
+            let latent_high = row_max(latent_high);
+            let rotary_high = row_max(rotary_high);
             latent_scale = select(latent_high > 0.0f32, latent_high / limit(format), 1.0f32);
             rotary_scale = select(rotary_high > 0.0f32, rotary_high / limit(format), 1.0f32);
             if UNIT_POS_X == 0u32 {
@@ -298,7 +299,7 @@ fn head_rows(
             j += 32u32;
         }
     }
-    let mut y = plane_sum(sum);
+    let mut y = row_sum(sum);
     if gated {
         y /= 1.0f32 + exp_neg_cube(gates[(row * width + gates_at + o) as usize]);
     }
@@ -503,7 +504,7 @@ fn attend_rows(
         }
         #[unroll]
         for h in 0..own {
-            let score = plane_sum(dot[h]) / root;
+            let score = row_sum(dot[h]) / root;
             if score > high[h] {
                 let shrink = exp_neg_cube(score - high[h]);
                 sum[h] *= shrink;

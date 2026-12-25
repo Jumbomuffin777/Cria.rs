@@ -86,7 +86,7 @@ fn cuda() -> Client {
 
 #[cfg(feature = "vulkan")]
 fn vulkan() -> Client {
-    vulkan_on(cubecl::device::WgpuDeviceKind::DiscreteGpu(0))
+    vulkan_on(cubecl::device::WgpuDeviceKind::DefaultDevice)
 }
 
 #[cfg(feature = "vulkan")]

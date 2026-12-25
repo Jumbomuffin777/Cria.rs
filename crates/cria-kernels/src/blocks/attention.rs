@@ -9,6 +9,7 @@ use super::index::IndexShape;
 use crate::batch::attention::{PAGE, PageFormat, decode, encode, limit};
 use crate::batch::{PLANES, ROW_WORDS, ROWS, Step, arg};
 use crate::ops::dequant::exp_neg_cube;
+use crate::rows::{row_max, row_sum};
 use cubecl::{prelude::*, server::Handle};
 
 /// What the heads of a block do.
@@ -145,7 +146,7 @@ fn prepare_heads(
             sum += v * v;
             j += 32u32;
         }
-        gain = 1.0f32 / f32::sqrt(plane_sum(sum) / (d as f32) + eps);
+        gain = 1.0f32 / f32::sqrt(row_sum(sum) / (d as f32) + eps);
     }
     gain = select(is_query, gain * query_scale, gain);
 
@@ -180,8 +181,8 @@ fn prepare_heads(
                 value_max = select(v > value_max, v, value_max);
                 i += 32u32;
             }
-            let key_max = plane_max(key_max);
-            let value_max = plane_max(value_max);
+            let key_max = row_max(key_max);
+            let value_max = row_max(value_max);
             key_scale = select(key_max > 0.0f32, key_max / limit(format), 1.0f32);
             value_scale = select(value_max > 0.0f32, value_max / limit(format), 1.0f32);
             if UNIT_POS_X == 0u32 {
@@ -313,7 +314,7 @@ fn attend_heads(
         }
         #[unroll]
         for h in 0..own {
-            let score = plane_sum(dot[h]) * key_scale / root;
+            let score = row_sum(dot[h]) * key_scale / root;
             if score > high[h] {
                 let shrink = exp_neg_cube(score - high[h]);
                 sum[h] *= shrink;
