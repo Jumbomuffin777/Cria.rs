@@ -3,7 +3,8 @@
 use crate::batch::{OUTPUTS, PLANES, ROWS, Step, UNITS, arg, cube_sum};
 use cubecl::{prelude::*, server::Handle};
 
-/// The stream after a block's output was added. `gain` normalizes the output.
+/// The stream after a block's output was added. `gain` normalizes the output, and `factors` weight its
+/// channels.
 #[cube]
 #[allow(clippy::too_many_arguments)]
 fn advanced(
@@ -14,9 +15,9 @@ fn advanced(
     i: u32,
     gain: f32,
     #[comptime] add: bool,
-    #[comptime] normed: bool,
+    #[comptime] weighted: bool,
 ) -> f32 {
-    if comptime!(add && normed) {
+    if comptime!(add && weighted) {
         old + delta[at as usize] * gain * factors[i as usize]
     } else if comptime!(add) {
         old + delta[at as usize]
@@ -37,13 +38,16 @@ fn advance_rows(
     delta_factors: &[f32],
     x: &mut [f32],
     factors: &[f32],
+    shift: &[f32],
     out: &mut [f32],
     h: u32,
     delta_eps: f32,
     eps: f32,
     #[comptime] add: bool,
     #[comptime] normed: bool,
+    #[comptime] weighted: bool,
     #[comptime] read: bool,
+    #[comptime] shifted: bool,
     #[comptime] gather: bool,
 ) {
     let entry = CUBE_POS_X;
@@ -77,7 +81,7 @@ fn advance_rows(
     let mut i = UNIT_POS;
     while i < h {
         let old = x[(line + i) as usize];
-        let v = advanced(old, delta, delta_factors, line + i, i, gain, add, normed);
+        let v = advanced(old, delta, delta_factors, line + i, i, gain, add, weighted);
         if comptime!(add && !gather) {
             x[(line + i) as usize] = v;
         }
@@ -91,11 +95,15 @@ fn advance_rows(
         while i < h {
             let old = x[(line + i) as usize];
             let v = if gather {
-                advanced(old, delta, delta_factors, line + i, i, gain, add, normed)
+                advanced(old, delta, delta_factors, line + i, i, gain, add, weighted)
             } else {
                 old
             };
-            out[(to + i) as usize] = v * inv * factors[i as usize];
+            let mut y = v * inv * factors[i as usize];
+            if shifted {
+                y += shift[i as usize];
+            }
+            out[(to + i) as usize] = y;
             i += UNITS as u32;
         }
     }
@@ -105,14 +113,18 @@ fn advance_rows(
 #[derive(Debug, Clone)]
 pub struct NormWeights {
     pub factors: Handle,
+    /// Added to every channel afterwards.
+    pub shift: Option<Handle>,
     pub eps: f32,
 }
 
-/// A block's output, `[rows, hidden]`, and its norm.
+/// A block's output, `[rows, hidden]`, and its norm or just a factor per channel.
 #[derive(Debug, Clone, Copy)]
 pub struct Added<'a> {
     pub delta: &'a Handle,
     pub norm: Option<&'a NormWeights>,
+    /// Factors without a norm. Not used beside one.
+    pub gain: Option<&'a Handle>,
 }
 
 /// The stream `x` of all rows: `[rows, hidden]`.
@@ -141,10 +153,10 @@ impl Stream {
         let (h, none) = (self.hidden, &self.unused);
         let n = s.max_rows * h;
         let norm = added.and_then(|a| a.norm);
-        let factors = |norm: Option<&NormWeights>| match norm {
-            Some(norm) => arg(&norm.factors, h),
-            None => arg(none, 1),
-        };
+        let gain = norm.map(|n| &n.factors);
+        let gain = gain.or(added.and_then(|a| a.gain));
+        let shift = read.and_then(|n| n.shift.as_ref());
+        let vector = |v: Option<&Handle>| v.map_or(arg(none, 1), |v| arg(v, h));
         unsafe {
             advance_rows::launch_unchecked(
                 c,
@@ -153,16 +165,19 @@ impl Stream {
                 s.header_arg(),
                 s.outputs_arg(),
                 added.map_or(arg(none, 1), |a| arg(a.delta, n)),
-                factors(norm),
+                vector(gain),
                 arg(&self.x, n),
-                factors(read),
+                vector(read.map(|n| &n.factors)),
+                vector(shift),
                 arg(&self.normed, n),
                 h as u32,
                 norm.map_or(0.0, |n| n.eps),
                 read.map_or(0.0, |n| n.eps),
                 added.is_some(),
                 norm.is_some(),
+                gain.is_some(),
                 read.is_some(),
+                shift.is_some(),
                 gather,
             );
         }

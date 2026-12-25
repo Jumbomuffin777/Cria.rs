@@ -19,7 +19,38 @@ pub struct Decoder {
     /// Norm of the token embeddings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_norm: Option<Norm>,
+    /// Layers in the middle that run more than once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loops: Option<Loops>,
     pub output: Output,
+}
+
+/// Elastic latent recurrence: some layers run several times over the same tokens, which improves the
+/// result without more weights. The number of passes can be chosen freely up to a limit.
+///
+/// Every pass reads the state of the last one plus the output of the layers before the loop. What the
+/// layers make of it moves the state a learned part of the way. All blocks from the loop on are told
+/// which pass it is: their input is scaled, shifted and run through a small adapter, and their output
+/// is scaled.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Loops {
+    /// First layer of the loop, and how many layers it has.
+    pub first: usize,
+    pub layers: usize,
+    pub passes: usize,
+    /// Most passes that the model was trained with.
+    pub most: usize,
+    /// Let all passes of an attention block share one set of keys and values. They are then those of
+    /// the last pass. That saves memory, but it is not what the model was trained with, and an answer
+    /// can depend on how its prompt was split.
+    #[serde(default)]
+    pub share_keys: bool,
+    /// Channels of the vector that stands for a pass.
+    pub condition: usize,
+    /// Rank of the adapters.
+    pub adapter: usize,
+    /// Epsilon of the norm in front of the second and later passes.
+    pub eps: f64,
 }
 
 /// RMS norm over the channels.
@@ -60,6 +91,7 @@ pub struct Block {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Op {
     Attention(Attention),
+    DeltaProduct(DeltaProduct),
     Mamba2(Mamba2),
     Mlp(Mlp),
     Moe(Moe),
@@ -86,6 +118,38 @@ pub struct Attention {
     /// Multiply the output of the heads with `sigmoid(gate_proj * input)`.
     #[serde(default)]
     pub gate: bool,
+}
+
+/// Gated DeltaProduct: every value head has a matrix that maps keys to values. For each token the matrix
+/// fades once, takes up several pairs of keys and values one after another, and is read with a query. A
+/// short causal convolution runs before it.
+///
+/// With one pair per token this is Gated DeltaNet.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeltaProduct {
+    pub key_heads: usize,
+    /// Value heads. Neighbors share keys and queries.
+    pub value_heads: usize,
+    pub key_dim: usize,
+    pub value_dim: usize,
+    /// Pairs of keys and values per token.
+    pub steps: usize,
+    /// Tokens that the convolution sees.
+    pub kernel: usize,
+    pub order: StepOrder,
+    /// Epsilon of the norm behind the gates, which every key head has for its values.
+    pub eps: f64,
+}
+
+/// How projected keys, values and update strengths are laid out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepOrder {
+    /// All heads of the first pair come first. One convolution tensor has the channels of the values,
+    /// then of the keys, then of the queries.
+    StepsFirst,
+    /// All pairs of the first head come first. Queries, keys and values have convolutions of their own.
+    HeadsFirst,
 }
 
 /// Mamba-2: every head has a state vector per channel, which fades and takes up its input. A short
@@ -169,7 +233,7 @@ impl Op {
     pub fn part(&self) -> &'static str {
         match self {
             Self::Attention(_) => "self_attn",
-            Self::Mamba2(_) => "linear_attn",
+            Self::DeltaProduct(_) | Self::Mamba2(_) => "linear_attn",
             Self::Mlp(_) | Self::Moe(_) => "mlp",
         }
     }
@@ -185,6 +249,18 @@ impl Op {
                     || a.window == Some(0)
                 {
                     return invalid("invalid attention dimensions");
+                }
+            }
+            Self::DeltaProduct(p) => {
+                if p.key_heads == 0
+                    || p.value_heads == 0
+                    || p.key_dim == 0
+                    || p.value_dim == 0
+                    || p.steps == 0
+                    || !p.value_heads.is_multiple_of(p.key_heads)
+                    || p.kernel < 2
+                {
+                    return invalid("invalid DeltaProduct dimensions");
                 }
             }
             Self::Mamba2(m) => {
@@ -234,6 +310,38 @@ impl Op {
                     add("q_norm.weight", &[a.head_dim], Norm);
                     add("k_norm.weight", &[a.head_dim], Norm);
                 }
+            }
+            Self::DeltaProduct(p) => {
+                let (keys, values) = (p.keys(), p.values());
+                for (name, rows) in [
+                    ("z", values),
+                    ("q", keys),
+                    ("k", p.steps * keys),
+                    ("v", p.steps * values),
+                    ("a", p.value_heads),
+                    ("b", p.steps * p.value_heads),
+                ] {
+                    add(&format!("{name}_proj.weight"), &[rows, h], LinearAttention);
+                }
+                match p.order {
+                    StepOrder::StepsFirst => {
+                        let shape = [p.mixed(), 1, p.kernel];
+                        add("conv1d.weight", &shape, LinearAttention);
+                    }
+                    StepOrder::HeadsFirst => {
+                        for (name, rows) in
+                            [("q", keys), ("k", p.steps * keys), ("v", p.steps * values)]
+                        {
+                            let name = format!("{name}_conv1d.weight");
+                            add(&name, &[rows, p.kernel], LinearAttention);
+                        }
+                    }
+                }
+                for name in ["A_log", "dt_bias"] {
+                    add(name, &[p.value_heads], LinearAttention);
+                }
+                add("norm.weight", &[values], Norm);
+                add("out_proj.weight", &[h, values], LinearAttention);
             }
             Self::Mamba2(m) => {
                 let inner = m.inner();
@@ -286,6 +394,28 @@ impl Activation {
             matrices.insert(0, ("gate", hidden, h));
         }
         matrices
+    }
+}
+
+impl DeltaProduct {
+    /// Channels of all key heads.
+    pub fn keys(&self) -> usize {
+        self.key_heads * self.key_dim
+    }
+
+    /// Channels of all value heads.
+    pub fn values(&self) -> usize {
+        self.value_heads * self.value_dim
+    }
+
+    /// Channels that go through the convolution: queries, and all pairs of keys and values.
+    pub fn mixed(&self) -> usize {
+        self.keys() + self.steps * (self.keys() + self.values())
+    }
+
+    /// Rows of all input projections: gates, the convolution's channels, decays and update strengths.
+    pub fn inputs(&self) -> usize {
+        self.values() + self.mixed() + self.value_heads * (1 + self.steps)
     }
 }
 
@@ -345,7 +475,45 @@ impl Decoder {
                 return invalid(format!("a layer cannot consist of the blocks {names:?}"));
             }
         }
+        if let Some(l) = &self.loops {
+            let single = (l.first..layers).all(|layer| self.layer(layer).count() == 1);
+            if l.layers == 0
+                || l.first + l.layers > layers
+                || !(1..=l.most).contains(&l.passes)
+                || l.condition == 0
+                || !l.condition.is_multiple_of(2)
+                || l.adapter == 0
+                || !single
+            {
+                return invalid("invalid loop over layers");
+            }
+        }
         self.blocks.values().try_for_each(|block| block.op.check())
+    }
+
+    /// How often `layer` runs for a token.
+    pub fn passes(&self, layer: usize) -> usize {
+        match &self.loops {
+            Some(l) if (l.first..l.first + l.layers).contains(&layer) => l.passes,
+            _ => 1,
+        }
+    }
+
+    /// Choose how a model with a loop runs. Without a number it makes as many passes as before.
+    pub fn set_loop(&mut self, passes: Option<usize>, share_keys: bool) -> Result<(), RecipeError> {
+        if passes.is_none() && !share_keys {
+            return Ok(());
+        }
+        let Some(l) = &mut self.loops else {
+            return invalid("this model has no loop");
+        };
+        let passes = passes.unwrap_or(l.passes);
+        if !(1..=l.most).contains(&passes) {
+            return invalid(format!("this model makes 1 to {} passes", l.most));
+        }
+        l.passes = passes;
+        l.share_keys |= share_keys;
+        Ok(())
     }
 
     /// Every weight of the model, under its name in a bundle.
@@ -383,6 +551,46 @@ impl Decoder {
             }
             for (name, shape, category, expert) in block.op.weights(h) {
                 add(format!("{prefix}.{name}"), shape, category, Some(l), expert);
+            }
+        }
+        if let Some(l) = &self.loops {
+            use TensorCategory::Residual;
+            let c = l.condition;
+            for layer in l.first..d.num_layers {
+                let prefix = format!("model.layers.{layer}.condition");
+                for (name, rows, columns, bias) in [
+                    ("scale", h, c, true),
+                    ("shift", h, c, true),
+                    ("gate", h, c, true),
+                    ("adapter", l.adapter, c, true),
+                    ("up", h, l.adapter, false),
+                    ("down", l.adapter, h, false),
+                ] {
+                    let weight = format!("{prefix}.{name}.weight");
+                    add(weight, vec![rows, columns], Residual, Some(layer), None);
+                    if bias {
+                        let bias = format!("{prefix}.{name}.bias");
+                        add(bias, vec![rows], Residual, Some(layer), None);
+                    }
+                }
+            }
+            for (name, rows, columns) in [
+                ("conditioner.0", c, 2 * c),
+                ("conditioner.2", c, c),
+                ("entry_scale", h, c),
+                ("entry_shift", h, c),
+                ("input_mix", h, c),
+                ("exit_gate", h, c),
+                ("update", h, h),
+            ] {
+                let prefix = format!("model.loops.{name}");
+                let shape = vec![rows, columns];
+                add(format!("{prefix}.weight"), shape, Residual, None, None);
+                add(format!("{prefix}.bias"), vec![rows], Residual, None, None);
+            }
+            for name in ["entry_norm.weight", "update_rate"] {
+                let name = format!("model.loops.{name}");
+                add(name, vec![h], Residual, None, None);
             }
         }
         if self.output.norm.weight {

@@ -105,8 +105,18 @@ pub struct Serving {
 fn choose_drafter(bundle: &OcpBundle, o: &ServingOptions) -> Result<DrafterChoice, RuntimeError> {
     let model = &bundle.manifest.model_recipe;
     let layer = model.qwen4.is_some() && bundle.tensor_view("mtp.fc_hidden.weight").is_ok();
+    let loops = model.decoder.as_ref().and_then(|d| d.loops.as_ref());
+    // Then the tokens of a step see each other's keys of the same pass, and later steps those of the
+    // last pass. So guesses would change answers.
+    let shared = loops.is_some_and(|l| l.share_keys);
     match &o.drafter {
         _ if o.drafts == 0 => Ok(DrafterChoice::Off),
+        DrafterChoice::Auto if shared => Ok(DrafterChoice::Off),
+        DrafterChoice::Mtp | DrafterChoice::Ngram | DrafterChoice::Model(_) if shared => {
+            Err(RuntimeError::Model(
+                "guesses need keys of their own for every pass through the loop".into(),
+            ))
+        }
         DrafterChoice::Auto if layer => Ok(DrafterChoice::Mtp),
         DrafterChoice::Auto => Ok(DrafterChoice::Ngram),
         DrafterChoice::Mtp if !layer => Err(RuntimeError::Model(

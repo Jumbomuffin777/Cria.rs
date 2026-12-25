@@ -4,9 +4,10 @@
 //! part of the state vectors in registers and stores it once, after the last certain row. Drafted rows
 //! leave only their inputs behind, and the next step replays the accepted ones.
 
+use super::window::{close_window, has_channel, keep_inputs, open_window, own_channel, take_in};
 use crate::batch::recurrent::{Place, StateBuffer};
 use crate::batch::{PLANES, SEGMENT_WORDS, SEGMENTS, Step, UNITS, arg};
-use crate::ops::dequant::{exp_neg_cube, silu_f32_cube};
+use crate::ops::dequant::exp_neg_cube;
 use crate::recurrent::softplus_cube;
 use cubecl::{prelude::*, server::Handle};
 
@@ -75,21 +76,16 @@ fn mamba_rows(
     let mut weight = Array::<f32>::new(own * taps);
     #[unroll]
     for m in 0..own {
-        // Units behind the last channel repeat the first one and store nothing.
-        let k = UNIT_POS + (m * UNITS) as u32;
-        let k = select(k < count, k, 0u32);
+        let k = own_channel(count, m);
         let from = channel_of(k, h, group, groups, inner, d as u32, n as u32);
         column[m] = from;
         offset[m] = bias[from as usize];
         #[unroll]
         for p in 0..taps {
             weight[m * taps + p] = conv[from as usize * taps + p];
-            if comptime!(p + 1 < taps) {
-                // Entry 0 is dropped by the first shift below.
-                past[m * taps + p + 1] = state[(window + p as u32 * count + k) as usize];
-            }
         }
     }
+    open_window(&mut past, state, window, count, own, taps);
 
     // A plane has some channels of the head, and a lane some values of their state vectors.
     let per = comptime!(d / PLANES);
@@ -118,25 +114,16 @@ fn mamba_rows(
         let set = (t % 2u32) * count;
         #[unroll]
         for m in 0..own {
-            let k = UNIT_POS + (m * UNITS) as u32;
-            #[unroll]
-            for p in 0..taps - 1 {
-                past[m * taps + p] = past[m * taps + p + 1];
-            }
+            let k = own_channel(count, m);
             // Gates come first in a projected row.
             let raw = if live {
                 proj[(line + inner + column[m]) as usize]
             } else {
-                state[(saved + select(k < count, k, 0u32)) as usize]
+                state[(saved + k) as usize]
             };
-            past[m * taps + taps - 1] = raw;
-            let mut sum = offset[m];
-            #[unroll]
-            for p in 0..taps {
-                sum += past[m * taps + p] * weight[m * taps + p];
-            }
-            if k < count {
-                mixed[(set + k) as usize] = silu_f32_cube(sum);
+            let y = take_in(&mut past, &weight, raw, offset[m], m, taps);
+            if has_channel(count, m) {
+                mixed[(set + k) as usize] = y;
             }
         }
         let time = if live {
@@ -180,28 +167,13 @@ fn mamba_rows(
                     state[(base + (c * n + 32 * m) as u32) as usize] = vector[c * parts + m];
                 }
             }
-            #[unroll]
-            for m in 0..own {
-                let k = UNIT_POS + (m * UNITS) as u32;
-                if k < count {
-                    #[unroll]
-                    for p in 0..taps - 1 {
-                        state[(window + p as u32 * count + k) as usize] = past[m * taps + p + 1];
-                    }
-                }
-            }
+            close_window(state, window, &past, count, own, taps);
         }
         // Replayed inputs were read before the barrier above, so they can be overwritten. Without
         // drafts every row is certain, and this never happens.
         if t >= kept {
             let saved = pending + (t - kept) * (count + 1u32);
-            #[unroll]
-            for m in 0..own {
-                let k = UNIT_POS + (m * UNITS) as u32;
-                if k < count {
-                    state[(saved + k) as usize] = past[m * taps + taps - 1];
-                }
-            }
+            keep_inputs(state, saved, &past, count, own, taps);
             if UNIT_POS == 0u32 {
                 state[(saved + count) as usize] = time;
             }

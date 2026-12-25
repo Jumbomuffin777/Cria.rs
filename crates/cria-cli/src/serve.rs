@@ -2,14 +2,12 @@
 
 use anyhow::{Context, Result, bail};
 use clap::Args;
-use cria_ocp::OcpBundle;
 use cria_runtime::{
     CriaTokenizer, RuntimeError, Sampling, ServingOptions, SlotConfig, Tuning, open_serving,
 };
 use cria_server::{Engine, Server, Settings};
 use std::net::IpAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Instant;
 use tokio::net::TcpListener;
 use tokio::runtime::Runtime;
@@ -69,6 +67,8 @@ pub struct ServeArgs {
     /// Most VRAM to use, for example `20G`. By default the engine may use all that is free.
     #[arg(long)]
     vram_budget: Option<String>,
+    #[command(flatten)]
+    loops: crate::LoopArgs,
 }
 
 pub fn run(args: ServeArgs) -> Result<()> {
@@ -100,7 +100,7 @@ pub fn run(args: ServeArgs) -> Result<()> {
             .transpose()?,
         ..ServingOptions::new(args.slots, args.context)
     };
-    let bundle = Arc::new(OcpBundle::open(&args.bundle)?);
+    let bundle = crate::open_bundle(&args.bundle, args.loops)?;
     let model = bundle.manifest.model_recipe.clone();
     let settings = Settings {
         name: args.name.unwrap_or_else(|| model.meta.id.clone()),

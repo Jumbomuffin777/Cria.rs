@@ -12,8 +12,10 @@ pub use device::BlockEngine;
 pub use host::HostBlocks;
 
 use crate::RuntimeError;
+use crate::math::{silu, softplus};
+use crate::qwen4::linear;
 use cria_ocp::OcpBundle;
-use cria_recipes::{Decoder, ModelRecipe, Norm, Output};
+use cria_recipes::{Decoder, DeltaProduct, Loops, ModelRecipe, Norm, Output, StepOrder};
 
 fn decoder(model: &ModelRecipe) -> Result<&Decoder, RuntimeError> {
     let decoder = model.decoder.as_ref();
@@ -56,6 +58,137 @@ fn embedding(bundle: &OcpBundle, d: &Decoder, token: u32) -> Result<Vec<f32>, Ru
         x.iter_mut().for_each(|v| *v *= gain);
     }
     Ok(x)
+}
+
+/// Vectors by which a block learns which pass of a loop it is in.
+struct Condition {
+    /// Factors and offsets of the block's normalized input.
+    scale: Vec<f32>,
+    shift: Vec<f32>,
+    /// Factors inside the block's adapter.
+    adapter: Vec<f32>,
+    /// Factors of the block's output.
+    gate: Vec<f32>,
+}
+
+/// How a pass begins and ends.
+struct Seam {
+    /// Factors, including those of the norm, and offsets of what the pass reads.
+    scale: Vec<f32>,
+    shift: Vec<f32>,
+    /// Weights of the loop's input, which is added again.
+    mix: Vec<f32>,
+    /// Largest part of the way that the state moves to the result.
+    step: Vec<f32>,
+}
+
+/// The settings of a loop, worked out for every pass.
+struct Passes {
+    /// A vector for every pass, and then one for the blocks behind the loop.
+    codes: Vec<Vec<f32>>,
+    seams: Vec<Seam>,
+}
+
+impl Passes {
+    fn load(bundle: &OcpBundle, l: &Loops) -> Result<Self, RuntimeError> {
+        let apply = |name: &str, x: &[f32]| head(bundle, &format!("model.loops.{name}"), x);
+        let half = l.condition / 2;
+        let wave = |value: f32| {
+            let angle = move |i: usize| {
+                let speed = (-(100f32.ln()) * i as f32 / half as f32).exp();
+                value * speed * 100.0
+            };
+            let cosines = (0..half).map(move |i| angle(i).cos());
+            cosines.chain((0..half).map(move |i| angle(i).sin()))
+        };
+        let budget = l.passes.min(l.most) as f32 / l.most as f32;
+        let code = |t: usize| {
+            let progress = ((t + 1).min(l.passes)) as f32 / l.passes as f32;
+            let input: Vec<f32> = wave(progress).chain(wave(budget)).collect();
+            let mut hidden = apply("conditioner.0", &input)?;
+            hidden.iter_mut().for_each(|v| *v = silu(*v));
+            apply("conditioner.2", &hidden)
+        };
+        let codes: Vec<Vec<f32>> = (0..=l.passes).map(code).collect::<Result<_, _>>()?;
+
+        let norm = bundle.dequantize("model.loops.entry_norm.weight")?;
+        let rates = bundle.dequantize("model.loops.update_rate")?;
+        let seam = |t: usize| {
+            let scale = apply("entry_scale", &codes[t])?;
+            // Without training, the first pass counts fully and later ones not at all.
+            let prior = if t == 0 { 1.0 } else { 0.0 };
+            let exit = apply("exit_gate", &codes[t])?;
+            let step = exit.iter().zip(&rates);
+            Ok::<_, RuntimeError>(Seam {
+                scale: scale
+                    .iter()
+                    .zip(&norm)
+                    .map(|(s, n)| (1.0 + s) * n)
+                    .collect(),
+                shift: apply("entry_shift", &codes[t])?,
+                mix: apply("input_mix", &codes[t])?,
+                step: step.map(|(e, r)| (prior + e) * softplus(*r)).collect(),
+            })
+        };
+        let seams = (0..l.passes).map(seam).collect::<Result<_, _>>()?;
+        Ok(Self { codes, seams })
+    }
+
+    /// What the block of `layer` learns, for each of the codes that concern it.
+    fn conditions(
+        &self,
+        bundle: &OcpBundle,
+        l: &Loops,
+        layer: usize,
+    ) -> Result<Vec<Condition>, RuntimeError> {
+        let codes = if layer < l.first {
+            &[]
+        } else if layer < l.first + l.layers {
+            &self.codes[..l.passes]
+        } else {
+            &self.codes[l.passes..]
+        };
+        let condition = |code: &Vec<f32>| {
+            let apply = |name: &str| {
+                let prefix = format!("model.layers.{layer}.condition.{name}");
+                head(bundle, &prefix, code)
+            };
+            let around_one = |v: Vec<f32>| v.into_iter().map(|v| 1.0 + v).collect();
+            Ok(Condition {
+                scale: around_one(apply("scale")?),
+                shift: apply("shift")?,
+                adapter: apply("adapter")?,
+                gate: around_one(apply("gate")?),
+            })
+        };
+        codes.iter().map(condition).collect()
+    }
+}
+
+/// A small matrix with a bias, applied on the CPU.
+fn head(bundle: &OcpBundle, prefix: &str, x: &[f32]) -> Result<Vec<f32>, RuntimeError> {
+    let mut y = linear(&bundle.dequantize(&format!("{prefix}.weight"))?, x);
+    let bias = bundle.dequantize(&format!("{prefix}.bias"))?;
+    y.iter_mut().zip(bias).for_each(|(y, b)| *y += b);
+    Ok(y)
+}
+
+/// Convolution weights of a DeltaProduct block: those of the queries, then keys, then values.
+fn delta_convolution(
+    bundle: &OcpBundle,
+    prefix: &str,
+    p: &DeltaProduct,
+) -> Result<Vec<f32>, RuntimeError> {
+    let read = |name: &str| bundle.dequantize(&format!("{prefix}.{name}.weight"));
+    Ok(match p.order {
+        StepOrder::StepsFirst => {
+            let all = read("conv1d")?;
+            let (values, rest) = all.split_at(p.steps * p.values() * p.kernel);
+            let (keys, queries) = rest.split_at(p.steps * p.keys() * p.kernel);
+            [queries, keys, values].concat()
+        }
+        StepOrder::HeadsFirst => [read("q_conv1d")?, read("k_conv1d")?, read("v_conv1d")?].concat(),
+    })
 }
 
 /// Cosines, then sines, of all angles by which position `pos` turns a head.

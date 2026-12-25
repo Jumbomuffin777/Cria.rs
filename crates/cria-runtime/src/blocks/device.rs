@@ -4,7 +4,9 @@
 //! pages for the keys and values of all attention blocks.
 
 use super::linear::{Linear, load_stack};
-use super::{decoder, embedding, ends, finish_logits, norm_factors, rotation};
+use super::{
+    Passes, decoder, delta_convolution, embedding, ends, finish_logits, norm_factors, rotation,
+};
 use crate::RuntimeError;
 use crate::executor::{DeviceMemory, Executor, Limits, Output, StepTimes};
 use crate::gpu_engine::{BatchConfig, Cleanup, Outputs, Segment, device_memory};
@@ -19,17 +21,20 @@ use cria_kernels::batch::{
 };
 use cria_kernels::blocks::activate::{Activation, activate};
 use cria_kernels::blocks::attention::{AttentionBuffers, Heads, PageShape, PageTable, attention};
+use cria_kernels::blocks::delta::{DeltaShape, DeltaWeights, delta_product};
 use cria_kernels::blocks::experts::{Choice, ExpertStacks, choose, collect, run_experts};
 use cria_kernels::blocks::gate::{Gates, GroupNorm, gate};
+use cria_kernels::blocks::loops::{LoopBuffers, add, enter, scale, settle};
 use cria_kernels::blocks::mamba::{MambaShape, MambaWeights, mamba};
 use cria_kernels::blocks::stream::{Added, NormWeights, Stream};
 use cria_ocp::OcpBundle;
-use cria_recipes::{Decoder, ModelRecipe, Op};
+use cria_recipes::{Decoder, ModelRecipe, Op, StepOrder};
 use cubecl::bytes::Bytes;
 use cubecl::prelude::*;
 use cubecl::server::Handle;
 use cubecl_environment::stream::StreamId;
 use std::cell::Cell;
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -50,8 +55,20 @@ struct DeviceAttention {
     factors: Handle,
     /// Index of the rotation table, for blocks with positions.
     rope: Option<usize>,
-    cache: Handle,
+    /// Keys and values for each pass of a loop, or one set for all of them.
+    caches: Vec<Handle>,
     out: Linear,
+}
+
+struct DeviceDelta {
+    shape: DeltaShape,
+    weights: DeltaWeights,
+    /// Gates, queries, keys, values, decays and update strengths as one projection.
+    inputs: Linear,
+    norm: GroupNorm,
+    out: Linear,
+    /// Where the state is, for each pass of a loop.
+    places: Vec<Place>,
 }
 
 struct DeviceMamba {
@@ -60,7 +77,7 @@ struct DeviceMamba {
     inputs: Linear,
     norm: GroupNorm,
     out: Linear,
-    place: Place,
+    places: Vec<Place>,
 }
 
 struct DeviceMlp {
@@ -80,6 +97,7 @@ struct DeviceMoe {
 #[allow(clippy::large_enum_variant)]
 enum DeviceOp {
     Attention(DeviceAttention),
+    Delta(DeviceDelta),
     Mamba(DeviceMamba),
     Mlp(DeviceMlp),
     Moe(DeviceMoe),
@@ -88,14 +106,43 @@ enum DeviceOp {
 impl DeviceOp {
     /// Whether later steps depend on this block, so it runs even if nothing reads its output.
     fn has_state(&self) -> bool {
-        matches!(self, Self::Attention(_) | Self::Mamba(_))
+        matches!(self, Self::Attention(_) | Self::Delta(_) | Self::Mamba(_))
     }
 }
 
+/// Changes the input of a block a little, depending on the pass.
+struct Adapter {
+    down: Linear,
+    gates: Vec<Handle>,
+    up: Linear,
+}
+
 struct DeviceBlock {
-    norm: NormWeights,
+    /// One per pass, if the block knows which one it is in.
+    norms: Vec<NormWeights>,
     output_norm: Option<NormWeights>,
+    /// Factors of the output, for each pass that the block knows.
+    gains: Vec<Handle>,
+    adapter: Option<Adapter>,
     op: DeviceOp,
+}
+
+impl DeviceBlock {
+    fn norm(&self, pass: usize) -> &NormWeights {
+        self.norms.get(pass).unwrap_or(&self.norms[0])
+    }
+}
+
+/// Layers that run several times.
+struct DeviceLoop {
+    /// Blocks inside the loop.
+    blocks: Range<usize>,
+    /// How each pass begins and ends, see [`enter`] and [`settle`].
+    entries: Vec<Handle>,
+    steps: Vec<Handle>,
+    eps: f32,
+    update: Linear,
+    buffers: LoopBuffers,
 }
 
 /// Row buffers. Blocks run one after another, so they share them.
@@ -107,6 +154,8 @@ struct Buffers {
     delta: Handle,
     /// Output of the expert that every token uses.
     shared: Handle,
+    /// Inside of an adapter.
+    latent: Handle,
     experts: Option<ExpertBuffers>,
     logits: Handle,
     picks: Handle,
@@ -128,6 +177,7 @@ pub struct BlockEngine {
     config: BatchConfig,
     bundle: Arc<OcpBundle>,
     blocks: Vec<DeviceBlock>,
+    repeated: Option<DeviceLoop>,
     final_norm: NormWeights,
     head: Linear,
     step: Step,
@@ -233,9 +283,12 @@ impl BlockEngine {
         let norm = |name: String, norm: &cria_recipes::Norm, n: usize| {
             Ok::<_, RuntimeError>(NormWeights {
                 factors: floats(&c, &norm_factors(&bundle, &name, norm, n)?),
+                shift: None,
                 eps: norm.eps as f32,
             })
         };
+        let passes = d.loops.as_ref().map(|l| Passes::load(&bundle, l));
+        let passes = passes.transpose()?;
 
         let mut ropes: Vec<Rope> = Vec::new();
         let mut blocks = Vec::new();
@@ -245,6 +298,20 @@ impl BlockEngine {
         let mut stride = 0;
         for (layer, block) in d.sequence(model.dimensions.num_layers) {
             let prefix = Decoder::prefix(layer, block);
+            let runs = d.passes(layer);
+            // The state of every pass follows that of the last one. `stride` is not known yet.
+            let mut places = |matrices: usize, windows: usize| -> Vec<Place> {
+                let place = |_| {
+                    let place = Place {
+                        stride: 0,
+                        matrices: stride,
+                        windows: stride + matrices,
+                    };
+                    stride += matrices + windows;
+                    place
+                };
+                (0..runs).map(place).collect()
+            };
             let linear = |names: &[&str]| {
                 let names: Vec<_> = names
                     .iter()
@@ -296,14 +363,57 @@ impl BlockEngine {
                     proj = proj.max(heads.columns());
                     query = query.max(heads.queries());
                     mixed = mixed.max(heads.queries());
+                    let shared = d.loops.as_ref().is_some_and(|l| l.share_keys);
+                    let caches = if shared { 1 } else { runs };
                     DeviceOp::Attention(DeviceAttention {
                         heads,
                         pages,
                         proj: linear(names)?,
                         factors: floats(&c, &factors),
                         rope,
-                        cache: room(config.pages * pages.words),
+                        caches: (0..caches)
+                            .map(|_| room(config.pages * pages.words))
+                            .collect(),
                         out: linear(&["o"])?,
+                    })
+                }
+                Op::DeltaProduct(p) => {
+                    let shape = DeltaShape {
+                        key_heads: p.key_heads,
+                        value_heads: p.value_heads,
+                        key_dim: p.key_dim,
+                        value_dim: p.value_dim,
+                        steps: p.steps,
+                        taps: p.kernel,
+                        heads_first: p.order == StepOrder::HeadsFirst,
+                    };
+                    if !shape.is_supported() {
+                        return Err(RuntimeError::Model(format!(
+                            "{prefix} has sizes that the kernels cannot divide"
+                        )));
+                    }
+                    let read = |name: &str| bundle.dequantize(&format!("{prefix}.{name}"));
+                    let (rates, offsets) = (read("A_log")?, read("dt_bias")?);
+                    let heads = rates.iter().zip(&offsets);
+                    let heads: Vec<f32> = heads.flat_map(|(r, o)| [r.exp(), *o]).collect();
+                    proj = proj.max(shape.columns());
+                    query = query.max(shape.values());
+                    mixed = mixed.max(shape.values());
+                    DeviceOp::Delta(DeviceDelta {
+                        shape,
+                        weights: DeltaWeights {
+                            conv: floats(&c, &delta_convolution(&bundle, &prefix, p)?),
+                            heads: floats(&c, &heads),
+                        },
+                        inputs: linear(&["z", "q", "k", "v", "a", "b"])?,
+                        norm: GroupNorm {
+                            factors: floats(&c, &read("norm.weight")?),
+                            eps: p.eps as f32,
+                            n: shape.values(),
+                            size: shape.values() / shape.key_heads,
+                        },
+                        out: linear(&["out"])?,
+                        places: places(shape.matrices(), shape.windows(config.drafts)),
                     })
                 }
                 Op::Mamba2(m) => {
@@ -324,12 +434,6 @@ impl BlockEngine {
                     let skips = read("D")?;
                     let heads = rates.iter().zip(&offsets).zip(&skips);
                     let heads: Vec<f32> = heads.flat_map(|((r, o), s)| [r.exp(), *o, *s]).collect();
-                    let place = Place {
-                        stride: 0,
-                        matrices: stride,
-                        windows: stride + shape.vectors(),
-                    };
-                    stride += shape.vectors() + shape.windows(config.drafts);
                     proj = proj.max(shape.columns());
                     query = query.max(shape.inner());
                     mixed = mixed.max(shape.inner());
@@ -348,7 +452,7 @@ impl BlockEngine {
                             size: shape.inner() / shape.groups,
                         },
                         out: linear(&["out"])?,
-                        place,
+                        places: places(shape.vectors(), shape.windows(config.drafts)),
                     })
                 }
                 Op::Mlp(m) => {
@@ -411,11 +515,44 @@ impl BlockEngine {
                 }
             };
             let output_norm = block.output_norm.as_ref();
+            let conditions = match (&passes, &d.loops) {
+                (Some(passes), Some(l)) => passes.conditions(&bundle, l, layer)?,
+                _ => Vec::new(),
+            };
+            let name = format!("{prefix}.input_norm.weight");
+            let mut norms = Vec::new();
+            for condition in &conditions {
+                let mut factors = norm_factors(&bundle, &name, &block.norm, h)?;
+                let scales = factors.iter_mut().zip(&condition.scale);
+                scales.for_each(|(factor, scale)| *factor *= scale);
+                norms.push(NormWeights {
+                    factors: floats(&c, &factors),
+                    shift: Some(floats(&c, &condition.shift)),
+                    eps: block.norm.eps as f32,
+                });
+            }
+            if norms.is_empty() {
+                norms.push(norm(name, &block.norm, h)?);
+            }
+            let adapter = |name: &str| {
+                let name = format!("model.layers.{layer}.condition.{name}.weight");
+                Linear::load(&c, &bundle, &[name])
+            };
             blocks.push(DeviceBlock {
-                norm: norm(format!("{prefix}.input_norm.weight"), &block.norm, h)?,
+                norms,
                 output_norm: output_norm
                     .map(|n| norm(format!("{prefix}.output_norm.weight"), n, h))
                     .transpose()?,
+                gains: conditions.iter().map(|k| floats(&c, &k.gate)).collect(),
+                adapter: if conditions.is_empty() {
+                    None
+                } else {
+                    Some(Adapter {
+                        down: adapter("down")?,
+                        gates: conditions.iter().map(|k| floats(&c, &k.adapter)).collect(),
+                        up: adapter("up")?,
+                    })
+                },
                 op,
             });
             // The device has its copy, so do not collect all weights in host memory.
@@ -431,10 +568,38 @@ impl BlockEngine {
         let head = Linear::load(&c, &bundle, &[head.to_string()])?;
         let final_norm = norm("model.norm.weight".into(), &d.output.norm, h)?;
         for block in &mut blocks {
-            if let DeviceOp::Mamba(m) = &mut block.op {
-                m.place.stride = stride;
-            }
+            let places = match &mut block.op {
+                DeviceOp::Delta(d) => &mut d.places,
+                DeviceOp::Mamba(m) => &mut m.places,
+                _ => continue,
+            };
+            places.iter_mut().for_each(|place| place.stride = stride);
         }
+        let repeated = passes.zip(d.loops.as_ref()).map(|(passes, l)| {
+            // Layers from the loop on have one block each.
+            let first: usize = (0..l.first).map(|layer| d.layer(layer).count()).sum();
+            let (mut entries, mut steps) = (Vec::new(), Vec::new());
+            for seam in &passes.seams {
+                let entry = [&seam.scale[..], &seam.shift, &seam.mix].concat();
+                entries.push(floats(&c, &entry));
+                let bias = bundle.dequantize("model.loops.update.bias")?;
+                steps.push(floats(&c, &[&bias[..], &seam.step].concat()));
+            }
+            Ok::<_, RuntimeError>(DeviceLoop {
+                blocks: first..first + l.layers,
+                entries,
+                steps,
+                eps: l.eps as f32,
+                update: Linear::load(&c, &bundle, &["model.loops.update.weight".into()])?,
+                buffers: LoopBuffers {
+                    state: room(rows * h),
+                    input: room(rows * h),
+                    sum: room(rows * h),
+                },
+            })
+        });
+        let repeated = repeated.transpose()?;
+        let rank = d.loops.as_ref().map_or(0, |l| l.adapter);
         let state_len = config.slots * stride;
         if state_len.max(config.snapshots * stride) > u32::MAX as usize {
             return Err(RuntimeError::Model("too many slots or snapshots".into()));
@@ -472,6 +637,7 @@ impl BlockEngine {
                 mixed: room(rows * mixed),
                 delta: room(rows * h),
                 shared: room(if picks > 0 { rows * h } else { 1 }),
+                latent: room((rows * rank).max(1)),
                 experts,
                 logits: room(outputs * head.m),
                 picks: room(outputs * PICK_WORDS),
@@ -496,6 +662,7 @@ impl BlockEngine {
             times: StepTimes::default(),
             _cleanup: Cleanup(c.clone()),
             blocks,
+            repeated,
             final_norm,
             head,
             ropes,
@@ -621,10 +788,16 @@ impl BlockEngine {
     }
 
     /// Run one block on `normed` and leave its output in `delta`.
-    fn run(&self, block: &DeviceBlock, rows: usize) {
+    fn run(&self, block: &DeviceBlock, pass: usize, rows: usize) {
         let (c, s, b) = (&self.client, &self.step, &self.buffers);
         let count = s.count(ROWS, rows);
         let input = &self.stream.normed;
+        if let Some(a) = &block.adapter {
+            a.down.run(c, input, &b.latent, &count);
+            scale(c, s, rows, &a.gates[pass], &b.latent, a.down.m);
+            a.up.run(c, &b.latent, &b.delta, &count);
+            add(c, s, rows, &b.delta, input, a.up.m);
+        }
         let out = match &block.op {
             DeviceOp::Attention(a) => {
                 a.proj.run(c, input, &b.proj, &count);
@@ -635,18 +808,34 @@ impl BlockEngine {
                     rope,
                     proj: &b.proj,
                     query: &b.query,
-                    pages: (&a.cache, pages),
+                    pages: (a.caches.get(pass).unwrap_or(&a.caches[0]), pages),
                     out: &b.mixed,
                 };
                 attention(c, s, rows, &a.heads, &a.pages, &self.table, buffers);
                 &a.out
             }
+            DeviceOp::Delta(d) => {
+                d.inputs.run(c, input, &b.proj, &count);
+                let (slots, shape, place) = (self.config.slots, &d.shape, d.places[pass]);
+                let (state, y) = (&self.state, &b.query);
+                delta_product(
+                    c, s, rows, slots, shape, &d.weights, &b.proj, state, place, y,
+                );
+                // They are the first columns of the joint projection.
+                let gates = Gates {
+                    rows: &b.proj,
+                    width: shape.columns(),
+                    offset: 0,
+                };
+                gate(c, s, rows, &d.norm, y, gates, &b.mixed);
+                &d.out
+            }
             DeviceOp::Mamba(m) => {
                 m.inputs.run(c, input, &b.proj, &count);
-                let (slots, shape) = (self.config.slots, &m.shape);
+                let (slots, shape, place) = (self.config.slots, &m.shape, m.places[pass]);
                 let (state, y) = (&self.state, &b.query);
                 mamba(
-                    c, s, rows, slots, shape, &m.weights, &b.proj, state, m.place, y,
+                    c, s, rows, slots, shape, &m.weights, &b.proj, state, place, y,
                 );
                 // They are the first columns of the input projection.
                 let gates = Gates {
@@ -682,47 +871,81 @@ impl BlockEngine {
         out.run(c, &b.mixed, &b.delta, &count);
     }
 
-    /// Launch every kernel of a step. Nothing here waits for the device or depends on more than
-    /// `shape`.
-    fn launch(&self, shape: Shape) {
+    /// Run neighboring blocks on the stream. With `last`, the end of the model follows, which reads the
+    /// output rows from `normed`.
+    fn chain(&self, blocks: Range<usize>, pass: usize, shape: Shape, last: bool) {
         let (c, s, b) = (&self.client, &self.step, &self.buffers);
         let (rows, stream) = (shape.rows, &self.stream);
-        let first = &self.blocks[0].norm;
-        stream.advance(c, s, rows, None, Some(first), false);
-        for (i, block) in self.blocks.iter().enumerate() {
-            let next = self.blocks.get(i + 1);
+        let end = (last && shape.outputs > 0).then_some(&self.final_norm);
+        if let Some(first) = self.blocks[blocks.clone()].first() {
+            stream.advance(c, s, rows, None, Some(first.norm(pass)), false);
+        } else if end.is_some() {
+            stream.advance(c, s, shape.outputs, None, end, true);
+        }
+        for i in blocks.clone() {
+            let block = &self.blocks[i];
+            let next = blocks.contains(&(i + 1)).then(|| &self.blocks[i + 1]);
             let places = self.watched.iter().flat_map(|(ends, _)| ends);
             let places = places.enumerate().filter(|(_, end)| **end == i);
             let place = places.map(|(place, _)| place).next();
             // Without logits, nothing reads the output of the last block.
-            if next.is_none() && shape.outputs == 0 && place.is_none() && !block.op.has_state() {
+            let unread = last && next.is_none() && shape.outputs == 0 && place.is_none();
+            if unread && !block.op.has_state() {
                 return;
             }
-            self.run(block, rows);
+            self.run(block, pass, rows);
             let added = Some(Added {
                 delta: &b.delta,
                 norm: block.output_norm.as_ref(),
+                gain: block.gains.get(pass),
             });
-            let last = (shape.outputs > 0).then_some(&self.final_norm);
-            match next {
-                Some(next) => stream.advance(c, s, rows, added, Some(&next.norm), false),
-                None if place.is_some() => {
-                    // Watchers want all rows, also those without logits.
+            match (next, end) {
+                (Some(next), _) => {
+                    stream.advance(c, s, rows, added, Some(next.norm(pass)), false);
+                }
+                // Watchers want all rows, also those without logits.
+                (None, Some(_)) if place.is_some() => {
                     stream.advance(c, s, rows, added, None, false);
-                    if last.is_some() {
-                        stream.advance(c, s, shape.outputs, None, last, true);
-                    }
+                    stream.advance(c, s, shape.outputs, None, end, true);
                 }
-                None if last.is_some() => {
-                    stream.advance(c, s, shape.outputs, added, last, true);
-                }
-                None => {}
+                (None, Some(_)) => stream.advance(c, s, shape.outputs, added, end, true),
+                (None, None) if unread => {}
+                (None, None) => stream.advance(c, s, rows, added, None, false),
             }
             if let (Some(place), Some((ends, room))) = (place, &self.watched) {
                 let n = s.max_rows * stream.hidden;
                 let to = (room, ends.len() * n, place * n);
                 copy_range(c, (&stream.x, n, 0), to, rows * stream.hidden);
             }
+        }
+    }
+
+    /// Launch every kernel of a step. Nothing here waits for the device or depends on more than
+    /// `shape`.
+    fn launch(&self, shape: Shape) {
+        let (c, s, b) = (&self.client, &self.step, &self.buffers);
+        let (rows, stream, all) = (shape.rows, &self.stream, self.blocks.len());
+        if let Some(l) = &self.repeated {
+            let h = stream.hidden;
+            let n = s.max_rows * h;
+            let copy = |from: &Handle, to: &Handle| {
+                copy_range(c, (from, n, 0), (to, n, 0), rows * h);
+            };
+            self.chain(0..l.blocks.start, 0, shape, false);
+            copy(&stream.x, &l.buffers.input);
+            copy(&stream.x, &l.buffers.state);
+            for (pass, step) in l.steps.iter().enumerate() {
+                let entry = (pass > 0).then(|| &l.entries[pass]);
+                enter(c, s, rows, &l.buffers, entry, &stream.x, h, l.eps);
+                self.chain(l.blocks.clone(), pass, shape, false);
+                let count = s.count(ROWS, rows);
+                l.update.run(c, &l.buffers.sum, &b.delta, &count);
+                settle(c, s, rows, &l.buffers, &b.delta, step, &stream.x, h);
+            }
+            copy(&l.buffers.state, &stream.x);
+            self.chain(l.blocks.end..all, 0, shape, true);
+        } else {
+            self.chain(0..all, 0, shape, true);
         }
         if shape.outputs > 0 {
             let count = s.count(OUTPUTS, shape.outputs);

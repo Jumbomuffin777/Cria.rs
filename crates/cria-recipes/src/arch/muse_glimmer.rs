@@ -123,6 +123,7 @@ impl ModelArchitecture for MuseGlimmer {
             layers: names,
             blocks,
             input_norm: Some(plain),
+            loops: None,
             output: Output {
                 norm: Norm {
                     weight: true,

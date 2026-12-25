@@ -36,7 +36,7 @@ use cria_runtime::{
     StepTimes, TieredExpertConfig, kl_divergence, open_planned, open_serving,
 };
 use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -52,6 +52,32 @@ const DRAFTS: usize = 5;
 struct Cli {
     #[command(subcommand)]
     command: Commands,
+}
+
+/// How to run a model with looped layers.
+#[derive(clap::Args, Clone, Copy)]
+struct LoopArgs {
+    /// Passes through the looped layers, for models that have them. More take longer and answer better.
+    /// By default as many as the checkpoint says.
+    #[arg(long)]
+    passes: Option<usize>,
+    /// Only keep the keys and values of the last pass. That saves memory, but answers can differ a
+    /// little, and there are no guesses.
+    #[arg(long)]
+    share_loop_keys: bool,
+}
+
+fn open_bundle(path: &Path, loops: LoopArgs) -> Result<Arc<OcpBundle>> {
+    let mut bundle = OcpBundle::open(path)?;
+    let decoder = &mut bundle.manifest.model_recipe.decoder;
+    match decoder {
+        Some(decoder) => decoder.set_loop(loops.passes, loops.share_loop_keys)?,
+        None if loops.passes.is_some() || loops.share_loop_keys => {
+            bail!("this model has no loop")
+        }
+        None => {}
+    }
+    Ok(Arc::new(bundle))
 }
 
 #[derive(Subcommand)]
@@ -201,6 +227,8 @@ enum Commands {
         /// Execution backend: `vulkan`, `cuda`, or `reference`.
         #[arg(long, default_value = "vulkan")]
         backend: String,
+        #[command(flatten)]
+        loops: LoopArgs,
         /// Optional BF16 Safetensors checkpoint to verify KL-divergence & top-1 parity against.
         #[arg(long)]
         verify_parity: Option<PathBuf>,
@@ -630,6 +658,7 @@ fn main() -> Result<()> {
             drafts,
             vram_budget,
             backend,
+            loops,
             verify_parity,
         } => {
             let tok_opt = if let Some(ref tp) = tokenizer {
@@ -645,7 +674,7 @@ fn main() -> Result<()> {
                 None
             };
 
-            let ocp = Arc::new(OcpBundle::open(&bundle)?);
+            let ocp = open_bundle(&bundle, loops)?;
             let model = ocp.manifest.model_recipe.clone();
             let prompt_ids: Vec<u32> = if let Some(ref text) = prompt {
                 let tok = tok_opt.as_ref().ok_or_else(|| {

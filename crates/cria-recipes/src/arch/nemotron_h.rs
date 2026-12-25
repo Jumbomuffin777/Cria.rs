@@ -167,6 +167,7 @@ impl ModelArchitecture for NemotronH {
             layers: names,
             blocks,
             input_norm: None,
+            loops: None,
             output: Output {
                 norm,
                 scale: 1.0,
