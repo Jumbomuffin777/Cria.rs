@@ -4,10 +4,12 @@
 //! what each of their tensors is for. Everything after that works on recipes and on the tensor names
 //! of bundles. To support a new family, add it to [`FAMILIES`].
 
+mod dory2;
 mod muse_glimmer;
 mod nemotron_h;
 mod qwen;
 
+pub use dory2::Dory2;
 pub use muse_glimmer::MuseGlimmer;
 pub use nemotron_h::NemotronH;
 pub use qwen::Qwen;
@@ -79,7 +81,7 @@ pub trait ModelArchitecture: Sync {
 }
 
 /// All known families.
-pub const FAMILIES: &[&dyn ModelArchitecture] = &[&Qwen, &MuseGlimmer, &NemotronH];
+pub const FAMILIES: &[&dyn ModelArchitecture] = &[&Qwen, &MuseGlimmer, &NemotronH, &Dory2];
 
 /// The family of a recipe. Unknown names stand for standard decoders.
 pub fn of(model: &ModelRecipe) -> &'static dyn ModelArchitecture {

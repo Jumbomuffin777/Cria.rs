@@ -4,6 +4,8 @@
 
 #[path = "checkpoint.rs"]
 pub mod checkpoint;
+#[path = "dory2.rs"]
+pub mod dory2;
 #[path = "muse_glimmer.rs"]
 pub mod muse_glimmer;
 #[path = "nemotron_h.rs"]
@@ -47,6 +49,13 @@ pub const FAMILIES: &[Family] = &[
             Some("nvfp4-moe-mxfp8-attn"),
             Some("mxfp4-moe-mxfp8-attn"),
         ],
+    },
+    Family {
+        name: "dory2",
+        write: dory2::write,
+        vocab: dory2::VOCAB,
+        layers: dory2::LAYERS.len(),
+        quants: &[None, Some("nvfp4-moe-mxfp8-attn")],
     },
 ];
 
@@ -94,8 +103,37 @@ pub fn tokens(n: usize, vocab: usize) -> Vec<u32> {
     (0..n).map(|i| token(i) as u32).collect()
 }
 
+/// What the official code made of a checkpoint. Models with a loop can run it in several ways.
+pub struct Reference {
+    pub passes: Option<usize>,
+    pub share_keys: bool,
+    pub logits: Vec<Vec<f32>>,
+}
+
+impl Reference {
+    pub fn open(&self, folder: &Path) -> Arc<OcpBundle> {
+        let mut bundle = OcpBundle::open(folder).unwrap();
+        let decoder = bundle.manifest.model_recipe.decoder.as_mut().unwrap();
+        decoder.set_loop(self.passes, self.share_keys).unwrap();
+        Arc::new(bundle)
+    }
+
+    /// Tokens per step. With shared keys the size of steps matters, and the official code took one.
+    pub fn chunk(&self) -> usize {
+        if self.share_keys { 1 } else { 16 }
+    }
+
+    pub fn setting(&self) -> String {
+        match (self.passes, self.share_keys) {
+            (None, false) => String::new(),
+            (None, true) => " with shared keys".into(),
+            (Some(n), _) => format!(" with {n} passes"),
+        }
+    }
+}
+
 /// Tokens and logits that `tools/tiny_reference.py` wrote into `folder`.
-pub fn reference(folder: &Path) -> (Vec<u32>, Vec<Vec<f32>>) {
+pub fn reference(folder: &Path) -> (Vec<u32>, Vec<Reference>) {
     let bytes = std::fs::read(folder.join("reference.st")).unwrap();
     let file = SafeTensors::deserialize(&bytes).unwrap();
     let words = |name: &str| {
@@ -104,9 +142,22 @@ pub fn reference(folder: &Path) -> (Vec<u32>, Vec<Vec<f32>>) {
         words.map(|b| u32::from_le_bytes(*b)).collect::<Vec<_>>()
     };
     let vocab = file.tensor("logits").unwrap().shape()[1];
-    let logits: Vec<f32> = words("logits").into_iter().map(f32::from_bits).collect();
-    let rows = logits.chunks(vocab).map(<[f32]>::to_vec).collect();
-    (words("tokens"), rows)
+    let mut runs = Vec::new();
+    for name in file.names() {
+        let (passes, share_keys) = match name.strip_prefix("logits") {
+            None => continue,
+            Some("") => (None, false),
+            Some(".shared") => (None, true),
+            Some(passes) => (Some(passes[1..].parse().unwrap()), false),
+        };
+        let logits: Vec<f32> = words(name).into_iter().map(f32::from_bits).collect();
+        runs.push(Reference {
+            passes,
+            share_keys,
+            logits: logits.chunks(vocab).map(<[f32]>::to_vec).collect(),
+        });
+    }
+    (words("tokens"), runs)
 }
 
 /// Room for `slots` sequences of `context` tokens.

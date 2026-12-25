@@ -9,8 +9,8 @@ use common::{
     FAMILIES, answers, distance, limits, logits, map, reference, segment, tokens, values,
 };
 use cria_kernels::batch::attention::PageFormat;
-use cria_ocp::OcpBundle;
 use cria_planner::{BatchShape, KvFormat, batch_memory};
+use cria_recipes::ModelRecipe;
 use cria_runtime::{BatchConfig, BlockEngine, Executor, HostBlocks, Output, Outputs, top1_argmax};
 use cubecl::prelude::Client;
 use std::sync::Arc;
@@ -47,6 +47,23 @@ fn config(slots: usize, context: usize, format: PageFormat, capture: bool) -> Ba
     }
 }
 
+/// Device memory that the planner expects for the engine of [`config`].
+fn planned(model: &ModelRecipe, slots: usize, context: usize) -> u64 {
+    let l = limits(slots, context);
+    let shape = BatchShape {
+        slots,
+        rows: l.rows,
+        outputs: l.outputs,
+        context,
+        kv_tokens: slots * context,
+        kv_format: KvFormat::F32,
+        drafts: l.drafts,
+        draft_layer: false,
+        snapshots: l.snapshots,
+    };
+    batch_memory(model, &shape).total()
+}
+
 /// Every step shape gives the same bits, recorded or not, and they are close to exact arithmetic.
 #[test]
 fn device_matches_the_host() {
@@ -81,19 +98,7 @@ fn device_matches_the_host() {
                     }
                 }
                 let mut engine = open(true);
-                let l = limits(2, 64);
-                let shape = BatchShape {
-                    slots: 2,
-                    rows: l.rows,
-                    outputs: l.outputs,
-                    context: 64,
-                    kv_tokens: 128,
-                    kv_format: KvFormat::F32,
-                    drafts: l.drafts,
-                    draft_layer: false,
-                    snapshots: l.snapshots,
-                };
-                let planned = batch_memory(engine.model(), &shape).total();
+                let planned = planned(engine.model(), 2, 64);
                 assert_eq!(engine.device_bytes() as u64, planned, "{name}");
                 let single = logits(&mut engine, 0, &tokens, 1);
                 let worst = distance(&single, &exact);
@@ -121,6 +126,33 @@ fn device_matches_the_host() {
                 let best = top1_argmax(&single[15]) as u32;
                 assert_eq!(engine.step(&[greedy]).unwrap(), [Output::Best(best)]);
             }
+        }
+    }
+}
+
+/// Passes of a loop that share their keys see what earlier tokens left in their last pass. So only
+/// steps of one token compare.
+#[test]
+fn shared_keys_match_the_host() {
+    let temp = tempfile::tempdir().unwrap();
+    for family in FAMILIES {
+        let mut bundle = Arc::into_inner(common::open(temp.path(), family, None)).unwrap();
+        let decoder = bundle.manifest.model_recipe.decoder.as_mut().unwrap();
+        if decoder.loops.is_none() {
+            continue;
+        }
+        decoder.set_loop(Some(2), true).unwrap();
+        let bundle = Arc::new(bundle);
+        let tokens = tokens(41, family.vocab);
+        let mut host = HostBlocks::new(bundle.clone(), limits(1, 64)).unwrap();
+        let exact = logits(&mut host, 0, &tokens, 1);
+        for (name, client) in clients() {
+            let config = config(1, 64, PageFormat::F32, true);
+            let mut engine = BlockEngine::new(bundle.clone(), client, config).unwrap();
+            let planned = planned(engine.model(), 1, 64);
+            assert_eq!(engine.device_bytes() as u64, planned, "{name}");
+            let worst = distance(&logits(&mut engine, 0, &tokens, 1), &exact);
+            assert!(worst < 2e-5, "{} on {name}: {worst}", family.name);
         }
     }
 }
@@ -153,20 +185,20 @@ fn official_code_agrees() {
     let root = std::env::var("CRIA_TINY").unwrap();
     for family in FAMILIES {
         let folder = std::path::Path::new(&root).join(family.name);
-        let (tokens, expected) = reference(&folder);
-        let bundle = Arc::new(OcpBundle::open(&folder).unwrap());
-        for (name, client) in clients() {
+        let (tokens, runs) = reference(&folder);
+        for (run, (name, client)) in runs
+            .iter()
+            .flat_map(|r| clients().into_iter().map(move |c| (r, c)))
+        {
+            let name = format!("{}{} on {name}", family.name, run.setting());
             let config = config(1, tokens.len(), PageFormat::F32, true);
-            let mut engine = BlockEngine::new(bundle.clone(), client, config).unwrap();
-            let own = logits(&mut engine, 0, &tokens, 16);
-            let worst = distance(&own, &expected);
-            println!(
-                "{} on {name}: largest relative difference {worst:.1e}",
-                family.name
-            );
-            let mut pairs = own.iter().zip(&expected);
+            let mut engine = BlockEngine::new(run.open(&folder), client, config).unwrap();
+            let own = logits(&mut engine, 0, &tokens, run.chunk());
+            let worst = distance(&own, &run.logits);
+            println!("{name}: largest relative difference {worst:.1e}");
+            let mut pairs = own.iter().zip(&run.logits);
             assert!(pairs.all(|(a, b)| top1_argmax(a) == top1_argmax(b)));
-            assert!(worst < 3e-5, "{} on {name}: {worst}", family.name);
+            assert!(worst < 3e-5, "{name}: {worst}");
         }
     }
 }

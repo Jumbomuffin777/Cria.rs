@@ -177,6 +177,10 @@ mod tests {
                 include_str!("../../cria-ocp/tests/headers/nemotron-cascade-3-30b-a3b.json"),
                 "nemotron-cascade-3-30b-a3b.toml",
             ),
+            (
+                include_str!("../../cria-ocp/tests/headers/nemotron-dory2-4b-bf16.json"),
+                "nemotron-dory2-4b.toml",
+            ),
         ] {
             let config: serde_json::Value = serde_json::from_str(config).unwrap();
             let read = arch::detect(&config).unwrap().recipe(&config).unwrap();
@@ -198,6 +202,7 @@ mod tests {
                 "{recipe}"
             );
             assert_eq!(read.input_norm, written.input_norm);
+            assert_eq!(read.loops, written.loops);
             assert_eq!(read.output, written.output);
         }
     }
@@ -210,18 +215,40 @@ mod tests {
         config["text_config"]["attention_bias"] = true.into();
         assert!(arch::detect(&config).unwrap().recipe(&config).is_err());
         let cascade = include_str!("../../cria-ocp/tests/headers/nemotron-cascade-3-30b-a3b.json");
-        for (key, value) in [
-            ("mlp_hidden_act", serde_json::json!("gelu")),
-            ("n_group", 4.into()),
-            ("moe_latent_size", 512.into()),
-            ("hybrid_override_pattern", "MEX".into()),
+        let dory = include_str!("../../cria-ocp/tests/headers/nemotron-dory2-4b-bf16.json");
+        for (config, key, value) in [
+            (cascade, "mlp_hidden_act", serde_json::json!("gelu")),
+            (cascade, "n_group", 4.into()),
+            (cascade, "moe_latent_size", 512.into()),
+            (cascade, "hybrid_override_pattern", "MEX".into()),
+            (dory, "recurrent_kv_cache_mode", "first_loop".into()),
+            (dory, "loop_input_mixing", false.into()),
+            (dory, "n_output_layers", 13.into()),
         ] {
-            let mut config: serde_json::Value = serde_json::from_str(cascade).unwrap();
+            let mut config: serde_json::Value = serde_json::from_str(config).unwrap();
             let family = arch::detect(&config).unwrap();
             assert!(family.recipe(&config).is_ok());
             config[key] = value;
             assert!(family.recipe(&config).is_err(), "{key}");
         }
+    }
+
+    #[test]
+    fn loops_have_a_limit() {
+        let path = recipes_root().join("models/nemotron-dory2-4b.toml");
+        let mut looped = ModelRecipe::from_file(path).unwrap().decoder.unwrap();
+        assert_eq!([13, 14, 37, 38].map(|l| looped.passes(l)), [1, 4, 4, 1]);
+        looped.set_loop(Some(2), false).unwrap();
+        assert_eq!(looped.passes(14), 2);
+        looped.set_loop(None, true).unwrap();
+        assert_eq!(looped.passes(14), 2);
+        assert!(looped.loops.as_ref().unwrap().share_keys);
+        for passes in [0, 5] {
+            assert!(looped.set_loop(Some(passes), false).is_err());
+        }
+        looped.loops = None;
+        assert!(looped.set_loop(Some(1), false).is_err());
+        assert!(looped.set_loop(None, false).is_ok());
     }
 
     #[test]

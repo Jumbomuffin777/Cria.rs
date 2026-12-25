@@ -90,17 +90,20 @@ fn official_code_agrees() {
     for family in FAMILIES {
         let name = family.name;
         let folder = std::path::Path::new(&root).join(name);
-        let (tokens, expected) = reference(&folder);
-        let bundle = Arc::new(OcpBundle::open(&folder).unwrap());
-        let own = logits(&mut host(&bundle, 1, tokens.len()), 0, &tokens, 16);
-        let worst = distance(&own, &expected);
-        let pairs = own.iter().zip(&expected);
-        let same = pairs.filter(|(a, b)| top1_argmax(a) == top1_argmax(b));
-        let (same, all) = (same.count(), tokens.len());
-        println!(
-            "{name}: {same} of {all} top tokens agree, largest relative difference {worst:.1e}"
-        );
-        assert_eq!(same, all, "{name}");
-        assert!(worst < 2e-5, "{name}: {worst}");
+        let (tokens, runs) = reference(&folder);
+        for run in runs {
+            let name = format!("{name}{}", run.setting());
+            let mut engine = host(&run.open(&folder), 1, tokens.len());
+            let own = logits(&mut engine, 0, &tokens, run.chunk());
+            let worst = distance(&own, &run.logits);
+            let pairs = own.iter().zip(&run.logits);
+            let same = pairs.filter(|(a, b)| top1_argmax(a) == top1_argmax(b));
+            let (same, all) = (same.count(), tokens.len());
+            println!(
+                "{name}: {same} of {all} top tokens agree, largest relative difference {worst:.1e}"
+            );
+            assert_eq!(same, all, "{name}");
+            assert!(worst < 2e-5, "{name}: {worst}");
+        }
     }
 }

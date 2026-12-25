@@ -1,0 +1,66 @@
+schema_version = 1
+
+[meta]
+id = "nemotron-dory2-4b"
+family = "dory2"
+display_name = "Nemotron Labs Dory2.0 4B"
+
+[dimensions]
+vocab_size = 131072
+hidden_size = 3072
+num_layers = 52
+intermediate_size = 12288
+rms_norm_eps = 1e-5
+tie_word_embeddings = false
+max_position_embeddings = 262144
+
+[decoder]
+layers = [
+    ["delta_product"], ["mlp"], ["delta_product"], ["mlp"], ["delta_product"], ["attention"],
+    ["mlp"], ["delta_product"], ["mlp"], ["delta_product"], ["mlp"], ["delta_product"], ["attention"],
+    ["mlp"], ["delta_product"], ["mlp"], ["delta_product"], ["mlp"], ["delta_product"], ["attention"],
+    ["mlp"], ["delta_product"], ["mlp"], ["delta_product"], ["mlp"], ["delta_product"], ["attention"],
+    ["mlp"], ["delta_product"], ["mlp"], ["delta_product"], ["mlp"], ["delta_product"], ["attention"],
+    ["mlp"], ["delta_product"], ["mlp"], ["delta_product"], ["mlp"], ["delta_product"], ["mlp"], ["delta_product"], ["attention"],
+    ["mlp"], ["delta_product"], ["mlp"], ["delta_product"], ["mlp"], ["delta_product"], ["mlp"], ["delta_product"], ["mlp"],
+]
+
+# Layers 14 to 37 run one to four times. NVIDIA suggests to start with two, because most of the gain
+# comes from the second pass.
+[decoder.loops]
+first = 14
+layers = 24
+passes = 4
+most = 4
+condition = 256
+adapter = 256
+eps = 1e-5
+
+[decoder.output]
+norm = { eps = 1e-5 }
+
+[decoder.blocks.delta_product]
+type = "delta_product"
+norm = { eps = 1e-5 }
+key_heads = 8
+value_heads = 96
+key_dim = 64
+value_dim = 32
+steps = 3
+kernel = 4
+order = "steps_first"
+eps = 1e-5
+
+# Without rotary positions. The recurrent layers tell tokens apart by their order.
+[decoder.blocks.attention]
+type = "attention"
+norm = { eps = 1e-5 }
+heads = 24
+kv_heads = 8
+head_dim = 128
+
+[decoder.blocks.mlp]
+type = "mlp"
+norm = { eps = 1e-5 }
+hidden = 12288
+activation = "squared_relu"

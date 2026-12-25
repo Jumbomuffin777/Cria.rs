@@ -166,3 +166,19 @@ fn nemotron_cascade_3_30b_a3b() {
     let name = "model.layers.0.linear_attn.in_proj.weight";
     assert_eq!(format(name), QuantFormat::Mxfp8E4m3);
 }
+
+#[test]
+fn nemotron_dory2_4b_bf16() {
+    let Published { tensors, model } = published("nemotron-dory2-4b-bf16");
+    let source = SafetensorsSource::from_headers(tensors.clone(), &model).unwrap();
+    assert_eq!(validate_text_tensors(&source, &model).unwrap(), 774);
+    assert_eq!(tensors.len(), 774);
+    assert_eq!(kept(&source, QuantFormat::Bf16), 774);
+    dry_run(&source, &model);
+    for name in [
+        "model.layers.0.mixer.k_proj.weight",
+        "model.layers.20.loop_conditioning.up_proj.weight",
+    ] {
+        notices_changes(&tensors, &model, name);
+    }
+}
