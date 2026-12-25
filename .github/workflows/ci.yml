@@ -8,14 +8,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
       - run: cargo test --workspace --locked
       # The tests above built the scripted server that the SDKs talk to.
       - run: |
           python3 -m venv "$RUNNER_TEMP/sdk"
           "$RUNNER_TEMP/sdk/bin/pip" install -q -r crates/cria-server/tests/sdk/requirements.txt
           "$RUNNER_TEMP/sdk/bin/python" -m pytest crates/cria-server/tests/sdk
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
   # Small checkpoints in published layouts, against the official code of each model.
   reference:
@@ -23,14 +28,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      # The test is built while the official code runs.
       - run: |
+          cargo test -p cria-runtime --test blocks --locked --no-run &
+          build=$!
           python3 -m venv "$RUNNER_TEMP/reference"
           "$RUNNER_TEMP/reference/bin/pip" install -q -r tools/requirements-reference.txt
           "$RUNNER_TEMP/reference/bin/python" tools/tiny_reference.py "$RUNNER_TEMP/tiny"
-      # The code of these models is not in a release yet.
-      - run: |
+          # The code of these models is not in a release yet.
           "$RUNNER_TEMP/reference/bin/pip" install -q -r tools/requirements-hy4.txt
           "$RUNNER_TEMP/reference/bin/python" tools/tiny_reference.py "$RUNNER_TEMP/tiny" hy_v4_flash
+          wait "$build"
       - run: cargo test -p cria-runtime --test blocks --locked -- --include-ignored --nocapture
         env:
           CRIA_TINY: ${{ runner.temp }}/tiny

@@ -232,7 +232,7 @@ fn pool_rows(
     let entry = (row * ROW_WORDS as u32) as usize;
     let (slot, pos) = (rows[entry], rows[entry + 1]);
     let size = group as u32;
-    if (pos + 1u32) % size != 0u32 {
+    if pos % size != size - 1u32 {
         terminate!();
     }
     let page = table[(slot * table_stride + pos / PAGE as u32) as usize] * page_words + first;

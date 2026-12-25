@@ -124,7 +124,7 @@ fn official_code_agrees() {
         );
         // Where a sequence leaves the expected one says a lot about the reason.
         let pairs = own.iter().zip(expected);
-        let far = |(a, b): (&Vec<f32>, &Vec<f32>)| distance(&[a.clone()], &[b.clone()]) > 2e-5;
+        let far = |(a, b)| distance(std::slice::from_ref(a), std::slice::from_ref(b)) > 2e-5;
         let far: Vec<usize> = (0..all)
             .zip(pairs.map(far))
             .filter(|x| x.1)
