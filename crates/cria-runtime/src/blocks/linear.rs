@@ -92,6 +92,7 @@ pub(super) fn load_stack(
         QuantFormat::Mxfp4E2m1 => StackFormat::Mxfp4,
         QuantFormat::Nvfp4E2m1 => StackFormat::Nvfp4,
         QuantFormat::Bf16 => StackFormat::Bf16,
+        QuantFormat::Mxfp8E4m3 => StackFormat::Mxfp8,
         other => {
             return Err(RuntimeError::Model(format!(
                 "experts cannot be {}",

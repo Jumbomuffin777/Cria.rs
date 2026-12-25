@@ -9,7 +9,7 @@ use crate::batch::moe::{
     group_picks, open_tile, tile_count, tile_words,
 };
 use crate::batch::{PLANES, ROWS, Step, UNITS, arg};
-use crate::ops::dequant::{bf16_u16_to_f32_cube, exp_neg_cube};
+use crate::ops::dequant::{bf16_u16_to_f32_cube, e4m3_byte_to_f32_cube, exp_neg_cube};
 use crate::recurrent::softplus_cube;
 use cubecl::{prelude::*, server::Handle};
 
@@ -19,6 +19,7 @@ const EXPERT_PLANES: usize = 4;
 const MXFP4: u32 = 0;
 const NVFP4: u32 = 1;
 const BF16: u32 = 2;
+const MXFP8: u32 = 3;
 
 /// How the weights of a stack are stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +29,8 @@ pub enum StackFormat {
     /// An E4M3 scale per 16 codes. The scales of every expert start with its factor.
     Nvfp4,
     Bf16,
+    /// E4M3 codes with a power of two per 32 of them.
+    Mxfp8,
 }
 
 impl StackFormat {
@@ -36,6 +39,7 @@ impl StackFormat {
             Self::Mxfp4 => MXFP4,
             Self::Nvfp4 => NVFP4,
             Self::Bf16 => BF16,
+            Self::Mxfp8 => MXFP8,
         }
     }
 }
@@ -134,6 +138,14 @@ fn load_four(
         w[i + 1] = f32::reinterpret(low & 0xFFFF_0000u32);
         w[i + 2] = bf16_u16_to_f32_cube(high);
         w[i + 3] = f32::reinterpret(high & 0xFFFF_0000u32);
+    } else if comptime!(format == MXFP8) {
+        // A lane has the four codes of a word, and eight lanes share a scale.
+        let bits = data[at as usize];
+        let scale = block_scale(scales, at / 8u32, expert, blocks, false);
+        #[unroll]
+        for n in 0..4usize {
+            w[i + n] = e4m3_byte_to_f32_cube(bits >> (8 * n as u32)) * scale;
+        }
     } else {
         // Eight codes per word, so two lanes share one.
         let bits = data[(at >> 1u32) as usize] >> ((at & 1u32) * 16u32);
@@ -459,11 +471,12 @@ pub fn run_experts(
         StackFormat::Nvfp4 => (16, 8),
         // Blocks only matter for scales.
         StackFormat::Bf16 => (32, 2),
+        StackFormat::Mxfp8 => (32, 4),
     };
     assert!(h.is_multiple_of(block) && inner.is_multiple_of(block));
     let blocks = h * inner / block;
     let scales = match e.format {
-        StackFormat::Mxfp4 => (e.count * blocks).div_ceil(4),
+        StackFormat::Mxfp4 | StackFormat::Mxfp8 => (e.count * blocks).div_ceil(4),
         StackFormat::Nvfp4 => e.count * (1 + blocks / 4),
         StackFormat::Bf16 => 1,
     };
