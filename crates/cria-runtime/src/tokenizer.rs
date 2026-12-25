@@ -87,6 +87,10 @@ fn environment() -> Environment<'static> {
         let json = serde_json::to_value(&value).unwrap_or_default();
         Ok(minijinja::Value::from_safe_string(python_json(&json)))
     });
+    // In Python, nothing is not a list without entries.
+    env.add_test("iterable", |value: minijinja::Value| {
+        !value.is_none() && value.try_iter().is_ok()
+    });
     env.add_function(
         "raise_exception",
         |message: String| -> Result<minijinja::Value, minijinja::Error> {
@@ -504,7 +508,7 @@ mod tests {
         // Line breaks behind tags do not count, and neither do spaces in front of them.
         let template = "{% for m in messages %}\n    {% if m.role == 'tool' %}\n{% continue %}\n    {% endif %}\n\
             {%- generation %}\n{{ m.content }}\n  {% endgeneration -%}\n|{% endfor %}\n\
-            {{ reasoning_effort }}, {{ tools is none }}, {{ strftime_now is defined }}\n";
+            {{ reasoning_effort }}, {{ tools is none }}, {{ tools is iterable }}, {{ strftime_now is defined }}\n";
         let tokenizer = with_template(&format!("{template}{{# 'high' or \"max\" #}}"));
         let messages: Vec<ChatMessage> = serde_json::from_value(json!([
             {"role": "user", "content": "a"},
@@ -514,7 +518,7 @@ mod tests {
         .unwrap();
         let render = |effort| tokenizer.apply_chat_template(&messages, &[], true, effort);
         let text = render(ReasoningEffort::Xhigh).unwrap();
-        assert_eq!(text, "a\n|<c>\n|max, True, False\n");
+        assert_eq!(text, "a\n|<c>\n|max, True, False, False\n");
         // Without a name for it, the closest one counts, or none at all.
         assert!(render(ReasoningEffort::Low).unwrap().contains("|high,"));
         assert!(render(ReasoningEffort::Off).unwrap().contains("|, True"));
