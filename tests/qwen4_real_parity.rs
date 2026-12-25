@@ -36,7 +36,7 @@ fn open_client(backend: &str) -> cubecl::client::Client {
         "cuda" => cubecl::Device::Cuda(cubecl::device::CudaDevice::new(0)).client(),
         #[cfg(feature = "vulkan")]
         "vulkan" => cubecl::Device::Wgpu(
-            cubecl::device::WgpuDevice::new(cubecl::device::WgpuDeviceKind::DiscreteGpu(0))
+            cubecl::device::WgpuDevice::new(cubecl::device::WgpuDeviceKind::DefaultDevice)
                 .on(cubecl::device::WgpuBackend::Vulkan),
         )
         .client(),
@@ -334,10 +334,7 @@ fn batched_steps_match_reference() {
 
     let bundle = Arc::new(OcpBundle::open(var("CRIA_QWEN4_BUNDLE").unwrap()).unwrap());
     let probe = probe_system(false);
-    let gpu = probe.gpus.iter().find(|g| match backend.as_str() {
-        "cuda" => g.supports_cuda,
-        _ => g.supports_vulkan && !g.is_integrated,
-    });
+    let gpu = probe.first_gpu(backend == "cuda");
     let pages = |lane: &Lane| lane.tokens.len().div_ceil(PAGE_TOKENS);
     let options = ServingOptions {
         kv_tokens: lanes.iter().map(pages).sum::<usize>() * PAGE_TOKENS,

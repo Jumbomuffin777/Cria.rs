@@ -28,8 +28,9 @@ use cria_runtime::{
 };
 #[cfg(any(feature = "vulkan", feature = "cuda"))]
 use cria_runtime::{
-    DrafterChoice, GpuEngine, PAGE_TOKENS, Request, Sampling, Serving, ServingOptions, SlotConfig, SlotManager, SlotMetrics, SlotStatus, StepTimes,
-    TieredExpertConfig, kl_divergence, open_planned, open_serving,
+    DrafterChoice, GpuEngine, PAGE_TOKENS, Request, Sampling, Serving, ServingOptions, SlotConfig,
+    SlotManager, SlotMetrics, SlotStatus, StepTimes, TieredExpertConfig, kl_divergence,
+    open_planned, open_serving,
 };
 use std::io::IsTerminal;
 use std::path::PathBuf;
@@ -1157,14 +1158,9 @@ fn parse_drafter(name: &str, model: Option<PathBuf>) -> Result<DrafterChoice> {
 fn probe_backend(backend: &str) -> Result<(SystemProbe, usize)> {
     let probe = probe_system(false);
     let gpu = probe
-        .gpus
-        .iter()
-        .find(|g| match backend {
-            "cuda" => g.supports_cuda,
-            _ => g.supports_vulkan && !g.is_integrated,
-        })
-        .map(|g| g.index)
-        .with_context(|| format!("no {backend} device found"))?;
+        .first_gpu(backend == "cuda")
+        .with_context(|| format!("no {backend} device found"))?
+        .index;
     Ok((probe, gpu))
 }
 
@@ -1271,7 +1267,10 @@ fn bench_drafts(
     let mut serving = open_serving(ocp, client, &probe, gpu, options)?;
     print_serving(&serving);
     let slots = &mut serving.slots;
-    println!("Drafter: {}", slots.drafter().context("nothing to compare")?);
+    println!(
+        "Drafter: {}",
+        slots.drafter().context("nothing to compare")?
+    );
     let side_by_side = options.slots;
     let prompts = DRAFT_PROMPTS.map(|(name, prompt)| {
         let message = ChatMessage {
@@ -1288,7 +1287,10 @@ fn bench_drafts(
             groups.push((name, vec![tokens?]));
         }
     } else {
-        let all = prompts.into_iter().map(|p| p.1).collect::<Result<Vec<_>, _>>()?;
+        let all = prompts
+            .into_iter()
+            .map(|p| p.1)
+            .collect::<Result<Vec<_>, _>>()?;
         let mixed = all.iter().cycle().take(side_by_side).cloned().collect();
         groups.push(("mixed", mixed));
     }
@@ -1528,20 +1530,32 @@ fn open_cubecl_client(backend: &str) -> Result<cubecl::client::Client> {
 
 #[cfg(any(feature = "vulkan", feature = "cuda"))]
 fn open_device(backend: &str, index: usize) -> Result<cubecl::client::Client> {
-    match backend {
+    let client = match backend {
         #[cfg(feature = "vulkan")]
-        "vulkan" => Ok(cubecl::Device::Wgpu(
-            cubecl::device::WgpuDevice::new(cubecl::device::WgpuDeviceKind::DiscreteGpu(index))
-                .on(cubecl::device::WgpuBackend::Vulkan),
-        )
-        .client()),
+        "vulkan" => {
+            use cubecl::device::{WgpuBackend, WgpuDevice, WgpuDeviceKind};
+            // The default is the first discrete GPU, or an integrated one if there is no other.
+            let kind = match index {
+                0 => WgpuDeviceKind::DefaultDevice,
+                _ => WgpuDeviceKind::DiscreteGpu(index),
+            };
+            cubecl::Device::Wgpu(WgpuDevice::new(kind).on(WgpuBackend::Vulkan)).client()
+        }
         #[cfg(feature = "cuda")]
-        "cuda" => Ok(cubecl::Device::Cuda(cubecl::device::CudaDevice::new(index)).client()),
+        "cuda" => cubecl::Device::Cuda(cubecl::device::CudaDevice::new(index)).client(),
         other => bail!(
             "backend '{other}' is not enabled in this build (compiled: {:?})",
             compiled_backends()
         ),
+    };
+    let hardware = &client.properties().hardware;
+    let (least, most) = (hardware.plane_size_min, hardware.plane_size_max);
+    if !cria_kernels::supports_lanes(least, most) {
+        bail!(
+            "this device has {least} to {most} lanes per subgroup, but the kernels need 32 or 64"
+        );
     }
+    Ok(client)
 }
 
 #[cfg(any(feature = "vulkan", feature = "cuda"))]

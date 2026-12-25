@@ -72,6 +72,18 @@ pub struct SystemProbe {
     pub storage: Vec<StorageInfo>,
 }
 
+impl SystemProbe {
+    /// The first GPU for CUDA, or else for Vulkan. An integrated one only counts if there is no other.
+    pub fn first_gpu(&self, cuda: bool) -> Option<&GpuDeviceInfo> {
+        let fits = |gpu: &&GpuDeviceInfo| match cuda {
+            true => gpu.supports_cuda,
+            false => gpu.supports_vulkan,
+        };
+        let gpus = self.gpus.iter().filter(fits);
+        gpus.min_by_key(|gpu| gpu.is_integrated)
+    }
+}
+
 /// Probe local GPUs (CUDA + Vulkan/Metal), CPU SIMD, RAM, and disks.
 pub fn probe_system(bench_io: bool) -> SystemProbe {
     let mut gpus = probe_cuda_devices();
@@ -458,6 +470,55 @@ fn bench_temp_io() -> (Option<std::path::PathBuf>, Option<f64>, Option<f64>) {
     let rand_mb_s = (rand_bytes as f64 / (1024.0 * 1024.0)) / rand_secs;
 
     (canon_dir, Some(seq_mb_s), Some(rand_mb_s))
+}
+
+#[cfg(test)]
+#[test]
+fn integrated_gpus_are_the_last_choice() {
+    let gpu = |index: usize, is_integrated: bool, supports_cuda: bool| GpuDeviceInfo {
+        index,
+        name: String::new(),
+        vendor: String::new(),
+        vendor_id: 0,
+        total_vram_bytes: 0,
+        free_vram_bytes: None,
+        driver_version: None,
+        compute_capability: None,
+        sm_count: None,
+        warp_size: None,
+        pci_bus_id: None,
+        supports_cuda,
+        supports_vulkan: true,
+        supports_metal: false,
+        is_integrated,
+    };
+    let first = |gpus: &[GpuDeviceInfo], cuda: bool| {
+        let probe = SystemProbe {
+            gpus: gpus.to_vec(),
+            peer_links: Vec::new(),
+            cpu: CpuInfo {
+                brand: String::new(),
+                physical_cores: 0,
+                logical_threads: 0,
+                simd_features: Vec::new(),
+            },
+            total_ram_bytes: 0,
+            available_ram_bytes: 0,
+            available_commit_bytes: None,
+            storage: Vec::new(),
+        };
+        probe.first_gpu(cuda).map(|gpu| gpu.index)
+    };
+    let [shared, amd, nvidia] = [
+        gpu(0, true, false),
+        gpu(1, false, false),
+        gpu(2, false, true),
+    ];
+    let all = [shared.clone(), amd, nvidia];
+    assert_eq!(first(&all, false), Some(1));
+    assert_eq!(first(&all, true), Some(2));
+    assert_eq!(first(&[shared.clone()], false), Some(0));
+    assert_eq!(first(&[shared], true), None);
 }
 
 #[cfg(test)]

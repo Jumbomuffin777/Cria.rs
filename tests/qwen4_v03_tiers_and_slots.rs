@@ -572,7 +572,7 @@ fn run_hf_tokenizer_e2e_test(backend_name: &str, client: cubecl::client::Client)
 #[test]
 fn tiered_expert_hierarchy_constrained_budget_vulkan() {
     let client = cubecl::Device::Wgpu(
-        cubecl::device::WgpuDevice::new(cubecl::device::WgpuDeviceKind::DiscreteGpu(0))
+        cubecl::device::WgpuDevice::new(cubecl::device::WgpuDeviceKind::DefaultDevice)
             .on(cubecl::device::WgpuBackend::Vulkan),
     )
     .client();
@@ -590,7 +590,7 @@ fn tiered_expert_hierarchy_constrained_budget_cuda() {
 #[test]
 fn radix_prefix_8_slots_bit_exact_and_reuse_vulkan() {
     let client = cubecl::Device::Wgpu(
-        cubecl::device::WgpuDevice::new(cubecl::device::WgpuDeviceKind::DiscreteGpu(0))
+        cubecl::device::WgpuDevice::new(cubecl::device::WgpuDeviceKind::DefaultDevice)
             .on(cubecl::device::WgpuBackend::Vulkan),
     )
     .client();
@@ -608,7 +608,7 @@ fn radix_prefix_8_slots_bit_exact_and_reuse_cuda() {
 #[test]
 fn hf_tokenizer_and_chat_template_e2e_vulkan() {
     let client = cubecl::Device::Wgpu(
-        cubecl::device::WgpuDevice::new(cubecl::device::WgpuDeviceKind::DiscreteGpu(0))
+        cubecl::device::WgpuDevice::new(cubecl::device::WgpuDeviceKind::DefaultDevice)
             .on(cubecl::device::WgpuBackend::Vulkan),
     )
     .client();
@@ -765,7 +765,7 @@ fn stabilization_cuda() {
 fn stabilization_vulkan() {
     stabilization(
         cubecl::Device::Wgpu(
-            cubecl::device::WgpuDevice::new(cubecl::device::WgpuDeviceKind::DiscreteGpu(0))
+            cubecl::device::WgpuDevice::new(cubecl::device::WgpuDeviceKind::DefaultDevice)
                 .on(cubecl::device::WgpuBackend::Vulkan),
         )
         .client(),

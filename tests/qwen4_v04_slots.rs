@@ -6,9 +6,10 @@ mod common;
 
 use cria_kernels::batch::attention::PageFormat;
 use cria_runtime::{
-    BatchConfig, Draft, DraftSlot, Executor, FinishReason, GpuEngine, KvCacheFormat, Limits,
-    ExternalModelDrafter, MtpDrafter, NgramLookupDrafter, Price, Qwen4State, Request, RuntimeError, Sampling, SequentialExecutor,
-    SlotConfig, SlotManager, SlotStatus, SpeculativeDrafter, top1_argmax,
+    BatchConfig, Draft, DraftSlot, Executor, ExternalModelDrafter, FinishReason, GpuEngine,
+    KvCacheFormat, Limits, MtpDrafter, NgramLookupDrafter, Price, Qwen4State, Request,
+    RuntimeError, Sampling, SequentialExecutor, SlotConfig, SlotManager, SlotStatus,
+    SpeculativeDrafter, top1_argmax,
 };
 use cubecl::client::Client;
 use std::sync::Arc;
@@ -305,7 +306,7 @@ fn sharing_the_device_changes_no_token_cuda() {
 #[test]
 fn sharing_the_device_changes_no_token_vulkan() {
     run(cubecl::Device::Wgpu(
-        cubecl::device::WgpuDevice::new(cubecl::device::WgpuDeviceKind::DiscreteGpu(0))
+        cubecl::device::WgpuDevice::new(cubecl::device::WgpuDeviceKind::DefaultDevice)
             .on(cubecl::device::WgpuBackend::Vulkan),
     )
     .client());

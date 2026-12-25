@@ -237,7 +237,7 @@ fn run_backend_parity_suite(backend_name: &str, client: cubecl::client::Client) 
 #[test]
 fn qwen4_v02_parity_vulkan() {
     let client = cubecl::Device::Wgpu(
-        cubecl::device::WgpuDevice::new(cubecl::device::WgpuDeviceKind::DiscreteGpu(0))
+        cubecl::device::WgpuDevice::new(cubecl::device::WgpuDeviceKind::DefaultDevice)
             .on(cubecl::device::WgpuBackend::Vulkan),
     )
     .client();

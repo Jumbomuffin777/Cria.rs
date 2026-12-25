@@ -438,7 +438,7 @@ fn device_state_matches_host_cuda() {
 #[test]
 fn device_state_matches_host_vulkan() {
     run(cubecl::Device::Wgpu(
-        cubecl::device::WgpuDevice::new(cubecl::device::WgpuDeviceKind::DiscreteGpu(0))
+        cubecl::device::WgpuDevice::new(cubecl::device::WgpuDeviceKind::DefaultDevice)
             .on(cubecl::device::WgpuBackend::Vulkan),
     )
     .client());
