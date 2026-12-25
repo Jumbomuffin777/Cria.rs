@@ -6,7 +6,7 @@ A model can be described correctly and still fail on a device. So this page keep
 |---|---|
 | **Real weights** | The published weights were packed, loaded and compared with a trusted reference on CUDA and Vulkan. |
 | **Pretested** | Every tensor in the real shard headers has a place, with the right type, shape and scales. A small model with the same architecture gives the logits of the official code on CUDA **and** Vulkan. |
-| **CPU only** | As pretested, but only the engine for the CPU was compared. The code for devices compiles and has not run. |
+| **CPU only** | As pretested, but only the engine for the CPU was compared. The code for devices has not run on a GPU. |
 
 ## Status
 
@@ -22,7 +22,9 @@ A model can be described correctly and still fail on a device. So this page keep
 | `deepseek-ai/DeepSeek-V4.1-Flash-1214` | CPU only | 96,085 tensors | 24 of 24 top tokens | not run |
 | `zai-org/GLM-5.4` | CPU only | 118,980 tensors | 50 of 50 top tokens, with three runs of the loop | not run |
 
-No model is pretested yet, because nothing of the block engine has run on a GPU. The tests for that are in `tests/blocks_v05_parity.rs`:
+No model is pretested yet, because nothing of the block engine has run on a GPU. CI only loads the small models on a software Vulkan driver. That shows that the device takes all their weights, that buffers have the planned size, and that the kernels of a short step compile. The driver has too few lanes for right results.
+
+The tests for GPUs are in `tests/blocks_v05_parity.rs`:
 
 ```bash
 pip install -r tools/requirements-reference.txt
