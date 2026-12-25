@@ -12,6 +12,7 @@ import importlib.abc
 import importlib.machinery
 import re
 import sys
+import time
 import types
 import urllib.request
 
@@ -336,8 +337,16 @@ sys.meta_path.insert(0, Finder())
 
 def fetch(url, digest):
     """Download a file, and make sure that it is the one that was read before its digest was noted."""
-    with urllib.request.urlopen(url, timeout=60) as response:
-        data = response.read()
+    for pause in [2, 8, 30, None]:
+        try:
+            with urllib.request.urlopen(url, timeout=60) as response:
+                data = response.read()
+            break
+        except OSError:
+            # The server is busy at times.
+            if pause is None:
+                raise
+            time.sleep(pause)
     found = hashlib.sha256(data).hexdigest()
     if found != digest:
         raise SystemExit(f"{url} has changed: {found}")
