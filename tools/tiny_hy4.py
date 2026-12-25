@@ -3,6 +3,8 @@
 The official code opens it like the published one, so it also checks the names of the weights.
 """
 
+import functools
+
 import torch
 
 from tiny_checkpoint import Checkpoint, save, write
@@ -198,6 +200,12 @@ def checkpoint():
 
 def hy_v4_flash(folder):
     from transformers import HYV4FlashForConditionalGeneration
+    from transformers.models.hy_v4_flash import modeling_hy_v4_flash as official
+
+    # Groups without a positive product all score zero, which happens a lot with two heads. By default
+    # it is open which of them are picked. With this option of the official code, the first ones win.
+    first_wins = functools.partial(official.select_topk_indices, deterministic=True)
+    official.select_topk_indices = first_wins
 
     config, c = configuration(), checkpoint()
     save(folder, config, c)
