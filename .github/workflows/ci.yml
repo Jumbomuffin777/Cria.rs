@@ -38,7 +38,7 @@ jobs:
           # The code of these models is not in a release yet.
           "$RUNNER_TEMP/reference/bin/pip" install -q -r tools/requirements-hy4.txt
           "$RUNNER_TEMP/reference/bin/python" tools/tiny_reference.py "$RUNNER_TEMP/tiny" hy_v4_flash
-          "$RUNNER_TEMP/reference/bin/pip" install -q -r tools/requirements-glm5.txt
+          "$RUNNER_TEMP/reference/bin/pip" install -q --force-reinstall --no-deps -r tools/requirements-glm5.txt
           "$RUNNER_TEMP/reference/bin/python" tools/tiny_reference.py "$RUNNER_TEMP/tiny" glm_loop
           wait "$build"
       - run: cargo test -p cria-runtime --test blocks --locked -- --include-ignored --nocapture
