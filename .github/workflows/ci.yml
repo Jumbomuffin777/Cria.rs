@@ -54,13 +54,23 @@ jobs:
         env:
           CRIA_TINY: ${{ runner.temp }}/tiny
           CRIA_CHATS: ${{ runner.temp }}/chats
-  # There is no GPU here. But a software driver can load every small model and compile its kernels.
+  # There is no GPU here. But a software driver runs the kernels that a GPU runs, with eight lanes per subgroup.
+  # It reads behind buffers when a loop ends, so readable_tail.c keeps some memory there.
   device:
     runs-on: ubuntu-latest
+    env:
+      CUBECL_WGPU_DEFAULT_DEVICE: Cpu
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: env LD_PRELOAD=${{ github.workspace }}/target/readable_tail.so
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: |
           sudo apt-get update -q
           sudo apt-get install -qy libvulkan1 mesa-vulkan-drivers
-      - run: cargo test -p cria-cli --features vulkan --test blocks_v05_parity --locked models_load_without_a_gpu -- --ignored --nocapture
+      - run: mkdir -p target && cc -O1 -Wall -Werror -shared -fPIC -o target/readable_tail.so .github/readable_tail.c
+      - run: >
+          cargo test -p cria-cli --features vulkan --locked
+          --test rows_on_devices --test blocks_v05_parity
+          --test qwen4_v02_parity --test qwen4_v03_tiers_and_slots
+          --test qwen4_v04_batch --test qwen4_v04_device_state --test qwen4_v04_slots
+          -- --nocapture
