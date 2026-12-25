@@ -3,8 +3,9 @@
 //! In [`enter`] and [`settle`], `state` is what the loop has made of a row so far, and `input` what it started from. A pass reads
 //! the sum of both, and moves the state a part of the way to its own result.
 
-use crate::batch::{PLANES, ROWS, Step, UNITS, arg, cube_sum};
+use crate::batch::{ROWS, Step, UNITS, arg, cube_sum};
 use crate::ops::dequant::exp_neg_cube;
+use crate::rows::{self, rows_of};
 use cubecl::{prelude::*, server::Handle};
 
 /// Write what a pass reads into `sum`, and the stream of its blocks into `x`. The first pass starts
@@ -23,12 +24,13 @@ fn enter_rows(
     eps: f32,
     #[comptime] first: bool,
 ) {
+    let planes = rows_of(UNITS).comptime();
     let row = CUBE_POS_X;
     if row >= header[ROWS] {
         terminate!();
     }
     let line = row * h;
-    let mut partial = Shared::<[f32]>::new_slice(PLANES);
+    let mut partial = Shared::<[f32]>::new_slice(planes);
     let mut square = 0.0f32;
     let mut i = UNIT_POS;
     while i < h {
@@ -78,13 +80,14 @@ fn settle_rows(
 /// It has a weight per channel, and then a bias.
 #[cube(launch_unchecked)]
 fn approach_rows(header: &[u32], input: &[f32], gate: &[f32], x: &mut [f32], h: u32, eps: f32) {
+    let planes = rows_of(UNITS).comptime();
     let row = CUBE_POS_X;
     if row >= header[ROWS] {
         terminate!();
     }
     let line = row * h;
     // Two sets of sums, so a slow unit never reads those of the other sum.
-    let mut partial = Shared::<[f32]>::new_slice(2 * PLANES);
+    let mut partial = Shared::<[f32]>::new_slice(2 * planes);
     let mut square = 0.0f32;
     let mut dot = 0.0f32;
     let mut i = UNIT_POS;
@@ -95,7 +98,7 @@ fn approach_rows(header: &[u32], input: &[f32], gate: &[f32], x: &mut [f32], h: 
         i += UNITS as u32;
     }
     let gain = 1.0f32 / f32::sqrt(cube_sum(&mut partial, 0, square) / (h as f32) + eps);
-    let logit = cube_sum(&mut partial, PLANES, dot) * gain + gate[h as usize];
+    let logit = cube_sum(&mut partial, planes, dot) * gain + gate[h as usize];
     let share = 1.0f32 / (1.0f32 + exp_neg_cube(logit));
     let mut i = UNIT_POS;
     while i < h {
@@ -158,7 +161,7 @@ pub fn enter(
         enter_rows::launch_unchecked(
             c,
             CubeCount::Static(capacity as u32, 1, 1),
-            CubeDim::new_2d(32, PLANES as u32),
+            rows::cube(c, UNITS),
             s.header_arg(),
             arg(&b.state, n),
             arg(&b.input, n),
@@ -218,7 +221,7 @@ pub fn approach(
         approach_rows::launch_unchecked(
             c,
             CubeCount::Static(capacity as u32, 1, 1),
-            CubeDim::new_2d(32, PLANES as u32),
+            rows::cube(c, UNITS),
             s.header_arg(),
             arg(input, n),
             arg(gate, h + 1),

@@ -1,13 +1,13 @@
 //! Grouped MoE dispatch kernels (2 GPU dispatches per layer for all active `top_k` experts!).
 
 use crate::ops::dequant::{dot_mxfp4_word, load_ue8m0_scale, silu_f32_cube};
-use crate::rows::row_sum;
+use crate::rows::{row_lanes, row_sum};
 use cubecl::prelude::*;
 
 /// Fused grouped MoE gate + up + SwiGLU projection in MXFP4:
 /// Computes `silu(W_gate[e, row] · x) * (W_up[e, row] · x)` reading `x` ONCE per active expert.
 ///
-/// Launch geometry: `CubeDim::new_2d(32, 4)`, `CubeCount::Static(moe_inter.div_ceil(4), top_k, 1)`.
+/// Launch geometry: cubes of 128 units, with an output per row of the cube, and `top_k` cubes on Y.
 #[cube(launch_unchecked)]
 pub fn grouped_moe_gate_up_swiglu_mxfp4_kernel(
     x: &[Vector<f32, Const<4>>],
@@ -20,6 +20,7 @@ pub fn grouped_moe_gate_up_swiglu_mxfp4_kernel(
     moe_inter: u32,
     k: u32,
 ) {
+    let lanes = row_lanes().comptime();
     let row = CUBE_POS_X * CUBE_DIM_Y + UNIT_POS_Y;
     let slot = CUBE_POS_Y;
     if row >= moe_inter {
@@ -63,7 +64,7 @@ pub fn grouped_moe_gate_up_swiglu_mxfp4_kernel(
         u_blk += dot_mxfp4_word(u4.extract(3usize), x6, x7);
         up_acc += u_blk * us;
 
-        b += 32usize;
+        b += lanes;
     }
 
     let g_sum = row_sum(gate_acc);
@@ -76,7 +77,7 @@ pub fn grouped_moe_gate_up_swiglu_mxfp4_kernel(
 /// Fused grouped MoE down projection + weighted top-k reduction in MXFP4:
 /// Computes `sum_{s=0..top_k} weight[s] * (W_down[expert_ids[s], row] · hidden_act[s])`.
 ///
-/// Launch geometry: `CubeDim::new_2d(32, 4)`, `CubeCount::Static(hidden.div_ceil(4), 1, 1)`.
+/// Launch geometry: cubes of 128 units, with an output per row of the cube.
 #[cube(launch_unchecked)]
 pub fn grouped_moe_down_reduce_mxfp4_kernel(
     hidden_act: &[Vector<f32, Const<4>>],
@@ -89,6 +90,7 @@ pub fn grouped_moe_down_reduce_mxfp4_kernel(
     moe_inter: u32,
     top_k: u32,
 ) {
+    let lanes = row_lanes().comptime();
     let row = CUBE_POS_X * CUBE_DIM_Y + UNIT_POS_Y;
     if row >= hidden {
         terminate!();
@@ -131,7 +133,7 @@ pub fn grouped_moe_down_reduce_mxfp4_kernel(
             );
             acc += blk * scale;
 
-            b += 32usize;
+            b += lanes;
         }
         total_acc += acc * ew;
     }
@@ -155,7 +157,7 @@ fn nv_scale(scales: &[u32], block: usize, expert: usize, count: usize) -> f32 {
 /// Fused grouped MoE gate + up + SwiGLU projection in NVFP4:
 /// Computes `silu(W_gate[e, row] · x) * (W_up[e, row] · x)` reading `x` ONCE per active expert.
 ///
-/// Launch geometry: `CubeDim::new_2d(32, 4)`, `CubeCount::Static(moe_inter.div_ceil(4), top_k, 1)`.
+/// Launch geometry: cubes of 128 units, with an output per row of the cube, and `top_k` cubes on Y.
 #[cube(launch_unchecked)]
 pub fn grouped_moe_gate_up_swiglu_nvfp4_kernel(
     x: &[Vector<f32, Const<4>>],
@@ -168,6 +170,7 @@ pub fn grouped_moe_gate_up_swiglu_nvfp4_kernel(
     moe_inter: u32,
     k: u32,
 ) {
+    let lanes = row_lanes().comptime();
     let row = CUBE_POS_X * CUBE_DIM_Y + UNIT_POS_Y;
     let slot = CUBE_POS_Y;
     if row >= moe_inter {
@@ -213,7 +216,7 @@ pub fn grouped_moe_gate_up_swiglu_nvfp4_kernel(
         u_blk += dot_mxfp4_word(u4.extract(1usize), x2, x3);
         up_acc += u_blk * us;
 
-        b += 32usize;
+        b += lanes;
     }
 
     let g_sum = row_sum(gate_acc);
@@ -226,7 +229,7 @@ pub fn grouped_moe_gate_up_swiglu_nvfp4_kernel(
 /// Fused grouped MoE down projection + weighted top-k reduction in NVFP4:
 /// Computes `sum_{s=0..top_k} weight[s] * (W_down[expert_ids[s], row] · hidden_act[s])`.
 ///
-/// Launch geometry: `CubeDim::new_2d(32, 4)`, `CubeCount::Static(hidden.div_ceil(4), 1, 1)`.
+/// Launch geometry: cubes of 128 units, with an output per row of the cube.
 #[cube(launch_unchecked)]
 pub fn grouped_moe_down_reduce_nvfp4_kernel(
     hidden_act: &[Vector<f32, Const<4>>],
@@ -239,6 +242,7 @@ pub fn grouped_moe_down_reduce_nvfp4_kernel(
     moe_inter: u32,
     top_k: u32,
 ) {
+    let lanes = row_lanes().comptime();
     let row = CUBE_POS_X * CUBE_DIM_Y + UNIT_POS_Y;
     if row >= hidden {
         terminate!();
@@ -276,7 +280,7 @@ pub fn grouped_moe_down_reduce_nvfp4_kernel(
             );
             acc += blk * scale;
 
-            b += 32usize;
+            b += lanes;
         }
         total_acc += acc * ew;
     }

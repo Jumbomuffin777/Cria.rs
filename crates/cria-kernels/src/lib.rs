@@ -19,7 +19,7 @@ pub use collective::*;
 pub use cpu_simd::*;
 pub use launch::*;
 pub use ple::*;
-pub use rows::supports_lanes;
+pub use rows::{check_rows, supports_lanes};
 
 use cria_recipes::QuantFormat;
 use cubecl::{prelude::*, server::Handle};

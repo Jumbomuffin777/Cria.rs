@@ -1,15 +1,12 @@
 //! Products with four-bit weights: `[m, k]` codes times `[rows, k]` activations.
 
-use crate::batch::arg;
 use crate::batch::gemm::{Geometry, ROW_GROUP, RowCount};
 use crate::batch::moe::{add_four, code_table, decode_four};
+use crate::batch::{UNITS, arg};
 use crate::ops::dequant::{e4m3_byte_to_f32_cube, load_ue8m0_scale};
-use crate::rows::row_sum;
+use crate::rows::{self, row_lanes, row_sum};
 use cubecl::{prelude::*, server::Handle};
 use std::cmp::min;
-
-/// Planes per cube.
-const PLANES: usize = 8;
 
 /// Scale of a block of 16 codes (NVFP4) or 32 codes (MXFP4).
 #[cube]
@@ -42,6 +39,8 @@ fn four_bit_product(
     #[comptime] run: usize,
     #[comptime] nv: bool,
 ) {
+    let lanes = row_lanes().comptime();
+    let next = comptime!(lanes as u32);
     let batch = CUBE_POS_Y * tile as u32;
     if batch >= step[rows_at] {
         terminate!();
@@ -91,7 +90,7 @@ fn four_bit_product(
                 }
             }
         }
-        j += 32u32;
+        j += next;
     }
     #[unroll]
     for i in 0..run * tile {
@@ -140,13 +139,13 @@ pub fn product_fp4(
     let block = if w.factor.is_some() { 16 } else { 32 };
     assert!(w.k.is_multiple_of(block) && !g.split);
     let batches = rows.capacity.div_ceil(g.tile);
-    let cubes = w.m.div_ceil(g.run * PLANES);
+    let cubes = w.m.div_ceil(g.run * rows::rows(c, UNITS));
     let values = batches * g.tile;
     unsafe {
         four_bit_product::launch_unchecked(
             c,
             CubeCount::Static(cubes as u32, batches as u32, 1),
-            CubeDim::new_2d(32, PLANES as u32),
+            rows::cube(c, UNITS),
             arg(&w.data, w.m * w.k / 8),
             arg(&w.scales, (w.m * w.k / block).div_ceil(4)),
             arg(x, values * w.k / 4),

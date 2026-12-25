@@ -8,11 +8,11 @@
 //! A layer can keep only some experts on the device. Its `places` table maps experts to positions in
 //! the device stack, and experts without a place are left out here.
 
-use super::{PLANES, ROWS, Step, UNITS, arg};
+use super::{ROWS, Step, UNITS, arg};
 use crate::ops::dequant::{
     e2m1_nibble_to_f32_cube, e4m3_byte_to_f32_cube, exp_neg_cube, load_ue8m0_scale, silu_f32_cube,
 };
-use crate::rows::row_sum;
+use crate::rows::{self, row_lanes, row_sum};
 use cubecl::{prelude::*, server::Handle};
 
 /// Marks an expert that is not on the device, and unused entries of a tile.
@@ -21,8 +21,8 @@ pub const ABSENT: u32 = u32::MAX;
 /// Picks per tile.
 pub(crate) const TILE: usize = 8;
 
-/// Planes per cube.
-const EXPERT_PLANES: usize = 4;
+/// Units per cube.
+const EXPERT_UNITS: usize = 128;
 
 /// Launch geometry of the experts. It changes speed, never results.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -247,6 +247,10 @@ fn gate_up_tiles(
     #[comptime] run: usize,
     #[comptime] block: usize,
 ) {
+    let lanes = row_lanes().comptime();
+    let step = comptime!(lanes as u32);
+    // The table needs all rows of the cube, also those that have nothing to do.
+    let table = code_table();
     let first = (CUBE_POS_X * CUBE_DIM_Y + UNIT_POS_Y) * run as u32;
     let t = CUBE_POS_Y;
     if first >= inner || t >= tile_count(header, tiles, k, tile) {
@@ -264,7 +268,6 @@ fn gate_up_tiles(
         gates[i] = 0.0f32;
         ups[i] = 0.0f32;
     }
-    let table = code_table();
     // Weights are decoded once and shared by all picks.
     let mut gate_weights = Array::<f32>::new(run * 4);
     let mut up_weights = Array::<f32>::new(run * 4);
@@ -299,7 +302,7 @@ fn gate_up_tiles(
                 }
             }
         }
-        j += 32u32;
+        j += step;
     }
     #[unroll]
     for i in 0..tile {
@@ -335,6 +338,10 @@ fn down_tiles(
     #[comptime] run: usize,
     #[comptime] block: usize,
 ) {
+    let lanes = row_lanes().comptime();
+    let step = comptime!(lanes as u32);
+    // The table needs all rows of the cube, also those that have nothing to do.
+    let table = code_table();
     let first = (CUBE_POS_X * CUBE_DIM_Y + UNIT_POS_Y) * run as u32;
     let t = CUBE_POS_Y;
     if first >= h || t >= tile_count(header, tiles, k, tile) {
@@ -350,7 +357,6 @@ fn down_tiles(
     for i in 0..tile * run {
         sums[i] = 0.0f32;
     }
-    let table = code_table();
     let mut down_weights = Array::<f32>::new(run * 4);
     let nv = comptime!(block == 16);
     let columns = inner / 4u32;
@@ -376,7 +382,7 @@ fn down_tiles(
                 }
             }
         }
-        j += 32u32;
+        j += step;
     }
     #[unroll]
     for i in 0..tile {
@@ -444,7 +450,7 @@ pub fn route(
         route_rows::launch_unchecked(
             c,
             CubeCount::Static(capacity as u32, 1, 1),
-            CubeDim::new_2d(32, PLANES as u32),
+            rows::cube(c, UNITS),
             s.header_arg(),
             arg(logits, capacity * width),
             arg(table, table_len),
@@ -485,9 +491,9 @@ pub fn experts(
     let (gate, gate_scales) = plane(&e.gate);
     let (up, up_scales) = plane(&e.up);
     let (down, down_scales) = plane(&e.down);
-    let dim = CubeDim::new_2d(32, EXPERT_PLANES as u32);
-    let cubes = |rows: usize| {
-        let x = rows.div_ceil(EXPERT_PLANES * g.run);
+    let dim = rows::cube(c, EXPERT_UNITS);
+    let cubes = |outputs: usize| {
+        let x = outputs.div_ceil(rows::rows(c, EXPERT_UNITS) * g.run);
         CubeCount::Static(x as u32, picks as u32, 1)
     };
     let tile = if g.grouped { TILE } else { 1 };
@@ -503,7 +509,7 @@ pub fn experts(
             group_picks::launch_unchecked(
                 c,
                 CubeCount::Static(1, 1, 1),
-                CubeDim::new_2d(32, PLANES as u32),
+                rows::cube(c, UNITS),
                 s.header_arg(),
                 arg(&b.slots, picks),
                 tiles(),

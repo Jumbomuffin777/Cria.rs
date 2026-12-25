@@ -1,7 +1,8 @@
 //! The gate behind a recurrence: `norm(y * silu(gate))`, for groups of channels.
 
-use crate::batch::{PLANES, ROWS, Step, UNITS, arg, cube_sum};
+use crate::batch::{ROWS, Step, UNITS, arg, cube_sum};
 use crate::ops::dequant::silu_f32_cube;
+use crate::rows::{self, rows_of};
 use cubecl::{prelude::*, server::Handle};
 
 /// One group of channels of one row.
@@ -19,6 +20,7 @@ fn gate_rows(
     gates_at: u32,
     eps: f32,
 ) {
+    let planes = rows_of(UNITS).comptime();
     let row = CUBE_POS_Y;
     if row >= header[ROWS] {
         terminate!();
@@ -26,7 +28,7 @@ fn gate_rows(
     let first = CUBE_POS_X * size;
     let line = row * n + first;
     let gate = row * width + gates_at + first;
-    let mut partial = Shared::<[f32]>::new_slice(PLANES);
+    let mut partial = Shared::<[f32]>::new_slice(planes);
     let mut sum = 0.0f32;
     let mut i = UNIT_POS;
     while i < size {
@@ -76,7 +78,7 @@ pub fn gate(
         gate_rows::launch_unchecked(
             c,
             CubeCount::Static((n / norm.size) as u32, capacity as u32, 1),
-            CubeDim::new_2d(32, PLANES as u32),
+            rows::cube(c, UNITS),
             s.header_arg(),
             arg(y, capacity * n),
             arg(gates.rows, capacity * gates.width),

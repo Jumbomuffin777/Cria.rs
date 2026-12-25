@@ -8,15 +8,13 @@
 //! The lane that accumulates a product and the order of its additions depend only on the matrix.
 //! A row's result is therefore the same bit pattern in every batch.
 
+use super::UNITS;
 use crate::ops::dequant::{
     bf16_u16_to_f32_cube, e4m3_lane_to_f32_cube, load_ue8m0_scale, silu_f32_cube,
 };
-use crate::rows::row_sum;
+use crate::rows::{self, row_lanes, row_sum, rows_of};
 use cubecl::{prelude::*, server::Handle};
 use std::cmp::min;
-
-/// Planes per cube.
-const PLANES: usize = 8;
 
 /// Batch rows that are skipped together when a tile is not full.
 pub(crate) const ROW_GROUP: usize = 2;
@@ -137,6 +135,8 @@ fn gemm_bf16(
     #[comptime] split: bool,
     #[comptime] activate: bool,
 ) {
+    let lanes = row_lanes().comptime();
+    let planes = rows_of(UNITS).comptime();
     let group = if split {
         CUBE_POS_X
     } else {
@@ -147,7 +147,7 @@ fn gemm_bf16(
     if first >= m || batch >= step[rows_at] {
         terminate!();
     }
-    let mut partial = Shared::<[f32]>::new_slice(if split { PLANES * run * tile } else { 1 });
+    let mut partial = Shared::<[f32]>::new_slice(if split { planes * run * tile } else { 1 });
     let stride = (k / 4u32) as usize;
     let mut acc = Array::<f32>::new(run * tile);
     #[unroll]
@@ -156,7 +156,7 @@ fn gemm_bf16(
     }
     let active = step[rows_at] - batch;
     let mut wv = Array::<f32>::new(run * 4);
-    let lanes = comptime!(if split { 32 * PLANES } else { 32 });
+    let lanes = comptime!(if split { UNITS } else { lanes });
     let mut j = if split { UNIT_POS } else { UNIT_POS_X } as usize;
     while j < stride {
         #[unroll]
@@ -228,6 +228,8 @@ fn gemm_mxfp8(
     #[comptime] activate: bool,
     #[comptime] glu: bool,
 ) {
+    let lanes = row_lanes().comptime();
+    let planes = rows_of(UNITS).comptime();
     let group = if split {
         CUBE_POS_X
     } else {
@@ -238,7 +240,7 @@ fn gemm_mxfp8(
     if first >= m || batch >= step[rows_at] {
         terminate!();
     }
-    let mut partial = Shared::<[f32]>::new_slice(if split { PLANES * run * tile } else { 1 });
+    let mut partial = Shared::<[f32]>::new_slice(if split { planes * run * tile } else { 1 });
     let words = (k / 4u32) as usize;
     let stride = if glu { words * 2usize } else { words };
     let mut acc = Array::<f32>::new(run * tile);
@@ -249,7 +251,7 @@ fn gemm_mxfp8(
     let active = step[rows_at] - batch;
     let mut wv = Array::<f32>::new(run * 4);
     let mut xv = Array::<f32>::new(4usize);
-    let lanes = comptime!(if split { 32 * PLANES } else { 32 });
+    let lanes = comptime!(if split { UNITS } else { lanes });
     let mut j = if split { UNIT_POS } else { UNIT_POS_X } as usize;
     while j < words {
         #[unroll]
@@ -338,10 +340,10 @@ pub fn gemm(
     let cubes = if g.split {
         groups
     } else {
-        groups.div_ceil(PLANES)
+        groups.div_ceil(rows::rows(c, UNITS))
     };
     let count = CubeCount::Static(cubes as u32, batches as u32, 1);
-    let dim = CubeDim::new_2d(32, PLANES as u32);
+    let dim = rows::cube(c, UNITS);
     let glu = fuse == Fuse::Glu;
     let columns = if glu { 2 * w.k } else { w.k };
     let x = unsafe { BufferArg::from_raw_parts(x, batches * g.tile * columns / 4) };

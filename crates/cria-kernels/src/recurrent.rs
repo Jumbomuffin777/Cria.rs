@@ -4,7 +4,7 @@
 //! a sequence state is cheap and a checkpoint never changes. All dimensions are element counts.
 
 use crate::ops::dequant::{exp_neg_cube, silu_f32_cube};
-use crate::rows::row_sum;
+use crate::rows::{self, row_lanes, row_sum};
 use cubecl::{prelude::*, server::Handle};
 use std::sync::Arc;
 
@@ -146,20 +146,21 @@ fn delta_rule(
 /// RMS-normalize each head with shared weights and gate it: `norm(x) * w * sigmoid(z)`.
 #[cube(launch_unchecked)]
 fn gated_head_norm(x: &[f32], w: &[f32], z: &[f32], out: &mut [f32], width: u32, eps: f32) {
+    let lanes = row_lanes().comptime();
     let start = (CUBE_POS_X * width) as usize;
     let mut sum = 0.0f32;
     let mut j = UNIT_POS_X as usize;
     while j < width as usize {
         let v = x[start + j];
         sum += v * v;
-        j += 32usize;
+        j += lanes;
     }
     let inv = 1.0f32 / f32::sqrt(row_sum(sum) / (width as f32) + eps);
     let mut i = UNIT_POS_X as usize;
     while i < width as usize {
         let gate = 1.0f32 + exp_neg_cube(z[start + i]);
         out[start + i] = x[start + i] * inv * w[i] / gate;
-        i += 32usize;
+        i += lanes;
     }
 }
 
@@ -259,7 +260,7 @@ impl DeviceDeltaNet {
             gated_head_norm::launch_unchecked(
                 c,
                 CubeCount::Static(w.value_heads as u32, 1, 1),
-                CubeDim::new_1d(32),
+                rows::single(c),
                 BufferArg::from_raw_parts(raw, width),
                 BufferArg::from_raw_parts(w.norm.clone(), w.value_dim),
                 BufferArg::from_raw_parts(z, width),
@@ -313,12 +314,13 @@ fn conv(
 /// Gate the shared lexical value into every residual stream.
 #[cube(launch_unchecked)]
 fn lexical_gate(key: &[f32], query: &[f32], value: &[f32], out: &mut [f32], width: u32) {
+    let lanes = row_lanes().comptime();
     let start = (CUBE_POS_X * width) as usize;
     let mut dot = 0.0f32;
     let mut j = UNIT_POS_X as usize;
     while j < width as usize {
         dot += key[start + j] * query[start + j];
-        j += 32usize;
+        j += lanes;
     }
     let raw = row_sum(dot) / f32::sqrt(width as f32);
     let magnitude = select(raw < 0.0f32, -raw, raw);
@@ -328,7 +330,7 @@ fn lexical_gate(key: &[f32], query: &[f32], value: &[f32], out: &mut [f32], widt
     let mut i = UNIT_POS_X as usize;
     while i < width as usize {
         out[start + i] = gate * value[i];
-        i += 32usize;
+        i += lanes;
     }
 }
 
@@ -384,7 +386,7 @@ impl DeviceLexical {
             lexical_gate::launch_unchecked(
                 c,
                 CubeCount::Static(b as u32, 1, 1),
-                CubeDim::new_1d(32),
+                rows::single(c),
                 BufferArg::from_raw_parts(key, n),
                 BufferArg::from_raw_parts(query, n),
                 BufferArg::from_raw_parts(value, h),

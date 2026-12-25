@@ -7,9 +7,9 @@
 
 use super::index::IndexShape;
 use crate::batch::attention::{PAGE, PageFormat, decode, encode, limit};
-use crate::batch::{PLANES, ROW_WORDS, ROWS, Step, arg};
+use crate::batch::{ROW_WORDS, ROWS, Step, UNITS, arg};
 use crate::ops::dequant::exp_neg_cube;
-use crate::rows::{row_max, row_sum};
+use crate::rows::{self, row_lanes, row_max, row_sum};
 use cubecl::{prelude::*, server::Handle};
 
 /// What the heads of a block do.
@@ -127,6 +127,8 @@ fn prepare_heads(
     #[comptime] normed: bool,
     #[comptime] rotary: bool,
 ) {
+    let lanes = row_lanes().comptime();
+    let step = comptime!(lanes as u32);
     let row = CUBE_POS_Y;
     if row >= header[ROWS] {
         terminate!();
@@ -144,7 +146,7 @@ fn prepare_heads(
         while j < d {
             let v = proj[(src + j) as usize];
             sum += v * v;
-            j += 32u32;
+            j += step;
         }
         gain = 1.0f32 / f32::sqrt(row_sum(sum) / (d as f32) + eps);
     }
@@ -156,7 +158,7 @@ fn prepare_heads(
         while i < d {
             query[(to + i) as usize] =
                 turned(proj, src, factors, factor, rope, angles, i, d, gain, rotary);
-            i += 32u32;
+            i += step;
         }
     } else {
         let at = (row * ROW_WORDS as u32) as usize;
@@ -179,7 +181,7 @@ fn prepare_heads(
                 let v = select(v < 0.0f32, -v, v);
                 key_max = select(k > key_max, k, key_max);
                 value_max = select(v > value_max, v, value_max);
-                i += 32u32;
+                i += step;
             }
             let key_max = row_max(key_max);
             let value_max = row_max(value_max);
@@ -204,7 +206,7 @@ fn prepare_heads(
             }
             pages[(page + line * words + word) as usize] = key;
             pages[(page + (line + kv_heads) * words + word) as usize] = value;
-            word += 32u32;
+            word += step;
         }
     }
 }
@@ -240,6 +242,8 @@ fn attend_heads(
     #[comptime] loads: usize,
     #[comptime] planes: usize,
 ) {
+    let lanes = row_lanes().comptime();
+    let step = comptime!(lanes as u32);
     let row = CUBE_POS_Y;
     if row >= header[ROWS] {
         terminate!();
@@ -264,7 +268,7 @@ fn attend_heads(
         for n in 0..loads {
             #[unroll]
             for m in 0..packing {
-                let i = (UNIT_POS_X + 32u32 * n as u32) * packing as u32 + m as u32;
+                let i = (UNIT_POS_X + step * n as u32) * packing as u32 + m as u32;
                 q[(h * loads + n) * packing + m] = query[(queries + h as u32 * d + i) as usize];
                 acc[(h * loads + n) * packing + m] = 0.0f32;
             }
@@ -302,7 +306,7 @@ fn attend_heads(
         }
         #[unroll]
         for n in 0..loads {
-            let word = pages[(keys + 32u32 * n as u32) as usize];
+            let word = pages[(keys + step * n as u32) as usize];
             #[unroll]
             for m in 0..packing {
                 let k = decode(word, m, format);
@@ -330,7 +334,7 @@ fn attend_heads(
         }
         #[unroll]
         for n in 0..loads {
-            let word = pages[(values + 32u32 * n as u32) as usize];
+            let word = pages[(values + step * n as u32) as usize];
             #[unroll]
             for m in 0..packing {
                 let v = decode(word, m, format);
@@ -347,8 +351,8 @@ fn attend_heads(
     let plane = UNIT_POS_Y as usize;
     let mut highs = Shared::<[f32]>::new_slice(planes * own);
     let mut sums = Shared::<[f32]>::new_slice(planes * own);
-    let mut parts = Shared::<[f32]>::new_slice(planes * own * loads * packing * 32);
-    let block = own * loads * packing * 32;
+    let mut parts = Shared::<[f32]>::new_slice(planes * own * loads * packing * lanes);
+    let block = own * loads * packing * lanes;
     if UNIT_POS_X == 0u32 {
         #[unroll]
         for h in 0..own {
@@ -371,8 +375,8 @@ fn attend_heads(
         for n in 0..loads {
             #[unroll]
             for m in 0..packing {
-                let i = (UNIT_POS_X as usize + 32 * n) * packing + m;
-                parts[plane * block + h * loads * packing * 32 + i] =
+                let i = (UNIT_POS_X as usize + lanes * n) * packing + m;
+                parts[plane * block + h * loads * packing * lanes + i] =
                     acc[(h * loads + n) * packing + m] * shrink;
             }
         }
@@ -394,7 +398,7 @@ fn attend_heads(
             total *= 1.0f32 + exp_neg_cube(proj[(gates + channel) as usize]);
         }
         out[(row * heads * d + channel) as usize] = value / total;
-        o += 32u32 * planes as u32;
+        o += step * planes as u32;
     }
 }
 
@@ -439,14 +443,10 @@ pub fn attention(
     let own = [4, 2].into_iter().find(|n| group.is_multiple_of(*n));
     let own = own.unwrap_or(1);
     assert!(h.supports(format));
-    let loads = h.dim / 32 / packing;
+    let lanes = rows::lanes(c);
+    let loads = h.dim / lanes / packing;
     // The merge needs `planes * own * dim` shared values.
-    let room = c.properties().hardware.max_shared_memory_size;
-    let planes = if room >= PLANES * own * (h.dim + 2) * 4 {
-        PLANES
-    } else {
-        PLANES / 2
-    };
+    let planes = rows::fitting(c, UNITS, own * (h.dim + 2));
     let columns = h.columns();
     let ids = || arg(&table.ids, table.len);
     let query = || arg(b.query, capacity * h.queries());
@@ -456,7 +456,7 @@ pub fn attention(
         prepare_heads::launch_unchecked(
             c,
             CubeCount::Static((h.heads + h.kv_heads) as u32, capacity as u32, 1),
-            CubeDim::new_1d(32),
+            rows::single(c),
             s.header_arg(),
             s.rows_arg(),
             ids(),
@@ -482,7 +482,7 @@ pub fn attention(
         attend_heads::launch_unchecked(
             c,
             CubeCount::Static((h.heads / own) as u32, capacity as u32, 1),
-            CubeDim::new_2d(32, planes as u32),
+            rows::cube(c, planes * lanes),
             s.header_arg(),
             s.rows_arg(),
             ids(),

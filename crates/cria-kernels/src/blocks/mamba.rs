@@ -6,10 +6,10 @@
 
 use super::window::{close_window, has_channel, keep_inputs, open_window, own_channel, take_in};
 use crate::batch::recurrent::{Place, StateBuffer};
-use crate::batch::{PLANES, SEGMENT_WORDS, SEGMENTS, Step, UNITS, arg};
+use crate::batch::{SEGMENT_WORDS, SEGMENTS, Step, UNITS, arg};
 use crate::ops::dequant::exp_neg_cube;
 use crate::recurrent::softplus_cube;
-use crate::rows::row_sum;
+use crate::rows::{self, row_lanes, row_sum, rows_of};
 use cubecl::{prelude::*, server::Handle};
 
 /// Values per head in [`MambaWeights::heads`].
@@ -47,7 +47,10 @@ fn mamba_rows(
     #[comptime] n: usize,
     #[comptime] taps: usize,
     #[comptime] drafts: usize,
+    #[comptime] units: usize,
 ) {
+    let lanes = row_lanes().comptime();
+    let planes = rows_of(units).comptime();
     let segment = CUBE_POS_Y;
     if segment >= header[SEGMENTS] {
         terminate!();
@@ -62,7 +65,7 @@ fn mamba_rows(
     let kept = replay + segments[at + 5];
 
     let channels = comptime!(d + 2 * n);
-    let own = comptime!((d + 2 * n).div_ceil(UNITS));
+    let own = comptime!((d + 2 * n).div_ceil(units));
     let count = channels as u32;
     let inner = heads * d as u32;
     let width = 2u32 * inner + 2u32 * groups * n as u32 + heads;
@@ -77,7 +80,7 @@ fn mamba_rows(
     let mut weight = Array::<f32>::new(own * taps);
     #[unroll]
     for m in 0..own {
-        let k = own_channel(count, m);
+        let k = own_channel(count, m, units);
         let from = channel_of(k, h, group, groups, inner, d as u32, n as u32);
         column[m] = from;
         offset[m] = bias[from as usize];
@@ -86,11 +89,11 @@ fn mamba_rows(
             weight[m * taps + p] = conv[from as usize * taps + p];
         }
     }
-    open_window(&mut past, state, window, count, own, taps);
+    open_window(&mut past, state, window, count, own, taps, units);
 
     // A plane has some channels of the head, and a lane some values of their state vectors.
-    let per = comptime!(d / PLANES);
-    let parts = comptime!(n / 32usize);
+    let per = comptime!(d / planes);
+    let parts = comptime!(n / lanes);
     let mine = UNIT_POS_Y * per as u32;
     let base = slot * stride + vectors + (h * d as u32 + mine) * n as u32 + UNIT_POS_X;
     let mut vector = Array::<f32>::new(per * parts);
@@ -98,7 +101,7 @@ fn mamba_rows(
     for c in 0..per {
         #[unroll]
         for m in 0..parts {
-            vector[c * parts + m] = state[(base + (c * n + 32 * m) as u32) as usize];
+            vector[c * parts + m] = state[(base + (c * n + lanes * m) as u32) as usize];
         }
     }
     let values = h as usize * HEAD_VALUES;
@@ -115,7 +118,7 @@ fn mamba_rows(
         let set = (t % 2u32) * count;
         #[unroll]
         for m in 0..own {
-            let k = own_channel(count, m);
+            let k = own_channel(count, m, units);
             // Gates come first in a projected row.
             let raw = if live {
                 proj[(line + inner + column[m]) as usize]
@@ -123,7 +126,7 @@ fn mamba_rows(
                 state[(saved + k) as usize]
             };
             let y = take_in(&mut past, &weight, raw, offset[m], m, taps);
-            if has_channel(count, m) {
+            if has_channel(count, m, units) {
                 mixed[(set + k) as usize] = y;
             }
         }
@@ -140,7 +143,7 @@ fn mamba_rows(
         let mut output = Array::<f32>::new(parts);
         #[unroll]
         for m in 0..parts {
-            let i = set + (d + 32 * m) as u32 + UNIT_POS_X;
+            let i = set + (d + lanes * m) as u32 + UNIT_POS_X;
             input[m] = mixed[i as usize] * step;
             output[m] = mixed[(i + n as u32) as usize];
         }
@@ -155,7 +158,7 @@ fn mamba_rows(
                 sum += v * output[m];
             }
             let y = row_sum(sum) + skip * x;
-            if live && UNIT_POS_X == c as u32 {
+            if live && UNIT_POS_X == (c % lanes) as u32 {
                 out[(row * inner + h * d as u32 + mine + c as u32) as usize] = y;
             }
         }
@@ -165,16 +168,16 @@ fn mamba_rows(
             for c in 0..per {
                 #[unroll]
                 for m in 0..parts {
-                    state[(base + (c * n + 32 * m) as u32) as usize] = vector[c * parts + m];
+                    state[(base + (c * n + lanes * m) as u32) as usize] = vector[c * parts + m];
                 }
             }
-            close_window(state, window, &past, count, own, taps);
+            close_window(state, window, &past, count, own, taps, units);
         }
         // Replayed inputs were read before the barrier above, so they can be overwritten. Without
         // drafts every row is certain, and this never happens.
         if t >= kept {
             let saved = pending + (t - kept) * (count + 1u32);
-            keep_inputs(state, saved, &past, count, own, taps);
+            keep_inputs(state, saved, &past, count, own, taps, units);
             if UNIT_POS == 0u32 {
                 state[(saved + count) as usize] = time;
             }
@@ -225,7 +228,7 @@ impl MambaShape {
 
     /// Whether the kernel can divide the block between its units.
     pub fn is_supported(&self) -> bool {
-        self.dim.is_multiple_of(PLANES) && self.dim <= 32 * PLANES && self.state.is_multiple_of(32)
+        self.dim.is_multiple_of(8) && self.dim <= UNITS && self.state.is_multiple_of(32)
     }
 }
 
@@ -255,11 +258,12 @@ pub fn mamba(
     out: &Handle,
 ) {
     assert!(m.is_supported());
+    let units = rows::sharing(c, UNITS, m.dim);
     unsafe {
         mamba_rows::launch_unchecked(
             c,
             CubeCount::Static(m.heads as u32, segments as u32, 1),
-            CubeDim::new_2d(32, PLANES as u32),
+            rows::cube(c, units),
             s.header_arg(),
             s.segments_arg(),
             arg(proj, capacity * m.columns()),
@@ -277,6 +281,7 @@ pub fn mamba(
             m.state,
             m.taps,
             state.drafts,
+            units,
         );
     }
 }

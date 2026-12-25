@@ -1,8 +1,15 @@
 //! Safe host launch wrappers for `cria-kernels` CubeCL kernels.
 
 use crate::ops::{gemv, moe, norm};
+use crate::rows;
 use cubecl::prelude::*;
 use cubecl::server::Handle;
+
+/// A cube of `units` units, and how many of them make `outputs` values if each of their rows makes `run`.
+fn share(client: &Client, units: usize, outputs: usize, run: usize) -> (CubeDim, u32) {
+    let cubes = outputs.div_ceil(rows::rows(client, units) * run);
+    (rows::cube(client, units), cubes as u32)
+}
 
 /// Launch fused MXFP4 (`E2M1`, `k=32`, `UE8M0`) GEMV: `[m, k] × [batch, k] -> [batch, m]`.
 #[allow(clippy::too_many_arguments)]
@@ -17,8 +24,8 @@ pub fn launch_gemv_mxfp4(
     batch: usize,
 ) {
     assert_eq!(k % 32, 0, "MXFP4 GEMV requires K % 32 == 0");
-    let cube_dim = CubeDim::new_2d(32, 8);
-    let cube_count = CubeCount::Static((m as u32).div_ceil(32), batch as u32, 1);
+    let (cube_dim, cubes) = share(client, 256, m, 4);
+    let cube_count = CubeCount::Static(cubes, batch as u32, 1);
     let w_vec_len = m * (k / 32);
     let s_words = (m * (k / 32)).div_ceil(4);
     let x_vec_len = batch * (k / 4);
@@ -52,8 +59,8 @@ pub fn launch_gemv_mxfp8(
     batch: usize,
 ) {
     assert_eq!(k % 32, 0, "MXFP8 GEMV requires K % 32 == 0");
-    let cube_dim = CubeDim::new_2d(32, 8);
-    let cube_count = CubeCount::Static((m as u32).div_ceil(16), batch as u32, 1);
+    let (cube_dim, cubes) = share(client, 256, m, 2);
+    let cube_count = CubeCount::Static(cubes, batch as u32, 1);
     let w_vec_len = m * (k / 16);
     let s_words = (m * (k / 32)).div_ceil(4);
     let x_vec_len = batch * (k / 4);
@@ -86,8 +93,8 @@ pub fn launch_gemv_bf16(
     batch: usize,
 ) {
     assert_eq!(k % 2, 0, "BF16 GEMV requires K % 2 == 0");
-    let cube_dim = CubeDim::new_2d(32, 4);
-    let cube_count = CubeCount::Static((m as u32).div_ceil(4), batch as u32, 1);
+    let (cube_dim, cubes) = share(client, 128, m, 1);
+    let cube_count = CubeCount::Static(cubes, batch as u32, 1);
 
     unsafe {
         gemv::gemv_bf16_kernel::launch_unchecked(
@@ -120,8 +127,8 @@ pub fn launch_grouped_moe_gate_up_swiglu_mxfp4(
     top_k: usize,
 ) {
     assert_eq!(k % 32, 0, "grouped MoE requires K % 32 == 0");
-    let cube_dim = CubeDim::new_2d(32, 4);
-    let cube_count = CubeCount::Static((moe_inter as u32).div_ceil(4), top_k as u32, 1);
+    let (cube_dim, cubes) = share(client, 128, moe_inter, 1);
+    let cube_count = CubeCount::Static(cubes, top_k as u32, 1);
     let w_vec_len = num_experts * moe_inter * (k / 32);
     let s_words = (num_experts * moe_inter * (k / 32)).div_ceil(4);
 
@@ -163,8 +170,8 @@ pub fn launch_grouped_moe_down_reduce_mxfp4(
         0,
         "grouped MoE down requires moe_inter % 32 == 0"
     );
-    let cube_dim = CubeDim::new_2d(32, 4);
-    let cube_count = CubeCount::Static((hidden as u32).div_ceil(4), 1, 1);
+    let (cube_dim, cubes) = share(client, 128, hidden, 1);
+    let cube_count = CubeCount::Static(cubes, 1, 1);
     let w_vec_len = num_experts * hidden * (moe_inter / 32);
     let s_words = (num_experts * hidden * (moe_inter / 32)).div_ceil(4);
 
@@ -199,7 +206,7 @@ pub fn launch_rmsnorm_bf16(
         norm::rmsnorm_bf16_kernel::launch_unchecked(
             client,
             CubeCount::Static(1, 1, 1),
-            CubeDim::new_1d(32),
+            rows::single(client),
             BufferArg::from_raw_parts(x, n),
             BufferArg::from_raw_parts(w_bf16, n.div_ceil(2)),
             BufferArg::from_raw_parts(out, n),
@@ -243,8 +250,8 @@ pub fn launch_grouped_moe_gate_up_swiglu_nvfp4(
     top_k: usize,
 ) {
     assert_eq!(k % 16, 0, "grouped MoE requires K % 16 == 0");
-    let cube_dim = CubeDim::new_2d(32, 4);
-    let cube_count = CubeCount::Static((moe_inter as u32).div_ceil(4), top_k as u32, 1);
+    let (cube_dim, cubes) = share(client, 128, moe_inter, 1);
+    let cube_count = CubeCount::Static(cubes, top_k as u32, 1);
     let w_vec_len = num_experts * moe_inter * (k / 16);
     let s_words = num_experts + (num_experts * moe_inter * (k / 16)).div_ceil(4);
 
@@ -286,8 +293,8 @@ pub fn launch_grouped_moe_down_reduce_nvfp4(
         0,
         "grouped MoE down requires moe_inter % 16 == 0"
     );
-    let cube_dim = CubeDim::new_2d(32, 4);
-    let cube_count = CubeCount::Static((hidden as u32).div_ceil(4), 1, 1);
+    let (cube_dim, cubes) = share(client, 128, hidden, 1);
+    let cube_count = CubeCount::Static(cubes, 1, 1);
     let w_vec_len = num_experts * hidden * (moe_inter / 16);
     let s_words = num_experts + (num_experts * hidden * (moe_inter / 16)).div_ceil(4);
 

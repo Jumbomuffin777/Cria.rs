@@ -5,7 +5,7 @@
 //! budget is exceeded all tokens are visible and selection is skipped.
 
 use crate::ops::dequant::exp_neg_cube;
-use crate::rows::row_sum;
+use crate::rows::{self, row_lanes, row_sum};
 use cubecl::{prelude::*, server::Handle};
 use std::sync::Arc;
 
@@ -39,6 +39,8 @@ fn prepare(
     pos: u32,
     eps: f32,
 ) {
+    let lanes = row_lanes().comptime();
+    let next = comptime!(lanes as u32);
     let is_key = CUBE_POS_X >= heads;
     let head = select(is_key, CUBE_POS_X - heads, CUBE_POS_X);
     let src = head * select(is_key, d, 2u32 * d);
@@ -51,7 +53,7 @@ fn prepare(
             q[(src + j) as usize]
         };
         sum += x * x;
-        j += 32u32;
+        j += next;
     }
     let inv = 1.0f32 / f32::sqrt(row_sum(sum) / (d as f32) + eps);
     let half = rotary / 2u32;
@@ -76,7 +78,7 @@ fn prepare(
             let other = q[(src + partner) as usize] * inv * q_norm[partner as usize];
             query[(head * d + i) as usize] = own * cos + sign * other * sin;
         }
-        i += 32u32;
+        i += next;
     }
 }
 
@@ -99,6 +101,8 @@ fn index(
     pos: u32,
     eps: f32,
 ) {
+    let lanes = row_lanes().comptime();
+    let next = comptime!(lanes as u32);
     let head = CUBE_POS_X;
     let is_key = head == heads;
     let src = head * d;
@@ -111,7 +115,7 @@ fn index(
     while j < d {
         let x = fused[(src + j) as usize] * part + tail[j as usize] * carry;
         sum += x * x;
-        j += 32u32;
+        j += next;
     }
     let inv = 1.0f32 / f32::sqrt(row_sum(sum) / (d as f32) + eps);
     let half = rotary / 2u32;
@@ -138,13 +142,15 @@ fn index(
             query[(src + i) as usize] = own * inv * q_norm[i as usize] * cos
                 + sign * other * inv * q_norm[partner as usize] * sin;
         }
-        i += 32u32;
+        i += next;
     }
 }
 
 /// Sum of the positive query scores of each complete group.
 #[cube(launch_unchecked)]
 fn group_scores(query: &[f32], keys: &[f32], scores: &mut [f32], heads: u32, d: u32, groups: u32) {
+    let lanes = row_lanes().comptime();
+    let next = comptime!(lanes as u32);
     let g = CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X;
     if g < groups {
         let mut total = 0.0f32;
@@ -153,7 +159,7 @@ fn group_scores(query: &[f32], keys: &[f32], scores: &mut [f32], heads: u32, d: 
             let mut j = UNIT_POS_X;
             while j < d {
                 dot += query[(h * d + j) as usize] * keys[(g * d + j) as usize];
-                j += 32u32;
+                j += next;
             }
             let score = row_sum(dot);
             total += select(score > 0.0f32, score, 0.0f32);
@@ -210,6 +216,8 @@ fn attention_scores(
     open: u32,
     #[comptime] sparse: bool,
 ) {
+    let lanes = row_lanes().comptime();
+    let next = comptime!(lanes as u32);
     // Tokens stay on X because Y has a small limit on some devices.
     let t = CUBE_POS_X;
     let h = CUBE_POS_Y;
@@ -219,7 +227,7 @@ fn attention_scores(
     let mut j = UNIT_POS_X;
     while j < d {
         dot += query[(h * d + j) as usize] * cache[(key + j) as usize];
-        j += 32u32;
+        j += next;
     }
     let total = row_sum(dot);
     if UNIT_POS_X == 0u32 {
@@ -412,7 +420,7 @@ impl DeviceQsa {
             prepare::launch_unchecked(
                 c,
                 CubeCount::Static((heads + s.kv_heads) as u32, 1, 1),
-                CubeDim::new_1d(32),
+                rows::single(c),
                 BufferArg::from_raw_parts(q.clone(), 2 * heads * d),
                 BufferArg::from_raw_parts(k, s.kv_heads * d),
                 BufferArg::from_raw_parts(v, s.kv_heads * d),
@@ -431,7 +439,7 @@ impl DeviceQsa {
             index::launch_unchecked(
                 c,
                 CubeCount::Static((s.index_heads + 1) as u32, 1, 1),
-                CubeDim::new_1d(32),
+                rows::single(c),
                 BufferArg::from_raw_parts(fused, (s.index_heads + 1) * s.index_dim),
                 BufferArg::from_raw_parts(norms.index_query.clone(), s.index_dim),
                 BufferArg::from_raw_parts(norms.index_key.clone(), s.index_dim),
@@ -451,7 +459,7 @@ impl DeviceQsa {
                 group_scores::launch_unchecked(
                     c,
                     cubes(groups, 1),
-                    CubeDim::new_1d(32),
+                    rows::single(c),
                     BufferArg::from_raw_parts(index_query, s.index_heads * s.index_dim),
                     BufferArg::from_raw_parts((*self.keys).clone(), keys_len),
                     BufferArg::from_raw_parts(ranking.clone(), groups),
@@ -472,7 +480,7 @@ impl DeviceQsa {
             attention_scores::launch_unchecked(
                 c,
                 CubeCount::Static(count as u32, heads as u32, 1),
-                CubeDim::new_1d(32),
+                rows::single(c),
                 BufferArg::from_raw_parts(query, heads * d),
                 BufferArg::from_raw_parts((*self.cache).clone(), cache_len),
                 BufferArg::from_raw_parts(selected.clone(), selected_len),

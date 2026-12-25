@@ -50,7 +50,6 @@ pub fn kernel_revision() -> u64 {
 
 /// Units of the wide cubes that reduce over one residual stream.
 pub(crate) const UNITS: usize = 256;
-pub(crate) const PLANES: usize = UNITS / 32;
 
 /// Device copy of the step description. The buffers hold as many entries as the engine allows.
 #[derive(Debug, Clone)]

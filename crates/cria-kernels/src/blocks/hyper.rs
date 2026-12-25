@@ -5,9 +5,9 @@
 //! other then, and a block reads with weights that were made for the one in front of it.
 
 use super::stream::{Added, NormWeights, Reading, Stream};
-use crate::batch::{OUTPUTS, PLANES, ROWS, Step, UNITS, arg, cube_sum};
+use crate::batch::{OUTPUTS, ROWS, Step, UNITS, arg, cube_sum};
 use crate::ops::dequant::exp_neg_cube;
-use crate::rows::row_sum;
+use crate::rows::{self, row_sum, rows_of};
 use cubecl::{prelude::*, server::Handle};
 
 /// Values that describe a weight beside its row of the matrix: a factor, an offset, and the largest
@@ -167,6 +167,7 @@ fn weigh_rows(
     #[comptime] read: bool,
     #[comptime] gather: bool,
 ) {
+    let planes = rows_of(UNITS).comptime();
     let entry = CUBE_POS_X;
     let active = if gather {
         header[OUTPUTS]
@@ -185,7 +186,7 @@ fn weigh_rows(
     let line = at * streams as u32;
     let width = streams as u32 * h;
     let waiting = row * stride as u32;
-    let mut partial = Shared::<[f32]>::new_slice(2 * PLANES);
+    let mut partial = Shared::<[f32]>::new_slice(2 * planes);
     let mut gain = 1.0f32;
     if comptime!(add && normed) {
         let mut square = 0.0f32;
@@ -251,7 +252,7 @@ fn weigh_rows(
         i += UNITS as u32;
     }
     if comptime!(products > 0) {
-        let mut parts = Shared::<[f32]>::new_slice(PLANES * (products + 1));
+        let mut parts = Shared::<[f32]>::new_slice(planes * (products + 1));
         let plane = UNIT_POS_Y as usize * (products + 1);
         #[unroll]
         for p in 0..products + 1 {
@@ -264,7 +265,7 @@ fn weigh_rows(
         #[unroll]
         for p in 0..products + 1 {
             let mut total = 0.0f32;
-            for plane in 0..PLANES {
+            for plane in 0..planes {
                 total += parts[plane * (products + 1) + p];
             }
             sums[p] = total;
@@ -324,7 +325,7 @@ fn weigh_rows(
             square += v * v;
             i += UNITS as u32;
         }
-        let gain = 1.0f32 / f32::sqrt(cube_sum(&mut partial, PLANES, square) / (h as f32) + eps);
+        let gain = 1.0f32 / f32::sqrt(cube_sum(&mut partial, planes, square) / (h as f32) + eps);
         let to = entry * h;
         let mut i = UNIT_POS;
         while i < h {
@@ -375,7 +376,7 @@ pub(super) fn weigh(
         weigh_rows::launch_unchecked(
             c,
             CubeCount::Static(capacity as u32, 1, 1),
-            CubeDim::new_2d(32, PLANES as u32),
+            rows::cube(c, UNITS),
             s.header_arg(),
             s.outputs_arg(),
             vector(added.map(|a| a.delta), n),

@@ -4,9 +4,9 @@
 //! pages of each slot, so slots can share a prompt prefix. A row sees its own sequence up to its
 //! position, which also makes rolling back rejected tokens free: later rows simply overwrite them.
 
-use super::{PLANES, ROW_WORDS, ROWS, SEGMENT_WORDS, Step, UNITS, arg};
+use super::{ROW_WORDS, ROWS, SEGMENT_WORDS, Step, UNITS, arg};
 use crate::ops::dequant::{e4m3_byte_to_f32_cube, exp_neg_cube};
-use crate::rows::{row_count, row_max, row_sum};
+use crate::rows::{self, row_count, row_lanes, row_max, row_sum, rows_of};
 use crate::sparse_attention::{GROUP, QsaShape};
 use cubecl::{prelude::*, server::Handle};
 
@@ -242,6 +242,8 @@ fn prepare_rows(
     #[comptime] packing: usize,
     #[comptime] scaled: bool,
 ) {
+    let lanes = row_lanes().comptime();
+    let step = comptime!(lanes as u32);
     let row = CUBE_POS_Y;
     if row >= header[ROWS] {
         terminate!();
@@ -286,7 +288,7 @@ fn prepare_rows(
     while j < n {
         let v = source(proj, state, src, width, tail, n, pos, known, pooled, j);
         sum += v * v;
-        j += 32u32;
+        j += step;
     }
     let inv = 1.0f32 / f32::sqrt(row_sum(sum) / (n as f32) + eps);
 
@@ -312,7 +314,7 @@ fn prepare_rows(
                 let v = select(v < 0.0f32, -v, v);
                 key_max = select(k > key_max, k, key_max);
                 value_max = select(v > value_max, v, value_max);
-                i += 32u32;
+                i += step;
             }
             let key_max = row_max(key_max);
             let value_max = row_max(value_max);
@@ -340,7 +342,7 @@ fn prepare_rows(
             }
             pages[(page + line * words + word) as usize] = key;
             pages[(page + (line + kv_heads) * words + word) as usize] = value;
-            word += 32u32;
+            word += step;
         }
     } else {
         let mut i = UNIT_POS_X;
@@ -367,7 +369,7 @@ fn prepare_rows(
                 );
                 query[(line + to + i) as usize] = y;
             }
-            i += 32u32;
+            i += step;
         }
     }
 }
@@ -390,6 +392,8 @@ fn score_groups(
     budget: u32,
     max_groups: u32,
 ) {
+    let lanes = row_lanes().comptime();
+    let step = comptime!(lanes as u32);
     let row = CUBE_POS_Y;
     if row >= header[ROWS] {
         terminate!();
@@ -411,7 +415,7 @@ fn score_groups(
         while j < n {
             dot +=
                 query[(first + h * n + j) as usize] * f32::reinterpret(pages[(key + j) as usize]);
-            j += 32u32;
+            j += step;
         }
         let score = row_sum(dot);
         total += select(score > 0.0f32, score, 0.0f32);
@@ -433,6 +437,7 @@ fn select_groups(
     budget: u32,
     max_groups: u32,
 ) {
+    let planes = rows_of(UNITS).comptime();
     let row = CUBE_POS_X;
     if row >= header[ROWS] {
         terminate!();
@@ -446,7 +451,7 @@ fn select_groups(
     let from = select(UNIT_POS * share < groups, UNIT_POS * share, groups);
     let to = select(from + share < groups, from + share, groups);
     // Alternate between two sets of sums, so a slow unit never reads the next round's values.
-    let mut sums = Shared::<[u32]>::new_slice(2 * PLANES);
+    let mut sums = Shared::<[u32]>::new_slice(2 * planes);
     let mut threshold = 0u32;
     for n in 0..31u32 {
         let candidate = threshold | (0x4000_0000u32 >> n);
@@ -455,14 +460,14 @@ fn select_groups(
             let bits = u32::reinterpret(scores[(line + g) as usize]);
             above += select(bits >= candidate, 1u32, 0u32);
         }
-        let set = (n % 2u32) as usize * PLANES;
+        let set = (n % 2u32) as usize * planes;
         let own = row_count(above);
         if UNIT_POS_X == 0u32 {
             sums[set + UNIT_POS_Y as usize] = own;
         }
         sync_cube();
         let mut total = 0u32;
-        for plane in 0..PLANES {
+        for plane in 0..planes {
             total += sums[set + plane];
         }
         threshold = select(total >= budget, candidate, threshold);
@@ -535,6 +540,8 @@ fn attend_rows(
     #[comptime] loads: usize,
     #[comptime] planes: usize,
 ) {
+    let lanes = row_lanes().comptime();
+    let step = comptime!(lanes as u32);
     let row = CUBE_POS_Y;
     if row >= header[ROWS] {
         terminate!();
@@ -567,7 +574,7 @@ fn attend_rows(
         for n in 0..loads {
             #[unroll]
             for m in 0..packing {
-                let i = (UNIT_POS_X + 32u32 * n as u32) * packing as u32 + m as u32;
+                let i = (UNIT_POS_X + step * n as u32) * packing as u32 + m as u32;
                 q[(h * loads + n) * packing + m] = query[(queries + h as u32 * d + i) as usize];
                 acc[(h * loads + n) * packing + m] = 0.0f32;
             }
@@ -602,7 +609,7 @@ fn attend_rows(
         }
         #[unroll]
         for n in 0..loads {
-            let word = pages[(keys + 32u32 * n as u32) as usize];
+            let word = pages[(keys + step * n as u32) as usize];
             #[unroll]
             for m in 0..packing {
                 let k = decode(word, m, format);
@@ -630,7 +637,7 @@ fn attend_rows(
         }
         #[unroll]
         for n in 0..loads {
-            let word = pages[(values + 32u32 * n as u32) as usize];
+            let word = pages[(values + step * n as u32) as usize];
             #[unroll]
             for m in 0..packing {
                 let v = decode(word, m, format);
@@ -647,8 +654,8 @@ fn attend_rows(
     let plane = UNIT_POS_Y as usize;
     let mut highs = Shared::<[f32]>::new_slice(planes * own);
     let mut sums = Shared::<[f32]>::new_slice(planes * own);
-    let mut parts = Shared::<[f32]>::new_slice(planes * own * loads * packing * 32);
-    let block = own * loads * packing * 32;
+    let mut parts = Shared::<[f32]>::new_slice(planes * own * loads * packing * lanes);
+    let block = own * loads * packing * lanes;
     if UNIT_POS_X == 0u32 {
         #[unroll]
         for h in 0..own {
@@ -671,8 +678,8 @@ fn attend_rows(
         for n in 0..loads {
             #[unroll]
             for m in 0..packing {
-                let i = (UNIT_POS_X as usize + 32 * n) * packing + m;
-                parts[plane * block + h * loads * packing * 32 + i] =
+                let i = (UNIT_POS_X as usize + lanes * n) * packing + m;
+                parts[plane * block + h * loads * packing * lanes + i] =
                     acc[(h * loads + n) * packing + m] * shrink;
             }
         }
@@ -691,7 +698,7 @@ fn attend_rows(
         let head = first_head + h;
         let gate = 1.0f32 + exp_neg_cube(proj[(line + (2u32 * head + 1u32) * d + i) as usize]);
         out[((row * heads + head) * d + i) as usize] = value / (total * gate);
-        o += 32u32 * planes as u32;
+        o += step * planes as u32;
     }
 
     // Later segments need the raw index keys of an open group. Long segments keep only the last few,
@@ -765,15 +772,15 @@ pub fn attention_step(
     let group = s.heads / s.kv_heads;
     // Four heads per cube balance shared key loads against parallel cubes.
     let own = group.min(4);
-    assert!(s.head_dim.is_multiple_of(32 * packing) && group.is_multiple_of(own));
-    let loads = s.head_dim / 32 / packing;
+    let lanes = rows::lanes(c);
+    assert!(s.head_dim.is_multiple_of(lanes * packing) && group.is_multiple_of(own));
+    let loads = s.head_dim / lanes / packing;
     // The merge needs `planes * own * head_dim` shared values.
-    let room = c.properties().hardware.max_shared_memory_size;
-    let planes = if room >= (PLANES * own * (s.head_dim + 2)) * 4 {
-        PLANES
-    } else {
-        PLANES / 2
-    };
+    let planes = rows::fitting(c, UNITS, own * (s.head_dim + 2));
+    assert!(
+        s.index_dim <= planes * lanes,
+        "a unit keeps one value of an open group's key"
+    );
     let rows = a.capacity;
     let sparse = a.max_groups > 0;
     let columns = attention_columns(s);
@@ -788,7 +795,7 @@ pub fn attention_step(
                 rows as u32,
                 1,
             ),
-            CubeDim::new_1d(32),
+            rows::single(c),
             step.header_arg(),
             step.rows_arg(),
             step.segments_arg(),
@@ -815,10 +822,11 @@ pub fn attention_step(
             scaled,
         );
         if sparse {
+            let cubes = a.max_groups.div_ceil(rows::rows(c, UNITS));
             score_groups::launch_unchecked(
                 c,
-                CubeCount::Static(a.max_groups.div_ceil(PLANES) as u32, rows as u32, 1),
-                CubeDim::new_2d(32, PLANES as u32),
+                CubeCount::Static(cubes as u32, rows as u32, 1),
+                rows::cube(c, UNITS),
                 step.header_arg(),
                 step.rows_arg(),
                 table(),
@@ -836,7 +844,7 @@ pub fn attention_step(
             select_groups::launch_unchecked(
                 c,
                 CubeCount::Static(rows as u32, 1, 1),
-                CubeDim::new_2d(32, PLANES as u32),
+                rows::cube(c, UNITS),
                 step.header_arg(),
                 step.rows_arg(),
                 arg(&b.scores, rows * a.max_groups),
@@ -848,7 +856,7 @@ pub fn attention_step(
         attend_rows::launch_unchecked(
             c,
             CubeCount::Static((s.heads / own) as u32, rows as u32, 1),
-            CubeDim::new_2d(32, planes as u32),
+            rows::cube(c, planes * lanes),
             step.header_arg(),
             step.rows_arg(),
             step.segments_arg(),

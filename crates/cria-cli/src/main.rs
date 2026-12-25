@@ -1684,7 +1684,7 @@ fn open_device(backend: &str, index: usize) -> Result<cubecl::client::Client> {
     let (least, most) = (hardware.plane_size_min, hardware.plane_size_max);
     if !cria_kernels::supports_lanes(least, most) {
         bail!(
-            "this device has {least} to {most} lanes per subgroup, but the kernels need 32 or 64"
+            "this device has {least} to {most} lanes per subgroup, but the kernels need at least 8"
         );
     }
     Ok(client)
