@@ -137,6 +137,7 @@ impl ModelArchitecture for Dory2 {
             blocks,
             input_norm: None,
             streams: None,
+            cycles: None,
             loops: Some(Loops {
                 first: c.n_input_layers,
                 layers: c.n_recurrent_layers,

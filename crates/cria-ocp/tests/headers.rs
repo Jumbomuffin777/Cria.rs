@@ -284,3 +284,28 @@ fn deepseek_v41_flash() {
         notices_changes(&tensors, &model, name);
     }
 }
+
+#[test]
+fn glm_54() {
+    let Published { tensors, model } = published("glm-5.4");
+    let source = SafetensorsSource::from_headers(tensors.clone(), &model).unwrap();
+    let count = 58_798;
+    assert_eq!(validate_text_tensors(&source, &model).unwrap(), count);
+    let skipped = source.skipped();
+    assert_eq!(skipped["vision encoder"], 347);
+    assert_eq!(skipped["draft layer"], 1569);
+    // Attention, 21 indexes, three layers without experts, and 75 with 256 of them and a shared one
+    let matrices = 78 * 5 + 21 * 2 + 3 * 3 + 75 * 257 * 3;
+    assert_eq!(kept(&source, QuantFormat::Mxfp8E4m3), matrices);
+    // The routers' biases
+    assert_eq!(kept(&source, QuantFormat::Fp32), 75);
+    assert_eq!(kept(&source, QuantFormat::Bf16), count - matrices - 75);
+    dry_run(&source, &model);
+    for name in [
+        "model.language_model.layers.26.self_attn.indexer.k_norm.bias",
+        "model.language_model.layers.77.mlp.experts.255.up_proj.weight",
+        "loop_region_gate_1_1.weight",
+    ] {
+        notices_changes(&tensors, &model, name);
+    }
+}

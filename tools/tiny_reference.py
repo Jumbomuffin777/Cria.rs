@@ -12,7 +12,8 @@ passes share. For models with draft layers there are their logits after each tok
 follows, and then after one more.
 
 Needs the packages in tools/requirements-reference.txt. The official code of some families is not in a
-release of Transformers yet. They only run by name, with tools/requirements-hy4.txt installed on top.
+release of Transformers yet. They only run by name, with other requirements installed on top:
+tools/requirements-hy4.txt for `hy_v4_flash`, and tools/requirements-glm5.txt for `glm_loop`.
 """
 
 import re
@@ -224,8 +225,14 @@ def hy_v4_flash(folder):
     tiny_hy4.hy_v4_flash(folder)
 
 
+def glm_loop(folder):
+    import tiny_glm5
+
+    tiny_glm5.glm_loop(folder)
+
+
 RELEASED = [muse_glimmer, nemotron_h, dory2, nemochonk, nemochonk_flash, deepseek_v41]
-FAMILIES = {f.__name__: f for f in [*RELEASED, hy_v4_flash]}
+FAMILIES = {f.__name__: f for f in [*RELEASED, hy_v4_flash, glm_loop]}
 
 
 def main():

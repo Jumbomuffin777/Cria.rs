@@ -115,17 +115,8 @@ fn tokenizer() -> Value {
     })
 }
 
-/// E4M3 codes with a scale for every 32 columns of `lines` rows. Values go up to 0.1 or 0.4.
-fn fp8(c: &mut Checkpoint, name: &str, [rows, columns]: [usize; 2], lines: usize) {
-    // All codes but NaN
-    let code = |c: &mut Checkpoint| c.pick(127) as u8 | (c.pick(2) as u8) << 7;
-    let codes = (0..rows * columns).map(|_| code(c)).collect();
-    let shape = [rows, columns];
-    c.add(format!("{name}.weight"), Dtype::F8_E4M3, &shape, codes);
-    let shape = [rows.div_ceil(lines), columns / 32];
-    let scales = (0..shape[0] * shape[1]).map(|_| 115 + c.pick(3) as u8);
-    let scales = scales.collect();
-    c.add(format!("{name}.scale"), Dtype::F8_E8M0, &shape, scales);
+fn fp8(c: &mut Checkpoint, name: &str, shape: [usize; 2], lines: usize) {
+    c.fp8(name, "scale", Dtype::F8_E8M0, shape, lines);
 }
 
 fn norm(c: &mut Checkpoint, name: String, n: usize) {

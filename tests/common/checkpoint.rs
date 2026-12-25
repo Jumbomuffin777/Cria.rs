@@ -94,6 +94,27 @@ impl Checkpoint {
         self.add(format!("{name}.weight_scale"), Dtype::U8, &shape, scales);
     }
 
+    /// E4M3 codes, and the exponent of a scale for every 32 columns of `lines` rows. Values go up to 0.1 or
+    /// 0.4.
+    pub fn fp8(
+        &mut self,
+        name: &str,
+        scale: &str,
+        dtype: Dtype,
+        [rows, columns]: [usize; 2],
+        lines: usize,
+    ) {
+        // All codes but NaN
+        let code = |c: &mut Self| c.pick(127) as u8 | (c.pick(2) as u8) << 7;
+        let codes = (0..rows * columns).map(|_| code(self)).collect();
+        let shape = [rows, columns];
+        self.add(format!("{name}.weight"), Dtype::F8_E4M3, &shape, codes);
+        let shape = [rows.div_ceil(lines), columns / 32];
+        let scales = (0..shape[0] * shape[1]).map(|_| 115 + self.pick(3) as u8);
+        let scales = scales.collect();
+        self.add(format!("{name}.{scale}"), dtype, &shape, scales);
+    }
+
     /// BF16 values of a model that was trained to run in MXFP8, and the scales for rounding them.
     pub fn mxfp8(&mut self, name: &str, [rows, columns]: [usize; 2], spread: f32) {
         self.bf16(format!("{name}.weight"), &[rows, columns], 0.0, spread);

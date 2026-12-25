@@ -1,0 +1,2 @@
+# Pull request 52355, which adds GLM-5.4
+transformers @ https://github.com/huggingface/transformers/archive/253bd4a79290501c0b8872347e2ce5a15a237566.zip

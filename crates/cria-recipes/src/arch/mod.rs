@@ -6,6 +6,7 @@
 
 mod deepseek_v41;
 mod dory2;
+mod glm_loop;
 mod hy_v4_flash;
 mod muse_glimmer;
 mod nemochonk;
@@ -14,6 +15,7 @@ mod qwen;
 
 pub use deepseek_v41::DeepSeekV41;
 pub use dory2::Dory2;
+pub use glm_loop::GlmLoop;
 pub use hy_v4_flash::HyV4Flash;
 pub use muse_glimmer::MuseGlimmer;
 pub use nemochonk::NemoChonk;
@@ -119,6 +121,7 @@ pub const FAMILIES: &[&dyn ModelArchitecture] = &[
     &NemoChonk,
     &HyV4Flash,
     &DeepSeekV41,
+    &GlmLoop,
 ];
 
 /// The family of a recipe. Unknown names stand for standard decoders.

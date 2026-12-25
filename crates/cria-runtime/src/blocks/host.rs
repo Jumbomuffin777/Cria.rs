@@ -19,7 +19,7 @@ use cria_recipes::{
     Activation, Attention, Decoder, DeltaProduct, Index, Mamba2, ModelRecipe, Moe, Norm, Op, Score,
     StepOrder,
 };
-use latent::HostLatent;
+use latent::{FirstRun, HostLatent, Picks};
 use lookup::HostLookup;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -693,6 +693,16 @@ struct HostLoop {
     update: [Vec<f32>; 2],
 }
 
+/// Layers that run several times without being told.
+struct HostCycles {
+    /// Blocks inside the cycles.
+    blocks: std::ops::Range<usize>,
+    /// Weights and bias for every run, which tell how far the state moves.
+    gates: Vec<(Vec<f32>, f32)>,
+    eps: f32,
+    window: usize,
+}
+
 /// Runs a model in full precision on the CPU. All weights are unpacked, so this is for small models.
 pub struct HostBlocks {
     model: ModelRecipe,
@@ -702,6 +712,7 @@ pub struct HostBlocks {
     /// Blocks of the model itself, before those of the draft layers.
     main: usize,
     repeated: Option<HostLoop>,
+    cycles: Option<HostCycles>,
     draft: Option<HostDraft>,
     /// Hidden state of every row of the last step or draft pass, for the draft layers.
     states: Vec<Vec<f32>>,
@@ -711,6 +722,10 @@ pub struct HostBlocks {
     reads: Vec<f32>,
     /// What blocks with vector attention leave for later ones.
     shared: Shared,
+    /// What the last index of latent attention has picked, and what every block has seen in the first run of
+    /// a cycle.
+    picks: Picks,
+    first_picks: HashMap<usize, Picks>,
     final_norm: HostNorm,
     head: Vec<f32>,
     /// Keys and values of [`PAGE_TOKENS`] tokens in all blocks.
@@ -861,6 +876,23 @@ impl HostBlocks {
             })
         });
         let repeated = repeated.transpose()?;
+        let count = |layers: std::ops::Range<usize>| -> usize {
+            layers.map(|layer| d.layer(layer).count()).sum()
+        };
+        let cycles = d.cycles.map(|c| {
+            let gate = |run: usize| {
+                let read = |kind: &str| bundle.dequantize(&format!("model.cycles.{run}.{kind}"));
+                Ok::<_, RuntimeError>((read("weight")?, read("bias")?[0]))
+            };
+            let first = count(0..c.first);
+            Ok::<_, RuntimeError>(HostCycles {
+                blocks: first..first + count(c.first..c.first + c.layers),
+                gates: (0..c.count).map(gate).collect::<Result<_, _>>()?,
+                eps: c.eps as f32,
+                window: c.window,
+            })
+        });
+        let cycles = cycles.transpose()?;
         let final_norm = HostNorm::load(&bundle, "model.norm.weight", &d.output.norm, h)?;
         let final_mix = d.streams.map(|s| Mix::load_end(&bundle, &s));
         let draft = d.draft.as_ref().map(|draft| {
@@ -900,11 +932,14 @@ impl HostBlocks {
             main: d.sequence(model.dimensions.num_layers).count(),
             blocks,
             repeated,
+            cycles,
             draft: draft.transpose()?,
             states: Vec::new(),
             final_mix: final_mix.transpose()?.flatten(),
             reads: Vec::new(),
             shared: Shared::default(),
+            picks: None,
+            first_picks: HashMap::new(),
             final_norm,
             model,
             bundle,
@@ -1040,7 +1075,18 @@ impl HostBlocks {
                         place: a.place + pass * PAGE_TOKENS * len,
                         len,
                     };
-                    a.apply(&input, next.pos, &mut cache)
+                    let inside = |c: &&HostCycles| c.blocks.contains(&at);
+                    let cycles = self.cycles.as_ref().filter(inside);
+                    let first = cycles.filter(|_| pass > 0).map(|c| FirstRun {
+                        place: a.place,
+                        picks: &self.first_picks[&at],
+                        window: c.window,
+                    });
+                    let y = a.apply(&input, next.pos, &mut cache, &mut self.picks, first);
+                    if cycles.is_some() && pass == 0 {
+                        self.first_picks.insert(at, self.picks.clone());
+                    }
+                    y
                 }
                 HostOp::Lookup(l) => {
                     // It reads and writes every stream on its own.
@@ -1125,6 +1171,21 @@ impl HostBlocks {
             }
             x = state;
             self.repeated = Some(repeated);
+            self.run(inner.end..all, 0, next, &mut x)?;
+        } else if let Some(cycles) = &self.cycles {
+            let (inner, eps) = (cycles.blocks.clone(), cycles.eps);
+            let gates = cycles.gates.clone();
+            self.run(0..inner.start, 0, next, &mut x)?;
+            for (pass, (weights, bias)) in gates.iter().enumerate() {
+                let input = x.clone();
+                let mut normed = input.clone();
+                normalize(&mut normed, None, eps);
+                let share = sigmoid(dot(weights, &normed) + bias);
+                self.run(inner.clone(), pass, next, &mut x)?;
+                for (x, input) in x.iter_mut().zip(input) {
+                    *x = input + share * (*x - input);
+                }
+            }
             self.run(inner.end..all, 0, next, &mut x)?;
         } else {
             self.run(0..all, 0, next, &mut x)?;

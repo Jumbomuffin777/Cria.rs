@@ -8,6 +8,8 @@ pub mod checkpoint;
 pub mod deepseek_v41;
 #[path = "dory2.rs"]
 pub mod dory2;
+#[path = "glm_loop.rs"]
+pub mod glm_loop;
 #[path = "hy_v4_flash.rs"]
 pub mod hy_v4_flash;
 #[path = "muse_glimmer.rs"]
@@ -95,6 +97,14 @@ pub const FAMILIES: &[Family] = &[
         quants: &[Some("native")],
         draft: false,
     },
+    Family {
+        name: "glm_loop",
+        write: glm_loop::write,
+        vocab: glm_loop::VOCAB,
+        layers: glm_loop::PICKING.len(),
+        quants: &[None, Some("nvfp4-moe-mxfp8-attn")],
+        draft: false,
+    },
 ];
 
 /// Checkpoints that `tools/tiny_reference.py` writes, and the recipe to pack them with if they need one.
@@ -106,6 +116,7 @@ pub const REFERENCES: &[(&str, Option<&str>)] = &[
     ("nemochonk_flash", None),
     ("hy_v4_flash", Some("native")),
     ("deepseek_v41", Some("native")),
+    ("glm_loop", None),
 ];
 
 /// Write the checkpoint of `family` into `dir` and open it, packed with a recipe if one is given.

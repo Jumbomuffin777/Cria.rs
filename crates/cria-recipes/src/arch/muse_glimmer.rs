@@ -126,6 +126,7 @@ impl ModelArchitecture for MuseGlimmer {
             blocks,
             input_norm: Some(plain),
             streams: None,
+            cycles: None,
             loops: None,
             output: Output {
                 norm: Norm {

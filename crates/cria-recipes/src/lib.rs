@@ -197,6 +197,10 @@ mod tests {
                 include_str!("../../cria-ocp/tests/headers/deepseek-v4.1-flash.json"),
                 "deepseek-v4.1-flash.toml",
             ),
+            (
+                include_str!("../../cria-ocp/tests/headers/glm-5.4.json"),
+                "glm-5.4.toml",
+            ),
         ] {
             let config: serde_json::Value = serde_json::from_str(config).unwrap();
             let read = arch::detect(&config).unwrap().recipe(&config).unwrap();
@@ -219,6 +223,7 @@ mod tests {
             );
             assert_eq!(read.input_norm, written.input_norm);
             assert_eq!(read.loops, written.loops);
+            assert_eq!(read.cycles, written.cycles);
             assert_eq!(read.streams, written.streams);
             assert_eq!(read.draft, written.draft);
             assert!(

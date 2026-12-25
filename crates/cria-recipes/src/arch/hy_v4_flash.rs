@@ -224,7 +224,9 @@ impl ModelArchitecture for HyV4Flash {
                 picks: c.index_topk,
                 group: c.compressed_indexer_compress_ratio,
                 eps: c.rms_norm_eps,
+                leading: false,
             }),
+            follows: false,
         };
         let near = LatentAttention {
             heads: c.swa_num_attention_heads,
@@ -308,6 +310,7 @@ impl ModelArchitecture for HyV4Flash {
                     eps: c.rms_norm_eps,
                 },
             }),
+            cycles: None,
             loops: None,
             output: Output {
                 norm,

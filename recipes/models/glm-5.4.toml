@@ -1,0 +1,106 @@
+schema_version = 1
+
+[meta]
+id = "glm-5.4"
+family = "glm_loop"
+display_name = "GLM-5.4"
+
+[dimensions]
+vocab_size = 154880
+hidden_size = 6144
+num_layers = 78
+intermediate_size = 12288
+rms_norm_eps = 1e-5
+tie_word_embeddings = false
+max_position_embeddings = 1048576
+
+[decoder]
+layers = [
+    ["picking_attention", "mlp"], ["picking_attention", "mlp"], ["picking_attention", "mlp"],
+    ["following_attention", "experts"], ["following_attention", "experts"],
+    ["following_attention", "experts"], ["picking_attention", "experts"],
+    ["following_attention", "experts"], ["following_attention", "experts"],
+    ["following_attention", "experts"], ["picking_attention", "experts"],
+    ["following_attention", "experts"], ["following_attention", "experts"],
+    ["following_attention", "experts"], ["picking_attention", "experts"],
+    ["following_attention", "experts"], ["following_attention", "experts"],
+    ["following_attention", "experts"], ["picking_attention", "experts"],
+    ["following_attention", "experts"], ["following_attention", "experts"],
+    ["following_attention", "experts"], ["picking_attention", "experts"],
+    ["following_attention", "experts"], ["following_attention", "experts"],
+    ["following_attention", "experts"], ["picking_attention", "experts"],
+    ["following_attention", "experts"], ["following_attention", "experts"],
+    ["following_attention", "experts"], ["picking_attention", "experts"],
+    ["following_attention", "experts"], ["following_attention", "experts"],
+    ["following_attention", "experts"], ["picking_attention", "experts"],
+    ["following_attention", "experts"], ["following_attention", "experts"],
+    ["following_attention", "experts"], ["picking_attention", "experts"],
+    ["following_attention", "experts"], ["following_attention", "experts"],
+    ["following_attention", "experts"], ["picking_attention", "experts"],
+    ["following_attention", "experts"], ["following_attention", "experts"],
+    ["following_attention", "experts"], ["picking_attention", "experts"],
+    ["following_attention", "experts"], ["following_attention", "experts"],
+    ["following_attention", "experts"], ["picking_attention", "experts"],
+    ["following_attention", "experts"], ["following_attention", "experts"],
+    ["following_attention", "experts"], ["picking_attention", "experts"],
+    ["following_attention", "experts"], ["following_attention", "experts"],
+    ["following_attention", "experts"], ["picking_attention", "experts"],
+    ["following_attention", "experts"], ["following_attention", "experts"],
+    ["following_attention", "experts"], ["picking_attention", "experts"],
+    ["following_attention", "experts"], ["following_attention", "experts"],
+    ["following_attention", "experts"], ["picking_attention", "experts"],
+    ["following_attention", "experts"], ["following_attention", "experts"],
+    ["following_attention", "experts"], ["picking_attention", "experts"],
+    ["following_attention", "experts"], ["following_attention", "experts"],
+    ["following_attention", "experts"], ["picking_attention", "experts"],
+    ["following_attention", "experts"], ["following_attention", "experts"],
+    ["following_attention", "experts"],
+]
+# Layers 26 to 53 run twice.
+cycles = { first = 26, layers = 28, count = 2, window = 128, eps = 0.0078125 }
+
+[decoder.output]
+norm = { eps = 1e-5 }
+
+[decoder.blocks.picking_attention]
+type = "latent_attention"
+norm = { eps = 1e-5 }
+heads = 64
+plain = 192
+rotary = 64
+value = 256
+latent = 512
+query_latent = 2048
+eps = 1e-5
+rope_theta = 8e6
+index = { heads = 32, dim = 128, picks = 2048, group = 1, eps = 1e-6, leading = true }
+
+# It uses the picks of the last index.
+[decoder.blocks.following_attention]
+type = "latent_attention"
+norm = { eps = 1e-5 }
+heads = 64
+plain = 192
+rotary = 64
+value = 256
+latent = 512
+query_latent = 2048
+eps = 1e-5
+rope_theta = 8e6
+follows = true
+
+[decoder.blocks.mlp]
+type = "mlp"
+norm = { eps = 1e-5 }
+hidden = 12288
+activation = "swiglu"
+
+[decoder.blocks.experts]
+type = "moe"
+norm = { eps = 1e-5 }
+experts = 256
+picks = 8
+hidden = 2048
+activation = "swiglu"
+router = { bias = true, normalize = true, scale = 2.5 }
+shared = 2048

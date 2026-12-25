@@ -176,6 +176,7 @@ impl ModelArchitecture for NemotronH {
             blocks,
             input_norm: None,
             streams: None,
+            cycles: None,
             loops: None,
             output: Output {
                 norm,

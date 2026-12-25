@@ -476,6 +476,11 @@ impl BlockEngine {
     fn load(bundle: Arc<OcpBundle>, c: Client, config: BatchConfig) -> Result<Self, RuntimeError> {
         let model = bundle.manifest.model_recipe.clone();
         let d = decoder(&model)?;
+        if d.cycles.is_some() {
+            return Err(RuntimeError::Model(
+                "cycles of layers do not run on the device yet".into(),
+            ));
+        }
         let h = model.dimensions.hidden_size;
         let outputs = config.outputs.next_power_of_two();
         let rows = config.rows.next_power_of_two().max(outputs);

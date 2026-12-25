@@ -294,6 +294,7 @@ impl ModelArchitecture for DeepSeekV41 {
                     eps: c.rms_norm_eps,
                 },
             }),
+            cycles: None,
             loops: None,
             output: Output {
                 norm,

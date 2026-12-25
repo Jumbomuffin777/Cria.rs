@@ -341,6 +341,7 @@ impl ModelArchitecture for NemoChonk {
                     max_forget: r.wide_residual.retention.max_forget,
                 },
             }),
+            cycles: None,
             loops: None,
             output: Output {
                 norm,

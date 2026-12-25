@@ -25,6 +25,9 @@ pub struct Decoder {
     /// Layers in the middle that run more than once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loops: Option<Loops>,
+    /// The same without telling the layers which run it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cycles: Option<Cycles>,
     pub output: Output,
     /// Layers that guess the tokens after the next one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -111,6 +114,23 @@ pub struct Loops {
     /// Rank of the adapters.
     pub adapter: usize,
     /// Epsilon of the norm in front of the second and later passes.
+    pub eps: f64,
+}
+
+/// Layers in the middle that run a fixed number of times. After every run, the state moves a part of the
+/// way from where it was to the result. A matrix for each run tells from the state how far.
+///
+/// From the second run on, an attention block sees two things at once: the tokens that it picked in the
+/// first run, as they were there, and the last tokens as they are in its own run.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Cycles {
+    /// First of these layers, and how many there are.
+    pub first: usize,
+    pub layers: usize,
+    pub count: usize,
+    /// How many tokens of its own run a token sees from the second run on, itself included.
+    pub window: usize,
+    /// Epsilon of the norm in front of the matrices.
     pub eps: f64,
 }
 
@@ -233,21 +253,30 @@ pub struct LatentAttention {
     /// Choose the tokens to attend to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index: Option<LatentIndex>,
+    /// See the tokens that the last index has picked for a block in front of this one.
+    #[serde(default)]
+    pub follows: bool,
 }
 
-/// Finds the tokens that are worth attending to, like [`Index`], but in groups of neighbors with one
-/// key. That key is a learned mixture of the keys of its tokens. Queries come from the same vector as
-/// those of attention. The last channels of both turn with the position, as they do in attention.
+/// Finds the tokens that are worth attending to, like [`Index`]. Queries come from the same vector as those
+/// of attention, and some channels of keys and queries turn with the position, as they do there.
+///
+/// Neighbors can form groups with one key, which is a learned mixture of the keys of its tokens. Then a
+/// token always sees its own group up to itself, and the best earlier groups. Without groups, the norm of
+/// the keys also takes away the mean and adds a bias.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct LatentIndex {
     pub heads: usize,
     pub dim: usize,
-    /// Tokens to see. A token always sees its own group up to itself, and the best earlier groups.
+    /// Tokens to see.
     pub picks: usize,
     /// Tokens per group.
     pub group: usize,
     /// Epsilon of the norms of a token's key, and of a group's.
     pub eps: f64,
+    /// The first channels turn, and not the last ones.
+    #[serde(default)]
+    pub leading: bool,
 }
 
 /// Attention with a single vector per token, which is its key and its value for all heads. The last
@@ -588,9 +617,13 @@ impl Op {
                         || i.dim <= a.rotary
                         || i.picks <= i.group
                         || !i.picks.is_multiple_of(i.group)
-                        || a.window.is_some())
+                        || (i.leading && i.group > 1))
                 {
                     return invalid("invalid index for latent attention");
+                }
+                let views = [a.window.is_some(), a.index.is_some(), a.follows];
+                if views.into_iter().filter(|view| *view).count() > 1 {
+                    return invalid("latent attention can only choose tokens in one way");
                 }
             }
             Self::Lookup(l) => {
@@ -737,6 +770,10 @@ impl Op {
                     add("index.k_proj.weight", &[n, h], attention);
                     add("index.head_proj.weight", &[i.heads, h], attention);
                     add("index.k_norm.weight", &[n], Norm);
+                    if i.group == 1 {
+                        add("index.k_norm.bias", &[n], Norm);
+                        return weights;
+                    }
                     add("index.pool.value_proj.weight", &[n, n], attention);
                     add("index.pool.gate_proj.weight", &[n, n], attention);
                     add("index.pool.places", &[i.group, n], attention);
@@ -1003,6 +1040,7 @@ impl Decoder {
             }
         }
         self.check_groups(layers)?;
+        self.check_cycles(layers)?;
         if let Some(d) = &self.draft {
             let known = |name: &String| self.blocks.get(name).map(|block| &block.op);
             let lookup = |name| matches!(known(name), Some(Op::Lookup(_)));
@@ -1098,12 +1136,54 @@ impl Decoder {
         Ok(())
     }
 
+    /// Later runs only make sense for blocks that keep nothing or know where to look, and picks have to come
+    /// from somewhere.
+    fn check_cycles(&self, layers: usize) -> Result<(), RecipeError> {
+        let mut picked = false;
+        for (layer, block) in self.sequence(layers).chain(self.draft_sequence()) {
+            let Op::LatentAttention(a) = &block.op else {
+                continue;
+            };
+            picked |= a.index.is_some_and(|i| i.group == 1);
+            if a.follows && !picked {
+                return invalid(format!("no index has picked tokens for layer {layer}"));
+            }
+        }
+        let Some(c) = &self.cycles else {
+            return Ok(());
+        };
+        let known = |block: &Block| match &block.op {
+            Op::LatentAttention(a) => a.follows || a.index.is_some_and(|i| i.group == 1),
+            Op::Mlp(_) | Op::Moe(_) => true,
+            _ => false,
+        };
+        let inside = (c.first..c.first + c.layers).filter(|layer| *layer < layers);
+        if c.layers == 0
+            || c.first + c.layers > layers
+            || c.count < 2
+            || c.window == 0
+            || self.loops.is_some()
+            || self.streams.is_some()
+            || !inside.flat_map(|layer| self.layer(layer)).all(known)
+        {
+            return invalid("invalid cycles of layers");
+        }
+        Ok(())
+    }
+
     /// How often `layer` runs for a token.
     pub fn passes(&self, layer: usize) -> usize {
         match &self.loops {
             Some(l) if (l.first..l.first + l.layers).contains(&layer) => l.passes,
+            _ if self.cycles(layer) => self.cycles.map_or(1, |c| c.count),
             _ => 1,
         }
+    }
+
+    /// Whether `layer` is one of the [`Cycles`].
+    pub fn cycles(&self, layer: usize) -> bool {
+        self.cycles
+            .is_some_and(|c| (c.first..c.first + c.layers).contains(&layer))
     }
 
     /// Choose how a model with a loop runs. Without a number it makes as many passes as before.
@@ -1218,6 +1298,12 @@ impl Decoder {
             }
             let name = format!("{}.in_proj.weight", Self::DRAFT);
             add(name, vec![h, 2 * h], TensorCategory::Residual, None, None);
+        }
+        for run in 0..self.cycles.map_or(0, |c| c.count) {
+            let name = |kind: &str| format!("model.cycles.{run}.{kind}");
+            let residual = TensorCategory::Residual;
+            add(name("weight"), vec![1, h], residual, None, None);
+            add(name("bias"), vec![1], residual, None, None);
         }
         if let Some(l) = &self.loops {
             use TensorCategory::Residual;
