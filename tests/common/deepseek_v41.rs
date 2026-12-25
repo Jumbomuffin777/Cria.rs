@@ -157,7 +157,14 @@ fn attention(c: &mut Checkpoint, attn: &str, layer: usize) {
 
 /// Write `config.json`, `tokenizer.json` and `model.safetensors` into `dir`.
 pub fn write(dir: &Path) {
-    let mut c = Checkpoint::new(6);
+    write_nudged(dir, 0, 0.0);
+}
+
+/// The same, but every F32 weight changes by up to `by` of itself. That stands for the round-off of
+/// another device.
+pub fn write_nudged(dir: &Path, seed: u64, by: f32) {
+    // With these weights, no activation of the tests lies on the edge between two codes.
+    let mut c = Checkpoint::new(3);
     c.bf16("embed.weight", &[VOCAB, HIDDEN], 0.0, 1.0);
     c.bf16("head.weight", &[VOCAB, HIDDEN], 0.0, 0.2);
     norm(&mut c, "norm".into(), HIDDEN);
@@ -215,6 +222,7 @@ pub fn write(dir: &Path) {
     ] {
         c.add(other, Dtype::BF16, &[8], vec![0; 16]);
     }
+    c.nudge(seed, by);
     c.write(dir, &config());
     std::fs::write(dir.join("tokenizer.json"), tokenizer().to_string()).unwrap();
 }

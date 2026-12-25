@@ -130,6 +130,17 @@ impl Checkpoint {
         self.add(format!("{name}.qscale_weight"), Dtype::F32, &shape, scales);
     }
 
+    /// Change every F32 value by up to `by` of itself.
+    pub fn nudge(&mut self, seed: u64, by: f32) {
+        let mut noise = Self::new(seed);
+        let tensors = self.tensors.iter_mut();
+        for (_, _, _, bytes) in tensors.filter(|(_, dtype, _, _)| *dtype == Dtype::F32) {
+            for value in bytes.as_chunks_mut::<4>().0 {
+                *value = (f32::from_le_bytes(*value) * (1.0 + by * noise.noise())).to_le_bytes();
+            }
+        }
+    }
+
     /// Write `config.json` and `model.safetensors` into `dir`.
     pub fn write(&self, dir: &Path, config: &Value) {
         self.write_as("config.json", dir, config);

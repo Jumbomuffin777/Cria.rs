@@ -4,8 +4,8 @@
 mod common;
 
 use common::{
-    FAMILIES, REFERENCES, answers, distance, draft_logits, guess, guessers, limits, logits, map,
-    prompts, reference, segment, tokens, values,
+    FAMILIES, Guesses, REFERENCES, answers, deepseek_v41, distance, draft_logits, guess, guessers,
+    limits, logits, map, prompts, reference, segment, tokens, values,
 };
 use cria_ocp::OcpBundle;
 use cria_runtime::{Executor, HostBlocks, top1_argmax};
@@ -104,6 +104,33 @@ fn draft_passes_do_not_depend_on_their_shape() {
             );
             let next = guess(&mut engine, 1, &tokens, pos, 16);
             assert_eq!(next, single[0][pos + 15], "{}", family.name);
+        }
+    }
+}
+
+/// DeepSeek V4.1 rounds activations to a few bits. On the edge between two codes, round-off decides, and
+/// two correct engines part. The weights of its small model keep clear of that, so engines can be compared.
+#[test]
+fn round_off_does_not_decide_results() {
+    let family = FAMILIES.iter().find(|f| f.name == "deepseek_v41").unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let run = |seed: u64, by: f32| {
+        let dir = temp.path().join(format!("{seed}-{by:e}"));
+        let published = dir.join(family.name);
+        std::fs::create_dir_all(&published).unwrap();
+        deepseek_v41::write_nudged(&published, seed, by);
+        let bundle = Arc::new(common::load(&published, &dir, family.quants[0]));
+        let rows = logits(&mut host(&bundle, 1, 64), 0, &tokens(41, family.vocab), 16);
+        let engine = Box::new(host(&bundle, 2, 64));
+        (rows, answers(engine, family.vocab, Guesses::Off).0)
+    };
+    let (exact, expected) = run(0, 0.0);
+    for seed in 1..=4 {
+        for by in [1e-7, 1e-6, 3e-6] {
+            let (rows, answers) = run(seed, by);
+            let worst = distance(&rows, &exact);
+            assert!(worst < 2e-5, "nudge {seed} by {by:e}: {worst}");
+            assert_eq!(answers, expected, "nudge {seed} by {by:e}");
         }
     }
 }

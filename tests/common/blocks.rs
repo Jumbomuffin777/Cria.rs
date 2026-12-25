@@ -128,7 +128,7 @@ pub fn open(dir: &Path, family: &Family, quant: Option<&str>) -> Arc<OcpBundle> 
 }
 
 /// Open a published checkpoint, or pack it into a folder of `dir` first.
-fn load(published: &Path, dir: &Path, quant: Option<&str>) -> OcpBundle {
+pub fn load(published: &Path, dir: &Path, quant: Option<&str>) -> OcpBundle {
     let Some(quant) = quant else {
         return OcpBundle::open(published).unwrap();
     };
