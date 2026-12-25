@@ -27,13 +27,13 @@ use cria_planner::{
 use cria_planner::{KvFormat, SystemProbe};
 use cria_recipes::{HardwareRecipe, ModelRecipe, QuantFormat, QuantRecipe};
 use cria_runtime::{
-    ChatMessage, CriaTokenizer, Qwen4State, ReasoningEffort, ReferenceEngine, Tuning, top1_argmax,
+    ChatMessage, CriaTokenizer, HostBlocks, Limits, PAGE_TOKENS, Qwen4State, ReasoningEffort,
+    ReferenceEngine, SlotConfig, SlotManager, Tuning, top1_argmax,
 };
 #[cfg(any(feature = "vulkan", feature = "cuda"))]
 use cria_runtime::{
-    DrafterChoice, GpuEngine, PAGE_TOKENS, Request, Sampling, Serving, ServingOptions, SlotConfig,
-    SlotManager, SlotMetrics, SlotStatus, StepTimes, TieredExpertConfig, kl_divergence,
-    open_planned, open_serving,
+    DrafterChoice, GpuEngine, Request, Sampling, Serving, ServingOptions, SlotMetrics, SlotStatus,
+    StepTimes, TieredExpertConfig, kl_divergence, open_planned, open_serving,
 };
 use std::io::IsTerminal;
 use std::path::PathBuf;
@@ -688,6 +688,16 @@ fn main() -> Result<()> {
                 if plan.is_some() || slots != 1 || !matches!(kv_format.as_str(), "auto" | "f32") {
                     bail!("reference backend supports only a single f32 slot without a GPU plan");
                 }
+                if model.engine() == cria_recipes::Engine::Blocks {
+                    let generated = run_blocks_on_host(ocp, &prompt_ids, max_tokens, &eos_ids)?;
+                    match &tok_opt {
+                        Some(tok) => {
+                            println!("Output (reference): {}", tok.decode(&generated, true)?)
+                        }
+                        None => println!("Generated tokens (reference): {generated:?}"),
+                    }
+                    return Ok(());
+                }
                 let mut state = Qwen4State::new(&model);
                 let src = open_source(verify_parity.as_deref().unwrap_or(&bundle))?;
                 let eng = ReferenceEngine::from_source(model, src.as_ref())?;
@@ -738,7 +748,11 @@ fn main() -> Result<()> {
                 let tiered = max_vram_experts.is_some() || max_ram_experts.is_some();
                 let batched = match &plan {
                     Some(plan) => plan.batch.is_some(),
-                    None => model.qwen4.is_some() && !tiered,
+                    None => match model.engine() {
+                        cria_recipes::Engine::Sequential => false,
+                        cria_recipes::Engine::Qwen4 => !tiered,
+                        cria_recipes::Engine::Blocks => true,
+                    },
                 };
                 let format = parse_kv_format(&kv_format)?;
                 if batched || slots > 1 || !matches!(format, None | Some(KvFormat::F32)) {
@@ -1006,6 +1020,34 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Continue a prompt on the CPU in full precision, with the most likely tokens.
+fn run_blocks_on_host(
+    bundle: Arc<OcpBundle>,
+    prompt: &[u32],
+    max_tokens: usize,
+    stop: &[u32],
+) -> Result<Vec<u32>> {
+    let context = prompt.len() + max_tokens;
+    let limits = Limits {
+        slots: 1,
+        rows: context,
+        outputs: 1,
+        context,
+        pages: context.div_ceil(PAGE_TOKENS),
+        drafts: 0,
+        snapshots: 0,
+        vocab: 0,
+        recurrent: false,
+    };
+    let engine = HostBlocks::new(bundle, limits)?;
+    let mut slots = SlotManager::new(Box::new(engine), SlotConfig::default());
+    slots.submit_prompt(prompt.to_vec(), max_tokens, stop.to_vec())?;
+    let output = slots.run_to_completion()?.pop();
+    Ok(output
+        .context("the prompt gave no answer")?
+        .generated_tokens)
 }
 
 fn print_pack_report(report: &PackReport) {

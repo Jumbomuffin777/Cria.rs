@@ -10,6 +10,7 @@ mod muse_glimmer;
 use common::{distance, limits, logits, map, reference, segment, tokens, values};
 use cria_kernels::batch::attention::PageFormat;
 use cria_ocp::OcpBundle;
+use cria_planner::{BatchShape, KvFormat, batch_memory};
 use cria_runtime::{
     BatchConfig, BlockEngine, Executor, HostBlocks, Output, Outputs, Request, SlotConfig,
     SlotManager, top1_argmax,
@@ -69,6 +70,19 @@ fn muse_glimmer_matches_the_host() {
             BlockEngine::new(bundle.clone(), client.clone(), config).unwrap()
         };
         let mut engine = open(true);
+        let shape = BatchShape {
+            slots: 2,
+            rows: 16,
+            outputs: 16,
+            context: 64,
+            kv_tokens: 128,
+            kv_format: KvFormat::F32,
+            drafts: 0,
+            draft_layer: false,
+            snapshots: 0,
+        };
+        let planned = batch_memory(engine.model(), &shape).total();
+        assert_eq!(engine.device_bytes() as u64, planned, "{name}");
         let single = logits(&mut engine, 0, &tokens, 1);
         let worst = distance(&single, &exact);
         println!("{name}: largest difference to the host {worst:.2e}");

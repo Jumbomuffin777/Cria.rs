@@ -5,7 +5,9 @@ use crate::batch::{
 };
 use crate::{PlannerError, SystemProbe};
 use cria_ocp::Manifest;
-use cria_recipes::{HardwareRecipe, LayerKind, ModelRecipe, QuantFormat, QuantRecipe, TierHint};
+use cria_recipes::{
+    Engine, HardwareRecipe, LayerKind, ModelRecipe, QuantFormat, QuantRecipe, TierHint,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone)]
@@ -238,7 +240,14 @@ pub fn build_plan(
     let mut ple_bytes = 0u64;
     let mut auxiliary_bytes = 0;
     let embed = model.tensor_name("embed", "model.embed_tokens.weight", None, None);
-    let batched = model.qwen4.is_some() && topo.gpus.len() == 1 && req.batch_rows > 0;
+    let engine = model.engine();
+    let batched = engine != Engine::Sequential && topo.gpus.len() == 1 && req.batch_rows > 0;
+    if engine == Engine::Blocks && !batched {
+        return Err(PlannerError::InvalidRequest(format!(
+            "{} models run in batched steps on one device",
+            model.meta.family
+        )));
+    }
     let draft_layer = batched && req.draft_layer;
     let mapped_only = |name: &str| {
         name.starts_with("model.visual.")
@@ -342,7 +351,10 @@ pub fn build_plan(
             },
             drafts: req.drafts,
             draft_layer,
-            snapshots: (req.checkpoint_budget_bytes as u64 / slot) as usize,
+            // Sequences without state beside their pages need no snapshots.
+            snapshots: (req.checkpoint_budget_bytes as u64)
+                .checked_div(slot)
+                .unwrap_or(0) as usize,
         };
         BatchPlan {
             shape,
@@ -362,7 +374,9 @@ pub fn build_plan(
     };
     let mut per_layer_kv = vec![0u64; num_layers];
     let mut recurrent = 0u64;
-    for (l, bytes) in per_layer_kv.iter_mut().enumerate() {
+    // The memory of the block engine is known from `batch` alone.
+    let hybrid = engine != Engine::Blocks;
+    for (l, bytes) in per_layer_kv.iter_mut().enumerate().filter(|_| hybrid) {
         if model.layer_pattern.kind_at(l) == LayerKind::DeltaNetMoe {
             let lin = model.linear_attention.as_ref().expect("validated");
             let conv =
@@ -417,7 +431,8 @@ pub fn build_plan(
     };
 
     // Snapshots copy recurrent state, so they live beside it, in proportion on every stage.
-    let recurrent_layer = |l: usize| model.layer_pattern.kind_at(l) == LayerKind::DeltaNetMoe;
+    let recurrent_layer =
+        |l: usize| hybrid && model.layer_pattern.kind_at(l) == LayerKind::DeltaNetMoe;
     let recurrent_bytes: u64 = (0..num_layers)
         .filter(|&l| recurrent_layer(l))
         .map(|l| per_layer_kv[l])

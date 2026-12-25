@@ -1,20 +1,23 @@
 //! Open a model for many requests: plan its memory, load it, and put a scheduler on top.
 
 use crate::RuntimeError;
+use crate::blocks::BlockEngine;
 use crate::executor::{Executor, Limits, PAGE_TOKENS, SequentialExecutor};
 use crate::expert_cache::TieredExpertConfig;
 use crate::gpu_engine::{BatchEngine, GpuEngine, TuneReport};
 use crate::paged_kv::KvCacheFormat;
 use crate::qwen4::Lexical;
 use crate::slots::{SlotConfig, SlotManager};
-use crate::speculative::{ExternalModelDrafter, MtpDrafter, NgramLookupDrafter, SpeculativeDrafter};
+use crate::speculative::{
+    ExternalModelDrafter, MtpDrafter, NgramLookupDrafter, SpeculativeDrafter,
+};
 use crate::tuning::{TuneCache, TuneDevice, Tuning};
 use cria_ocp::OcpBundle;
 use cria_planner::{
     ExecutionPlan, GpuDeviceInfo, KvFormat, MemoryTopology, PlanRequest, SystemProbe,
     build_auto_plan, build_plan, draft_outputs,
 };
-use cria_recipes::{HardwareRecipe, QuantFormat};
+use cria_recipes::{Engine, HardwareRecipe, QuantFormat};
 use cubecl::prelude::Client;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -89,7 +92,8 @@ impl ServingOptions {
 
 /// A loaded model with its scheduler.
 pub struct Serving {
-    pub engine: Arc<GpuEngine>,
+    /// Weights of the models that [`GpuEngine`] runs.
+    pub engine: Option<Arc<GpuEngine>>,
     pub slots: SlotManager,
     /// Memory plan of batched models.
     pub plan: Option<ExecutionPlan>,
@@ -223,7 +227,7 @@ pub fn open_serving(
     gpu: usize,
     o: &ServingOptions,
 ) -> Result<Serving, RuntimeError> {
-    if bundle.manifest.model_recipe.qwen4.is_some() {
+    if bundle.manifest.model_recipe.engine() != Engine::Sequential {
         let plan = plan_serving(&bundle, probe, gpu, o)?;
         return open_planned(bundle, client, probe, gpu, plan, o);
     }
@@ -259,7 +263,7 @@ pub fn open_serving(
     let slots = SlotManager::new(Box::new(executor), o.config);
     Ok(Serving {
         slots: with_drafter(slots, &drafter, &client)?,
-        engine,
+        engine: Some(engine),
         plan: None,
         tuning: None,
     })
@@ -282,6 +286,23 @@ pub fn open_planned(
         DrafterChoice::Mtp if !batch.shape.draft_layer => DrafterChoice::Ngram,
         choice => choice,
     };
+    if bundle.manifest.model_recipe.engine() == Engine::Blocks {
+        let short = plan.gpus.iter().map(|g| -g.headroom_bytes).max();
+        if let Some(short) = short.filter(|&bytes| bytes > 0) {
+            return Err(RuntimeError::Model(format!(
+                "the model needs {:.1} GiB more VRAM. Try fewer slots, a shorter context or smaller keys and values",
+                short as f64 / (1u64 << 30) as f64
+            )));
+        }
+        let executor = BlockEngine::new(bundle, client.clone(), batch.shape.into())?;
+        let slots = SlotManager::new(Box::new(executor), o.config);
+        return Ok(Serving {
+            engine: None,
+            slots: with_drafter(slots, &drafter, &client)?,
+            plan: Some(plan),
+            tuning: None,
+        });
+    }
     warm_tables(&bundle);
     let tiers = TieredExpertConfig::default();
     let engine = GpuEngine::from_plan(bundle, &plan, |_| Ok(client.clone()), tiers)?;
@@ -292,7 +313,7 @@ pub fn open_planned(
     let tuning = device.and_then(|d| tune(&mut executor, d, client.name(), &o.tuning));
     let slots = SlotManager::new(Box::new(executor), o.config);
     Ok(Serving {
-        engine: Arc::new(engine),
+        engine: Some(Arc::new(engine)),
         slots: with_drafter(slots, &drafter, &client)?,
         plan: Some(plan),
         tuning,
