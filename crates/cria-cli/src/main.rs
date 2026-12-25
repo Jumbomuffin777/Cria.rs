@@ -1237,6 +1237,12 @@ fn print_serving(serving: &Serving) {
             "  Kernels: {} tuned now in {:.1} s, {} known from earlier starts",
             report.measured, report.seconds, report.cached
         );
+        if report.disturbed > 0 {
+            println!(
+                "  WARNING: other programs use the GPU, so {} kernels are not tuned yet. The next start measures them again",
+                report.disturbed
+            );
+        }
     }
 }
 

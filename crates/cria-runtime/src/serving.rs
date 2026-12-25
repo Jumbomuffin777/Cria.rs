@@ -342,9 +342,14 @@ fn tune(
     tuning: &Tuning,
 ) -> Option<TuneReport> {
     let path = tuning.path()?;
-    TuneCache::open(&path, TuneDevice::new(gpu, backend))
-        .and_then(|mut cache| engine.tune(Some(&mut cache)))
-        .inspect_err(|e| tracing::warn!("kernels are not tuned: {e}"))
+    let mut measure = || {
+        let mut cache = TuneCache::open(&path, TuneDevice::new(gpu, backend))?;
+        let report = engine.tune(Some(&cache), false)?;
+        cache.store(report.new_winners())?;
+        Ok(report)
+    };
+    measure()
+        .inspect_err(|e: &RuntimeError| tracing::warn!("kernels are not tuned: {e}"))
         .ok()
 }
 

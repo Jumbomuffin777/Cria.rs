@@ -1,6 +1,6 @@
 # Batched steps, slots and memory
 
-Qwen4 runs in batched steps on a single device. A step takes one token from every decoding request and fills up with prompt tokens of one more. Other models use the same scheduler and run token by token. [`cria serve`](server.md) offers all of this over HTTP.
+Qwen4 and all [models that are lists of blocks](models.md) run in batched steps on a single device. A step takes one token from every decoding request and fills up with prompt tokens of one more. Qwen3 uses the same scheduler and runs token by token. [`cria serve`](server.md) offers all of this over HTTP.
 
 ```sh
 cria run --bundle qwen4.cria --backend cuda --prompt "What is the capital of France?"
@@ -25,7 +25,7 @@ Experts that run on the CPU are the exception. The CPU adds in another order, so
 
 ## Memory
 
-All buffers are allocated at start and never grow. A plan lists them to the byte, next to weights and experts.
+All buffers are allocated at start and never grow or move. A plan lists them to the byte, next to weights and experts.
 
 Plans start from the memory that no other program uses. On Windows only the management library knows it: `cuMemGetInfo` reported 23.0 GiB free on a card where other programs left 19.1. NVIDIA recipes keep 1.5 GiB in reserve, because CUDA becomes about five times slower once Windows has to move its memory. `--vram-budget 14G` leaves more for others. It cannot raise the limit.
 
@@ -56,7 +56,7 @@ A decoding request can check guesses of its next tokens in the same step. Every 
 
 ## Kernels and recordings
 
-The fastest shape of a kernel depends on the device, the backend and the driver. The first start measures the candidates on the engine's own weights, which takes about half a minute, and checks that each one gives the same result. Later starts read the winners from an SQLite file in the user's cache directory or in `CRIA_CACHE_DIR`. Entries belong to one device, backend, driver and kernel source, so an update measures again. `--tuning off` uses built-in shapes, and `--tuning FILE` another file.
+The fastest shape of a kernel depends on the device, the backend and the driver. The first start measures the candidates on the engine's own weights, which takes about half a minute, and checks that each one gives the same result. If other programs disturb the measurement of a kernel, it keeps its built-in shape and the next start measures it again. Later starts read the winners from an SQLite file in the user's cache directory or in `CRIA_CACHE_DIR`. Entries belong to one device, backend, driver and kernel source, so an update measures again. `--tuning off` uses built-in shapes, and `--tuning FILE` another file.
 
 A step consists of more than a thousand kernel launches. The engine records them once for every step size, which are powers of two, and replays the recording afterwards, as a CUDA graph or a Vulkan command list. Layers with experts on the CPU split the recording, because the host has to act in between. If a backend refuses to record, launches run one by one with the same results.
 

@@ -487,7 +487,9 @@ fn tuned_kernels_keep_the_results(client: Client) {
 
     let mut cold = open(&engine, config(PageFormat::F32));
     let mut cache = TuneCache::open(&path, device("1")).unwrap();
-    let report = cold.tune(Some(&mut cache)).unwrap();
+    let report = cold.tune(Some(&cache), true).unwrap();
+    assert_eq!(report.new_winners().len(), report.measured);
+    cache.store(report.new_winners()).unwrap();
     eprintln!("{} operations in {:.1} s", report.measured, report.seconds);
     assert!(report.measured > 20 && report.cached == 0);
     // One row count alone may lose a little, because the order of additions is shared by all.
@@ -505,15 +507,15 @@ fn tuned_kernels_keep_the_results(client: Client) {
     // The next start measures nothing. A new driver measures everything again.
     drop(cache);
     let mut warm = open(&engine, config(PageFormat::F32));
-    let mut cache = TuneCache::open(&path, device("1")).unwrap();
-    let found = warm.tune(Some(&mut cache)).unwrap();
+    let cache = TuneCache::open(&path, device("1")).unwrap();
+    let found = warm.tune(Some(&cache), true).unwrap();
     assert_eq!((found.measured, found.cached), (0, report.measured));
     assert_eq!(found.winners.len(), report.winners.len());
     assert!(report.winners.iter().all(|w| found.winners.contains(w)));
     assert_eq!(answers(&mut warm), tuned);
-    let mut cache = TuneCache::open(&path, device("2")).unwrap();
+    let cache = TuneCache::open(&path, device("2")).unwrap();
     let again = open(&engine, config(PageFormat::F32))
-        .tune(Some(&mut cache))
+        .tune(Some(&cache), true)
         .unwrap();
     assert_eq!((again.measured, again.cached), (report.measured, 0));
 }

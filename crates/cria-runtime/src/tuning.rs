@@ -174,6 +174,9 @@ impl TuneCache {
 
     /// Store new winners, and drop those of older drivers and kernels on this device.
     pub fn store(&mut self, winners: &[(Operation, Winner)]) -> Result<(), RuntimeError> {
+        if winners.is_empty() {
+            return Ok(());
+        }
         let d = &self.device;
         let change = self.db.transaction().map_err(failed)?;
         change

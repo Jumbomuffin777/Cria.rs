@@ -6,6 +6,7 @@ use crate::tuning::{Operation, TuneCache, Winner};
 use cria_kernels::batch::gemm::{Fuse, Geometry, Matrix, gemm};
 use cria_kernels::batch::moe::{ExpertBuffers, ExpertGeometry, experts};
 use cria_kernels::batch::{OUTPUTS, ROWS};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::time::Instant;
 
@@ -21,8 +22,18 @@ pub struct TuneReport {
     /// Operations found in the cache, and measured now.
     pub cached: usize,
     pub measured: usize,
+    /// Operations that keep the built-in choice, because other programs disturbed the measurements.
+    pub disturbed: usize,
     pub seconds: f64,
+    /// Those from the cache, and then those measured now.
     pub winners: Vec<(Operation, Winner)>,
+}
+
+impl TuneReport {
+    /// What was measured now.
+    pub fn new_winners(&self) -> &[(Operation, Winner)] {
+        &self.winners[self.cached..]
+    }
 }
 
 fn dtype(w: &Matrix) -> &'static str {
@@ -101,26 +112,78 @@ fn default_experts(rows: usize) -> ExpertGeometry {
     }
 }
 
-/// Median time of `launch` in microseconds, without the cost of waiting for the device.
-fn measure(c: &Client, launch: &dyn Fn()) -> Result<f64, RuntimeError> {
-    let wait =
-        || pollster::block_on(c.sync()).map_err(|e| RuntimeError::Readback(format!("{e:?}")));
-    launch();
-    wait()?;
-    let start = Instant::now();
-    (0..4).for_each(|_| launch());
-    wait()?;
-    let rough = start.elapsed().as_secs_f64() / 4.0;
-    let count = ((0.0012 / rough) as usize).clamp(2, 40);
-    let mut times = Vec::new();
-    for _ in 0..5 {
+/// Measures launches, and notices when other programs use the device too.
+struct Stopwatch {
+    /// Keep every measurement.
+    anyway: bool,
+    /// Measurements of the current operation and of all, and how many of them were steady.
+    current: Cell<(usize, usize)>,
+    total: Cell<(usize, usize)>,
+}
+
+impl Stopwatch {
+    fn new(anyway: bool) -> Self {
+        Self {
+            anyway,
+            current: Cell::default(),
+            total: Cell::default(),
+        }
+    }
+
+    /// Typical time of a launch. `run` launches as often as it is told, and returns the microseconds of one.
+    /// Work of another program in between spreads the samples, and then they are taken again.
+    fn measure(
+        &self,
+        run: &dyn Fn(usize) -> Result<f64, RuntimeError>,
+    ) -> Result<f64, RuntimeError> {
+        run(1)?;
+        let count = ((1200.0 / run(4)?) as usize).clamp(2, 40);
+        let mut typical = f64::INFINITY;
+        let mut steady = false;
+        for _ in 0..3 {
+            let mut times = [0.0; 5];
+            for time in &mut times {
+                *time = run(count)?;
+            }
+            times.sort_by(f64::total_cmp);
+            typical = typical.min(times[1]);
+            steady = times[3] < 1.2 * times[0];
+            if steady {
+                break;
+            }
+        }
+        for counter in [&self.current, &self.total] {
+            let (all, good) = counter.get();
+            counter.set((all + 1, good + usize::from(steady)));
+        }
+        Ok(typical)
+    }
+
+    /// Whether the measurements since the last call can tell variants apart.
+    fn settle(&self) -> bool {
+        let (all, good) = self.current.take();
+        self.anyway || 10 * good >= 9 * all
+    }
+
+    /// Whether the device is so busy that measuring more makes no sense.
+    fn is_hopeless(&self) -> bool {
+        let (all, good) = self.total.get();
+        !self.anyway && all >= 40 && 2 * good < all
+    }
+}
+
+/// Runs `launch` as often as it is told, and returns the microseconds of one.
+fn timed<'a>(
+    c: &'a Client,
+    launch: impl Fn() + 'a,
+) -> impl Fn(usize) -> Result<f64, RuntimeError> + 'a {
+    move |count| {
         let start = Instant::now();
         (0..count).for_each(|_| launch());
-        wait()?;
-        times.push(start.elapsed().as_secs_f64() * 1e6 / count as f64);
+        let done = pollster::block_on(c.sync());
+        done.map_err(|e| RuntimeError::Readback(format!("{e:?}")))?;
+        Ok(start.elapsed().as_secs_f64() * 1e6 / count as f64)
     }
-    times.sort_by(f64::total_cmp);
-    Ok(times[1])
 }
 
 /// Launch shapes worth trying. More accumulators than this spill on some devices.
@@ -150,9 +213,16 @@ fn candidates(w: &Matrix, rows: usize) -> Vec<Geometry> {
 impl BatchEngine {
     /// Take the fastest kernel variants from `cache`, and measure the ones it does not know. The
     /// engine must not hold sequences, because the measurements overwrite its row buffers.
-    pub fn tune(&mut self, mut cache: Option<&mut TuneCache>) -> Result<TuneReport, RuntimeError> {
+    ///
+    /// Measurements that other programs on the device disturbed are only used with `anyway`.
+    pub fn tune(
+        &mut self,
+        cache: Option<&TuneCache>,
+        anyway: bool,
+    ) -> Result<TuneReport, RuntimeError> {
         crate::recording::ignore_other_recordings();
         let start = Instant::now();
+        let watch = Stopwatch::new(anyway);
         let mut report = TuneReport::default();
         let capacities: Vec<usize> = std::iter::successors(Some(1), |r| Some(r * 2))
             .take_while(|&r| r <= self.step.max_rows)
@@ -193,23 +263,32 @@ impl BatchEngine {
                     .extend(rows.iter().map(|&r| op(r)).zip(known));
                 continue;
             }
-            let winners = self.tune_product(w, *fuse, &rows)?;
-            new.extend(rows.iter().map(|&r| op(r)).zip(winners));
+            if !watch.is_hopeless() {
+                let winners = self.tune_product(&watch, w, *fuse, &rows)?;
+                if watch.settle() {
+                    new.extend(rows.iter().map(|&r| op(r)).zip(winners));
+                    continue;
+                }
+            }
+            report.disturbed += rows.len();
         }
         let e = self.layers[0].experts.clone();
         for &rows in &capacities {
             let op = expert_operation(e.nv, e.inner, e.hidden, rows);
             let known = cache.as_ref().map(|c| c.find(&op)).transpose()?.flatten();
-            match known {
-                Some(winner) => {
-                    report.cached += 1;
-                    report.winners.push((op, winner));
-                }
-                None => new.push((op, self.tune_experts(rows)?)),
+            if let Some(winner) = known {
+                report.cached += 1;
+                report.winners.push((op, winner));
+                continue;
             }
-        }
-        if let Some(cache) = cache.as_mut().filter(|_| !new.is_empty()) {
-            cache.store(&new)?;
+            if !watch.is_hopeless() {
+                let winner = self.tune_experts(&watch, rows)?;
+                if watch.settle() {
+                    new.push((op, winner));
+                    continue;
+                }
+            }
+            report.disturbed += 1;
         }
         report.measured = new.len();
         report.winners.extend(new);
@@ -268,6 +347,7 @@ impl BatchEngine {
 
     fn tune_product(
         &self,
+        watch: &Stopwatch,
         w: &Matrix,
         fuse: Fuse,
         capacities: &[usize],
@@ -287,13 +367,13 @@ impl BatchEngine {
         for &rows in capacities {
             self.set_rows(rows);
             let default = default_product(w, rows);
-            let base = measure(c, &|| launch(default, rows))?;
+            let base = watch.measure(&timed(c, || launch(default, rows)))?;
             let mut round: [Option<Winner>; 2] = [None, None];
             for g in candidates(w, rows) {
                 let time = if g == default {
                     base
                 } else {
-                    measure(c, &|| launch(g, rows))?
+                    watch.measure(&timed(c, || launch(g, rows)))?
                 };
                 let entry = &mut round[usize::from(g.split)];
                 if entry.is_none_or(|e| time < e.microseconds) {
@@ -350,7 +430,7 @@ impl BatchEngine {
         Ok(winners)
     }
 
-    fn tune_experts(&self, rows: usize) -> Result<Winner, RuntimeError> {
+    fn tune_experts(&self, watch: &Stopwatch, rows: usize) -> Result<Winner, RuntimeError> {
         let (c, k) = (&self.client, self.picks());
         let e = &self.layers[0].experts;
         self.set_rows(rows);
@@ -378,12 +458,12 @@ impl BatchEngine {
         let buffers: &ExpertBuffers = &self.experts;
         let launch = |g| experts(c, &self.step, rows, e, k, x, buffers, g);
         let default = default_experts(rows);
-        let base = measure(c, &|| launch(default))?;
+        let base = watch.measure(&timed(c, || launch(default)))?;
         let mut best = (default, base);
         for grouped in [false, true] {
             for run in [1, 2, 4] {
                 let g = ExpertGeometry { grouped, run };
-                let time = measure(c, &|| launch(g))?;
+                let time = watch.measure(&timed(c, || launch(g)))?;
                 if time < best.1 {
                     best = (g, time);
                 }
@@ -412,5 +492,50 @@ impl BatchEngine {
             microseconds: best.1,
             default_microseconds: base,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disturbed_measurements_do_not_count() {
+        let calls = Cell::new(0usize);
+        let every = |n: usize, slow: f64| {
+            let calls = &calls;
+            move |_| {
+                calls.set(calls.get() + 1);
+                Ok(if calls.get().is_multiple_of(n) {
+                    slow
+                } else {
+                    10.0
+                })
+            }
+        };
+        // Nobody else uses the device, or only for a moment.
+        let watch = Stopwatch::new(false);
+        for _ in 0..30 {
+            assert_eq!(watch.measure(&every(1, 10.0)).unwrap(), 10.0);
+        }
+        assert_eq!(watch.measure(&every(8, 90.0)).unwrap(), 10.0);
+        assert!(watch.settle() && !watch.is_hopeless());
+
+        // Every other launch waits for another program. That spoils only this operation, unless it goes on.
+        for _ in 0..10 {
+            watch.measure(&every(2, 90.0)).unwrap();
+        }
+        assert!(!watch.settle() && !watch.is_hopeless());
+        assert!(watch.settle());
+        for _ in 0..30 {
+            watch.measure(&every(2, 90.0)).unwrap();
+        }
+        assert!(watch.is_hopeless());
+
+        let watch = Stopwatch::new(true);
+        for _ in 0..50 {
+            watch.measure(&every(2, 90.0)).unwrap();
+        }
+        assert!(watch.settle() && !watch.is_hopeless());
     }
 }
