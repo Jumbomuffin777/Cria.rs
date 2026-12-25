@@ -4,7 +4,8 @@
 mod common;
 
 use common::{
-    FAMILIES, answers, distance, limits, logits, map, prompts, reference, segment, tokens, values,
+    FAMILIES, REFERENCES, answers, distance, draft_logits, guess, guessers, limits, logits, map,
+    prompts, reference, segment, tokens, values,
 };
 use cria_ocp::OcpBundle;
 use cria_runtime::{Executor, HostBlocks, top1_argmax};
@@ -19,7 +20,7 @@ fn host(bundle: &Arc<OcpBundle>, slots: usize, context: usize) -> HostBlocks {
 fn steps_do_not_depend_on_their_shape() {
     let temp = tempfile::tempdir().unwrap();
     for family in FAMILIES {
-        let bundle = common::open(temp.path(), family, None);
+        let bundle = common::open(temp.path(), family, family.quants[0]);
         let mut engine = host(&bundle, 2, 64);
         let tokens = tokens(41, family.vocab);
         let single = logits(&mut engine, 0, &tokens, 1);
@@ -60,7 +61,7 @@ fn steps_do_not_depend_on_their_shape() {
 fn answers_survive_prefix_reuse_and_drafts() {
     let temp = tempfile::tempdir().unwrap();
     for family in FAMILIES {
-        let bundle = common::open(temp.path(), family, None);
+        let bundle = common::open(temp.path(), family, family.quants[0]);
         let alone: Vec<Vec<u32>> = prompts(family.vocab)
             .into_iter()
             .map(|prompt| {
@@ -73,11 +74,36 @@ fn answers_survive_prefix_reuse_and_drafts() {
                 all.split_off(prompt.len())
             })
             .collect();
-        for draft in [false, true] {
+        for &guesses in guessers(family) {
             let engine = Box::new(host(&bundle, 2, 64));
-            let (shared, reused) = answers(engine, family.vocab, draft);
-            assert_eq!(shared, alone, "{}, drafts: {draft}", family.name);
+            let (shared, reused) = answers(engine, family.vocab, guesses);
+            assert_eq!(shared, alone, "{}, guesses: {guesses:?}", family.name);
             assert!(reused >= 32, "{}: {reused}", family.name);
+        }
+    }
+}
+
+/// Draft layers take whole prompts at once, and leave the model's own state alone.
+#[test]
+fn draft_passes_do_not_depend_on_their_shape() {
+    let temp = tempfile::tempdir().unwrap();
+    for family in FAMILIES.iter().filter(|f| f.draft) {
+        let bundle = common::open(temp.path(), family, family.quants[0]);
+        let mut engine = host(&bundle, 2, 64);
+        let tokens = tokens(41, family.vocab);
+        let plain = logits(&mut engine, 0, &tokens, 1);
+        let single = draft_logits(&mut engine, &tokens, 2);
+        assert!(single.iter().flatten().flatten().all(|x| x.is_finite()));
+        map(&mut engine, 1);
+        for pos in (0..32).step_by(16) {
+            let step = engine.step(&[segment(1, &tokens, pos, 16)]).unwrap();
+            assert!(
+                step.into_iter()
+                    .map(values)
+                    .eq(plain[pos..pos + 16].iter().cloned())
+            );
+            let next = guess(&mut engine, 1, &tokens, pos, 16);
+            assert_eq!(next, single[0][pos + 15], "{}", family.name);
         }
     }
 }
@@ -87,23 +113,32 @@ fn answers_survive_prefix_reuse_and_drafts() {
 #[ignore = "needs the folder that tools/tiny_reference.py writes, in CRIA_TINY"]
 fn official_code_agrees() {
     let root = std::env::var("CRIA_TINY").unwrap();
-    for family in FAMILIES {
-        let name = family.name;
+    let temp = tempfile::tempdir().unwrap();
+    let compare = |name: String, own: &[Vec<f32>], expected: &[Vec<f32>]| {
+        let worst = distance(own, expected);
+        let pairs = own.iter().zip(expected);
+        let same = pairs.filter(|(a, b)| top1_argmax(a) == top1_argmax(b));
+        let (same, all) = (same.count(), own.len());
+        println!(
+            "{name}: {same} of {all} top tokens agree, largest relative difference {worst:.1e}"
+        );
+        assert_eq!(same, all, "{name}");
+        assert!(worst < 2e-5, "{name}: {worst}");
+    };
+    for &(name, quant) in REFERENCES {
         let folder = std::path::Path::new(&root).join(name);
-        let (tokens, runs) = reference(&folder);
-        for run in runs {
-            let name = format!("{name}{}", run.setting());
-            let mut engine = host(&run.open(&folder), 1, tokens.len());
+        let official = reference(&folder);
+        let tokens = official.tokens;
+        for run in official.runs {
+            let bundle = run.open(&folder, temp.path(), quant);
+            let mut engine = host(&bundle, 1, tokens.len());
             let own = logits(&mut engine, 0, &tokens, run.chunk());
-            let worst = distance(&own, &run.logits);
-            let pairs = own.iter().zip(&run.logits);
-            let same = pairs.filter(|(a, b)| top1_argmax(a) == top1_argmax(b));
-            let (same, all) = (same.count(), tokens.len());
-            println!(
-                "{name}: {same} of {all} top tokens agree, largest relative difference {worst:.1e}"
-            );
-            assert_eq!(same, all, "{name}");
-            assert!(worst < 2e-5, "{name}: {worst}");
+            compare(format!("{name}{}", run.setting()), &own, &run.logits);
+            let depth = official.drafts.len();
+            let guesses = draft_logits(&mut engine, &tokens, depth);
+            for (i, (own, expected)) in guesses.iter().zip(&official.drafts).enumerate() {
+                compare(format!("{name} with draft {}", i + 1), own, expected);
+            }
         }
     }
 }

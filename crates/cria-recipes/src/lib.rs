@@ -181,6 +181,14 @@ mod tests {
                 include_str!("../../cria-ocp/tests/headers/nemotron-dory2-4b-bf16.json"),
                 "nemotron-dory2-4b.toml",
             ),
+            (
+                include_str!("../../cria-ocp/tests/headers/nemochonk-nano-95b-a7b.json"),
+                "nemochonk-nano-95b-a7b.toml",
+            ),
+            (
+                include_str!("../../cria-ocp/tests/headers/nemochonk-flash-422b-a24b.json"),
+                "nemochonk-flash-422b-a24b.toml",
+            ),
         ] {
             let config: serde_json::Value = serde_json::from_str(config).unwrap();
             let read = arch::detect(&config).unwrap().recipe(&config).unwrap();
@@ -203,6 +211,12 @@ mod tests {
             );
             assert_eq!(read.input_norm, written.input_norm);
             assert_eq!(read.loops, written.loops);
+            assert_eq!(read.streams, written.streams);
+            assert_eq!(read.draft, written.draft);
+            assert!(
+                read.draft_sequence().eq(written.draft_sequence()),
+                "{recipe}"
+            );
             assert_eq!(read.output, written.output);
         }
     }

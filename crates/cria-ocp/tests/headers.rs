@@ -110,7 +110,13 @@ fn dry_run(source: &SafetensorsSource, model: &ModelRecipe) {
     let (manifest, report) = plan_bundle(source, model, &QuantRecipe::native(), &options).unwrap();
     assert_eq!(manifest.tensors.len(), source.tensors().len());
     let planes = manifest.tensors.iter().map(|t| t.data_len + t.scale_len);
-    assert_eq!(planes.sum::<u64>(), report.total_input_bytes);
+    // Values that come with FP8 scales are rounded, which saves nearly half.
+    let rounded = manifest
+        .tensors
+        .iter()
+        .filter(|t| t.format == QuantFormat::Mxfp8E4m3);
+    let saved: u64 = rounded.map(|t| t.data_len + 3 * t.scale_len).sum();
+    assert_eq!(planes.sum::<u64>() + saved, report.total_input_bytes);
     for t in &manifest.tensors {
         assert_eq!(Some(t.format), source.stored_format(&t.name), "{}", t.name);
         let shard = &manifest.shards[t.shard as usize];
@@ -181,4 +187,38 @@ fn nemotron_dory2_4b_bf16() {
     ] {
         notices_changes(&tensors, &model, name);
     }
+}
+
+#[test]
+fn nemochonk_nano_95b_a7b() {
+    let Published { tensors, model } = published("nemochonk-nano-95b-a7b");
+    let source = SafetensorsSource::from_headers(tensors.clone(), &model).unwrap();
+    assert_eq!(validate_text_tensors(&source, &model).unwrap(), 30_777);
+    assert_eq!(source.skipped()["vision encoder"], 276);
+    // Experts come packed. Other matrices have the scales with which the model learned to round them.
+    assert_eq!(kept(&source, QuantFormat::Mxfp4E2m1), 29 * 512 * 2);
+    assert_eq!(kept(&source, QuantFormat::Mxfp8E4m3), 112);
+    assert_eq!(kept(&source, QuantFormat::Fp32), 29);
+    assert_eq!(kept(&source, QuantFormat::Bf16), 940);
+    dry_run(&source, &model);
+    for name in [
+        "layers.6.routed_expert_down_proj.weight",
+        "layers.5.attention.indexer.weights_proj.weight",
+    ] {
+        notices_changes(&tensors, &model, name);
+    }
+}
+
+#[test]
+fn nemochonk_flash_422b_a24b() {
+    let Published { tensors, model } = published("nemochonk-flash-422b-a24b");
+    let source = SafetensorsSource::from_headers(tensors.clone(), &model).unwrap();
+    assert_eq!(validate_text_tensors(&source, &model).unwrap(), 39_268);
+    assert_eq!(source.skipped()["vision encoder"], 276);
+    assert_eq!(kept(&source, QuantFormat::Mxfp4E2m1), 37 * 512 * 2);
+    assert_eq!(kept(&source, QuantFormat::Fp32), 37);
+    assert_eq!(kept(&source, QuantFormat::Bf16), 1_343);
+    dry_run(&source, &model);
+    let name = "mtp_layers.0.routed_expert_up_proj.weight";
+    notices_changes(&tensors, &model, name);
 }

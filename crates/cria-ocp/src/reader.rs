@@ -32,7 +32,7 @@ impl OcpBundle {
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, OcpError> {
         let root = dir.as_ref().to_path_buf();
         let packed = root.join("cria.manifest.json");
-        if !packed.exists() && root.join("config.json").exists() {
+        if !packed.exists() && arch::config_file(&root).is_some() {
             return Self::open_checkpoint(root);
         }
         let manifest_text = std::fs::read_to_string(packed)?;

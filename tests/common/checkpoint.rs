@@ -80,10 +80,44 @@ impl Checkpoint {
         self.add(format!("{name}.weight_scale_2"), Dtype::F32, one, factor);
     }
 
+    /// MXFP4 codes with the exponents of their scales, between 1/32 and 1/8.
+    pub fn mxfp4(&mut self, name: &str, [rows, columns]: [usize; 2]) {
+        let codes = (0..rows * columns / 2)
+            .map(|_| self.pick(256) as u8)
+            .collect();
+        let shape = [rows, columns / 2];
+        self.add(format!("{name}.weight"), Dtype::U8, &shape, codes);
+        let scales = (0..rows * columns / 32)
+            .map(|_| 122 + self.pick(3) as u8)
+            .collect();
+        let shape = [rows, columns / 32];
+        self.add(format!("{name}.weight_scale"), Dtype::U8, &shape, scales);
+    }
+
+    /// BF16 values of a model that was trained to run in MXFP8, and the scales for rounding them.
+    pub fn mxfp8(&mut self, name: &str, [rows, columns]: [usize; 2], spread: f32) {
+        self.bf16(format!("{name}.weight"), &[rows, columns], 0.0, spread);
+        let (_, _, _, bytes) = self.tensors.last().unwrap();
+        let values = bytes.as_chunks::<2>().0.iter();
+        let values: Vec<f32> = values.map(|&b| bf16::from_le_bytes(b).to_f32()).collect();
+        let scale = |block: &[f32]| {
+            let high = block.iter().fold(0.0f32, |high, v| high.max(v.abs()));
+            (high / 448.0).log2().ceil().exp2().to_le_bytes()
+        };
+        let scales = values.chunks(32).flat_map(scale).collect();
+        let shape = [rows, columns / 32];
+        self.add(format!("{name}.qscale_weight"), Dtype::F32, &shape, scales);
+    }
+
     /// Write `config.json` and `model.safetensors` into `dir`.
     pub fn write(&self, dir: &Path, config: &Value) {
+        self.write_as("config.json", dir, config);
+    }
+
+    /// Write the configuration under another name.
+    pub fn write_as(&self, name: &str, dir: &Path, config: &Value) {
         let text = serde_json::to_string_pretty(config).unwrap();
-        std::fs::write(dir.join("config.json"), text).unwrap();
+        std::fs::write(dir.join(name), text).unwrap();
         let views = self.tensors.iter().map(|(name, dtype, shape, bytes)| {
             let view = TensorView::new(*dtype, shape.clone(), bytes).unwrap();
             (name.as_str(), view)

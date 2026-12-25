@@ -6,18 +6,20 @@
 
 mod dory2;
 mod muse_glimmer;
+mod nemochonk;
 mod nemotron_h;
 mod qwen;
 
 pub use dory2::Dory2;
 pub use muse_glimmer::MuseGlimmer;
+pub use nemochonk::NemoChonk;
 pub use nemotron_h::NemotronH;
 pub use qwen::Qwen;
 
 use crate::{LogicalTensorSpec, ModelRecipe, RecipeError};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// What a tensor of a published checkpoint is for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,6 +61,12 @@ pub trait ModelArchitecture: Sync {
     /// Values of `model_type` in published configurations.
     fn model_types(&self) -> &'static [&'static str];
 
+    /// Whether a published configuration belongs to this family.
+    fn recognizes(&self, config: &Value) -> bool {
+        let name = config.get("model_type").and_then(Value::as_str);
+        name.is_some_and(|name| self.model_types().contains(&name))
+    }
+
     /// The recipe of a checkpoint with this configuration.
     fn recipe(&self, config: &Value) -> Result<ModelRecipe, RecipeError>;
 
@@ -81,7 +89,8 @@ pub trait ModelArchitecture: Sync {
 }
 
 /// All known families.
-pub const FAMILIES: &[&dyn ModelArchitecture] = &[&Qwen, &MuseGlimmer, &NemotronH, &Dory2];
+pub const FAMILIES: &[&dyn ModelArchitecture] =
+    &[&Qwen, &MuseGlimmer, &NemotronH, &Dory2, &NemoChonk];
 
 /// The family of a recipe. Unknown names stand for standard decoders.
 pub fn of(model: &ModelRecipe) -> &'static dyn ModelArchitecture {
@@ -92,14 +101,21 @@ pub fn of(model: &ModelRecipe) -> &'static dyn ModelArchitecture {
 
 /// The family of a published configuration.
 pub fn detect(config: &Value) -> Option<&'static dyn ModelArchitecture> {
-    let name = config.get("model_type")?.as_str()?;
-    let known = FAMILIES.iter().find(|f| f.model_types().contains(&name));
-    known.copied()
+    FAMILIES.iter().find(|f| f.recognizes(config)).copied()
 }
 
-/// Read the recipe of the checkpoint in `dir` from its `config.json`.
+/// The published configuration in `dir`: a `config.json`, or a `params.json` in Mistral's format.
+pub fn config_file(dir: &Path) -> Option<PathBuf> {
+    let names = ["config.json", "params.json"];
+    names
+        .map(|name| dir.join(name))
+        .into_iter()
+        .find(|p| p.is_file())
+}
+
+/// Read the recipe of the checkpoint in `dir` from its configuration.
 pub fn recipe_of(dir: &Path) -> Result<ModelRecipe, RecipeError> {
-    let path = dir.join("config.json");
+    let path = config_file(dir).unwrap_or_else(|| dir.join("config.json"));
     let text = std::fs::read_to_string(&path).map_err(|source| RecipeError::Io {
         path: path.clone(),
         source,

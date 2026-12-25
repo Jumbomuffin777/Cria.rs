@@ -95,7 +95,7 @@ enum Commands {
     Pack {
         #[arg(long)]
         input: PathBuf,
-        /// Model recipe. By default it follows from the `config.json` in `--input`.
+        /// Model recipe. By default it follows from the configuration in `--input`.
         #[arg(long)]
         model: Option<PathBuf>,
         /// Quantization recipe. By default all weights keep the format they were published in.
@@ -412,7 +412,7 @@ fn main() -> Result<()> {
                 Some(path) => ModelRecipe::from_file(&path)
                     .with_context(|| format!("failed to load model recipe {}", path.display()))?,
                 None => cria_recipes::arch::recipe_of(&input)
-                    .context("without --model, the input needs a config.json")?,
+                    .context("without --model, the input needs a config.json or params.json")?,
             };
             let quant_recipe = match quant {
                 Some(path) => QuantRecipe::from_file(&path)

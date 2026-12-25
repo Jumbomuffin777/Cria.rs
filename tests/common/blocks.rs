@@ -8,14 +8,16 @@ pub mod checkpoint;
 pub mod dory2;
 #[path = "muse_glimmer.rs"]
 pub mod muse_glimmer;
+#[path = "nemochonk.rs"]
+pub mod nemochonk;
 #[path = "nemotron_h.rs"]
 pub mod nemotron_h;
 
 use cria_ocp::{OcpBundle, PackOptions, open_source_of, pack_bundle};
 use cria_recipes::QuantRecipe;
 use cria_runtime::{
-    Executor, Limits, NgramLookupDrafter, Output, Outputs, PAGE_TOKENS, PageId, Segment,
-    SlotConfig, SlotManager,
+    DraftSegment, Executor, Limits, MtpDrafter, NgramLookupDrafter, Output, Outputs, PAGE_TOKENS,
+    PageId, Prediction, Segment, SlotConfig, SlotManager, Wanted,
 };
 use safetensors::SafeTensors;
 use std::path::{Path, PathBuf};
@@ -29,6 +31,8 @@ pub struct Family {
     pub layers: usize,
     /// Recipes to pack it with. Without one, the published files are used as they are.
     pub quants: &'static [Option<&'static str>],
+    /// Whether it has layers that guess tokens.
+    pub draft: bool,
 }
 
 pub const FAMILIES: &[Family] = &[
@@ -38,6 +42,7 @@ pub const FAMILIES: &[Family] = &[
         vocab: muse_glimmer::VOCAB,
         layers: muse_glimmer::LAYERS,
         quants: &[None],
+        draft: false,
     },
     Family {
         name: "nemotron_h",
@@ -49,6 +54,7 @@ pub const FAMILIES: &[Family] = &[
             Some("nvfp4-moe-mxfp8-attn"),
             Some("mxfp4-moe-mxfp8-attn"),
         ],
+        draft: false,
     },
     Family {
         name: "dory2",
@@ -56,7 +62,26 @@ pub const FAMILIES: &[Family] = &[
         vocab: dory2::VOCAB,
         layers: dory2::LAYERS.len(),
         quants: &[None, Some("nvfp4-moe-mxfp8-attn")],
+        draft: false,
     },
+    Family {
+        name: "nemochonk",
+        write: nemochonk::write,
+        vocab: nemochonk::VOCAB,
+        layers: nemochonk::PATTERN.len(),
+        // Its FP8 weights are published as full values with scales.
+        quants: &[Some("native")],
+        draft: true,
+    },
+];
+
+/// Checkpoints that `tools/tiny_reference.py` writes, and the recipe to pack them with if they need one.
+pub const REFERENCES: &[(&str, Option<&str>)] = &[
+    ("muse_glimmer", None),
+    ("nemotron_h", None),
+    ("dory2", None),
+    ("nemochonk", Some("native")),
+    ("nemochonk_flash", None),
 ];
 
 /// Write the checkpoint of `family` into `dir` and open it, packed with a recipe if one is given.
@@ -64,17 +89,23 @@ pub fn open(dir: &Path, family: &Family, quant: Option<&str>) -> Arc<OcpBundle> 
     let published = dir.join(family.name);
     std::fs::create_dir_all(&published).unwrap();
     (family.write)(&published);
+    Arc::new(load(&published, dir, quant))
+}
+
+/// Open a published checkpoint, or pack it into a folder of `dir` first.
+fn load(published: &Path, dir: &Path, quant: Option<&str>) -> OcpBundle {
     let Some(quant) = quant else {
-        return Arc::new(OcpBundle::open(published).unwrap());
+        return OcpBundle::open(published).unwrap();
     };
     let recipes = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../recipes/quants");
     let quant_recipe = QuantRecipe::from_file(recipes.join(format!("{quant}.toml"))).unwrap();
-    let model = cria_recipes::arch::recipe_of(&published).unwrap();
-    let source = open_source_of(&published, &model).unwrap();
-    let packed = dir.join(format!("{}-{quant}", family.name));
+    let model = cria_recipes::arch::recipe_of(published).unwrap();
+    let source = open_source_of(published, &model).unwrap();
+    let name = published.file_name().unwrap().to_string_lossy();
+    let packed = dir.join(format!("{name}-{quant}"));
     let options = PackOptions::default();
     pack_bundle(source.as_ref(), &model, &quant_recipe, &packed, options).unwrap();
-    Arc::new(OcpBundle::open(packed).unwrap())
+    OcpBundle::open(packed).unwrap()
 }
 
 /// Prompts with a common start.
@@ -83,11 +114,34 @@ pub fn prompts(vocab: usize) -> Vec<Vec<u32>> {
     (0..4).map(|i| [&start[..], &[i, i + 5]].concat()).collect()
 }
 
+/// Who guesses tokens.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Guesses {
+    Off,
+    Ngram,
+    Mtp,
+}
+
+/// Everybody who can guess for a family.
+pub fn guessers(family: &Family) -> &'static [Guesses] {
+    if family.draft {
+        &[Guesses::Off, Guesses::Ngram, Guesses::Mtp]
+    } else {
+        &[Guesses::Off, Guesses::Ngram]
+    }
+}
+
 /// Greedy answers to [`prompts`] from the scheduler, and how much of the prompts was reused.
-pub fn answers(engine: Box<dyn Executor>, vocab: usize, draft: bool) -> (Vec<Vec<u32>>, usize) {
+pub fn answers(
+    engine: Box<dyn Executor>,
+    vocab: usize,
+    guesses: Guesses,
+) -> (Vec<Vec<u32>>, usize) {
     let mut slots = SlotManager::new(engine, SlotConfig::default());
-    if draft {
-        slots = slots.with_drafter(Box::new(NgramLookupDrafter::default()));
+    match guesses {
+        Guesses::Off => {}
+        Guesses::Ngram => slots = slots.with_drafter(Box::new(NgramLookupDrafter::default())),
+        Guesses::Mtp => slots = slots.with_drafter(Box::new(MtpDrafter::default())),
     }
     for prompt in prompts(vocab) {
         slots.submit_prompt(prompt, 12, vec![]).unwrap();
@@ -111,8 +165,9 @@ pub struct Reference {
 }
 
 impl Reference {
-    pub fn open(&self, folder: &Path) -> Arc<OcpBundle> {
-        let mut bundle = OcpBundle::open(folder).unwrap();
+    /// Open the checkpoint in `folder` for this run. `dir` has room for a packed copy.
+    pub fn open(&self, folder: &Path, dir: &Path, quant: Option<&str>) -> Arc<OcpBundle> {
+        let mut bundle = load(folder, dir, quant);
         let decoder = bundle.manifest.model_recipe.decoder.as_mut().unwrap();
         decoder.set_loop(self.passes, self.share_keys).unwrap();
         Arc::new(bundle)
@@ -132,8 +187,15 @@ impl Reference {
     }
 }
 
-/// Tokens and logits that `tools/tiny_reference.py` wrote into `folder`.
-pub fn reference(folder: &Path) -> (Vec<u32>, Vec<Reference>) {
+/// Everything that `tools/tiny_reference.py` wrote down about a checkpoint.
+pub struct Official {
+    pub tokens: Vec<u32>,
+    pub runs: Vec<Reference>,
+    /// Logits of the draft layers after each token and the one that follows, and then after one more.
+    pub drafts: Vec<Vec<Vec<f32>>>,
+}
+
+pub fn reference(folder: &Path) -> Official {
     let bytes = std::fs::read(folder.join("reference.st")).unwrap();
     let file = SafeTensors::deserialize(&bytes).unwrap();
     let words = |name: &str| {
@@ -142,6 +204,15 @@ pub fn reference(folder: &Path) -> (Vec<u32>, Vec<Reference>) {
         words.map(|b| u32::from_le_bytes(*b)).collect::<Vec<_>>()
     };
     let vocab = file.tensor("logits").unwrap().shape()[1];
+    let rows = |name: &str| -> Vec<Vec<f32>> {
+        let values: Vec<f32> = words(name).into_iter().map(f32::from_bits).collect();
+        values.chunks(vocab).map(<[f32]>::to_vec).collect()
+    };
+    let drafts = ["draft.1", "draft.2"].into_iter();
+    let drafts = drafts
+        .filter(|name| file.tensor(name).is_ok())
+        .map(rows)
+        .collect();
     let mut runs = Vec::new();
     for name in file.names() {
         let (passes, share_keys) = match name.strip_prefix("logits") {
@@ -150,14 +221,17 @@ pub fn reference(folder: &Path) -> (Vec<u32>, Vec<Reference>) {
             Some(".shared") => (None, true),
             Some(passes) => (Some(passes[1..].parse().unwrap()), false),
         };
-        let logits: Vec<f32> = words(name).into_iter().map(f32::from_bits).collect();
         runs.push(Reference {
             passes,
             share_keys,
-            logits: logits.chunks(vocab).map(<[f32]>::to_vec).collect(),
+            logits: rows(name),
         });
     }
-    (words("tokens"), runs)
+    Official {
+        tokens: words("tokens"),
+        runs,
+        drafts,
+    }
 }
 
 /// Room for `slots` sequences of `context` tokens.
@@ -223,6 +297,43 @@ pub fn logits(
         all.extend(outputs.into_iter().map(values));
     }
     all
+}
+
+/// Logits of the draft layers after each token and the one that follows, and then after `depth - 1`
+/// more. Every pass continues the states of the one before.
+pub fn draft_logits(engine: &mut dyn Executor, tokens: &[u32], depth: usize) -> Vec<Vec<Vec<f32>>> {
+    map(engine, 0);
+    let mut all = vec![Vec::new(); depth];
+    for pos in 0..tokens.len() - depth {
+        let mut step = segment(0, tokens, pos, 1);
+        step.outputs = Outputs::None;
+        engine.step(&[step]).unwrap();
+        for (i, rows) in all.iter_mut().enumerate() {
+            rows.push(guess(engine, 0, tokens, pos + i, 1));
+        }
+    }
+    all
+}
+
+/// Continue the `n` rows of the last step or pass, which start at `pos`, and return the last logits.
+pub fn guess(
+    engine: &mut dyn Executor,
+    slot: usize,
+    tokens: &[u32],
+    pos: usize,
+    n: usize,
+) -> Vec<f32> {
+    let segment = DraftSegment {
+        slot,
+        source: 0,
+        pos,
+        tokens: &tokens[pos + 1..][..n],
+        wanted: Wanted::Logits,
+    };
+    match engine.draft_pass(&[segment]).unwrap().pop() {
+        Some(Prediction::Logits(logits)) => logits,
+        other => panic!("asked for logits, got {other:?}"),
+    }
 }
 
 /// Largest difference between two sets of rows, relative to the largest value.

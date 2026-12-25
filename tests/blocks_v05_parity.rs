@@ -6,7 +6,8 @@
 mod common;
 
 use common::{
-    FAMILIES, answers, distance, limits, logits, map, reference, segment, tokens, values,
+    FAMILIES, Guesses, REFERENCES, answers, distance, draft_logits, guess, guessers, limits,
+    logits, map, reference, segment, tokens, values,
 };
 use cria_kernels::batch::attention::PageFormat;
 use cria_planner::{BatchShape, KvFormat, batch_memory};
@@ -31,7 +32,7 @@ fn clients() -> Vec<(&'static str, Client)> {
     ]
 }
 
-fn config(slots: usize, context: usize, format: PageFormat, capture: bool) -> BatchConfig {
+fn config(model: &ModelRecipe, slots: usize, context: usize, capture: bool) -> BatchConfig {
     let l = limits(slots, context);
     BatchConfig {
         slots,
@@ -39,12 +40,16 @@ fn config(slots: usize, context: usize, format: PageFormat, capture: bool) -> Ba
         outputs: l.outputs,
         context,
         pages: l.pages,
-        format,
+        format: PageFormat::F32,
         drafts: l.drafts,
-        draft_layer: false,
+        draft_layer: has_draft_layers(model),
         snapshots: l.snapshots,
         capture,
     }
+}
+
+fn has_draft_layers(model: &ModelRecipe) -> bool {
+    model.decoder.as_ref().unwrap().draft.is_some()
 }
 
 /// Device memory that the planner expects for the engine of [`config`].
@@ -58,7 +63,7 @@ fn planned(model: &ModelRecipe, slots: usize, context: usize) -> u64 {
         kv_tokens: slots * context,
         kv_format: KvFormat::F32,
         drafts: l.drafts,
-        draft_layer: false,
+        draft_layer: has_draft_layers(model),
         snapshots: l.snapshots,
     };
     batch_memory(model, &shape).total()
@@ -82,7 +87,7 @@ fn device_matches_the_host() {
             for (name, client) in clients() {
                 let name = format!("{} as {quant:?} on {name}", family.name);
                 let open = |capture| {
-                    let config = config(2, 64, PageFormat::F32, capture);
+                    let config = config(&bundle.manifest.model_recipe, 2, 64, capture);
                     BlockEngine::new(bundle.clone(), client.clone(), config).unwrap()
                 };
                 // Layer by layer, so that a mistake shows where it is made
@@ -136,7 +141,8 @@ fn device_matches_the_host() {
 fn shared_keys_match_the_host() {
     let temp = tempfile::tempdir().unwrap();
     for family in FAMILIES {
-        let mut bundle = Arc::into_inner(common::open(temp.path(), family, None)).unwrap();
+        let mut bundle =
+            Arc::into_inner(common::open(temp.path(), family, family.quants[0])).unwrap();
         let decoder = bundle.manifest.model_recipe.decoder.as_mut().unwrap();
         if decoder.loops.is_none() {
             continue;
@@ -147,7 +153,7 @@ fn shared_keys_match_the_host() {
         let mut host = HostBlocks::new(bundle.clone(), limits(1, 64)).unwrap();
         let exact = logits(&mut host, 0, &tokens, 1);
         for (name, client) in clients() {
-            let config = config(1, 64, PageFormat::F32, true);
+            let config = config(&bundle.manifest.model_recipe, 1, 64, true);
             let mut engine = BlockEngine::new(bundle.clone(), client, config).unwrap();
             let planned = planned(engine.model(), 1, 64);
             assert_eq!(engine.device_bytes() as u64, planned, "{name}");
@@ -162,17 +168,44 @@ fn shared_keys_match_the_host() {
 fn answers_match_the_host() {
     let temp = tempfile::tempdir().unwrap();
     for family in FAMILIES {
-        let bundle = common::open(temp.path(), family, None);
+        let bundle = common::open(temp.path(), family, family.quants[0]);
         let host = HostBlocks::new(bundle.clone(), limits(2, 64)).unwrap();
-        let (expected, _) = answers(Box::new(host), family.vocab, false);
+        let (expected, _) = answers(Box::new(host), family.vocab, Guesses::Off);
         for (name, client) in clients() {
-            for draft in [false, true] {
-                let config = config(2, 64, PageFormat::F32, true);
+            for &guesses in guessers(family) {
+                let config = config(&bundle.manifest.model_recipe, 2, 64, true);
                 let engine = BlockEngine::new(bundle.clone(), client.clone(), config).unwrap();
-                let (own, reused) = answers(Box::new(engine), family.vocab, draft);
-                let what = format!("{} on {name}, drafts: {draft}", family.name);
+                let (own, reused) = answers(Box::new(engine), family.vocab, guesses);
+                let what = format!("{} on {name}, guesses: {guesses:?}", family.name);
                 assert_eq!(own, expected, "{what}");
                 assert!(reused >= 32, "{what}: {reused}");
+            }
+        }
+    }
+}
+
+/// Draft layers give the same guesses on the device and on the host, for any size of a pass.
+#[test]
+fn draft_layers_match_the_host() {
+    let temp = tempfile::tempdir().unwrap();
+    for family in FAMILIES.iter().filter(|f| f.draft) {
+        let bundle = common::open(temp.path(), family, family.quants[0]);
+        let tokens = tokens(41, family.vocab);
+        let mut host = HostBlocks::new(bundle.clone(), limits(2, 64)).unwrap();
+        let exact = draft_logits(&mut host, &tokens, 2);
+        for (name, client) in clients() {
+            let config = config(&bundle.manifest.model_recipe, 2, 64, true);
+            let mut engine = BlockEngine::new(bundle.clone(), client, config).unwrap();
+            let single = draft_logits(&mut engine, &tokens, 2);
+            for (own, exact) in single.iter().zip(&exact) {
+                let worst = distance(own, exact);
+                assert!(worst < 2e-5, "{} on {name}: {worst}", family.name);
+            }
+            map(&mut engine, 1);
+            for pos in (0..32).step_by(16) {
+                engine.step(&[segment(1, &tokens, pos, 16)]).unwrap();
+                let next = guess(&mut engine, 1, &tokens, pos, 16);
+                assert_eq!(next, single[0][pos + 15], "{} on {name}", family.name);
             }
         }
     }
@@ -183,22 +216,31 @@ fn answers_match_the_host() {
 #[ignore = "needs the folder that tools/tiny_reference.py writes, in CRIA_TINY"]
 fn official_code_agrees() {
     let root = std::env::var("CRIA_TINY").unwrap();
-    for family in FAMILIES {
-        let folder = std::path::Path::new(&root).join(family.name);
-        let (tokens, runs) = reference(&folder);
-        for (run, (name, client)) in runs
-            .iter()
-            .flat_map(|r| clients().into_iter().map(move |c| (r, c)))
-        {
-            let name = format!("{}{} on {name}", family.name, run.setting());
-            let config = config(1, tokens.len(), PageFormat::F32, true);
-            let mut engine = BlockEngine::new(run.open(&folder), client, config).unwrap();
-            let own = logits(&mut engine, 0, &tokens, run.chunk());
-            let worst = distance(&own, &run.logits);
-            println!("{name}: largest relative difference {worst:.1e}");
-            let mut pairs = own.iter().zip(&run.logits);
-            assert!(pairs.all(|(a, b)| top1_argmax(a) == top1_argmax(b)));
-            assert!(worst < 3e-5, "{name}: {worst}");
+    let temp = tempfile::tempdir().unwrap();
+    let compare = |name: String, own: &[Vec<f32>], expected: &[Vec<f32>]| {
+        let worst = distance(own, expected);
+        println!("{name}: largest relative difference {worst:.1e}");
+        let mut pairs = own.iter().zip(expected);
+        assert!(pairs.all(|(a, b)| top1_argmax(a) == top1_argmax(b)));
+        assert!(worst < 3e-5, "{name}: {worst}");
+    };
+    for &(name, quant) in REFERENCES {
+        let folder = std::path::Path::new(&root).join(name);
+        let official = reference(&folder);
+        let tokens = official.tokens;
+        for run in official.runs {
+            let bundle = run.open(&folder, temp.path(), quant);
+            for (backend, client) in clients() {
+                let name = format!("{name}{} on {backend}", run.setting());
+                let config = config(&bundle.manifest.model_recipe, 1, tokens.len(), true);
+                let mut engine = BlockEngine::new(bundle.clone(), client, config).unwrap();
+                let own = logits(&mut engine, 0, &tokens, run.chunk());
+                compare(name.clone(), &own, &run.logits);
+                let guesses = draft_logits(&mut engine, &tokens, official.drafts.len());
+                for (i, (own, expected)) in guesses.iter().zip(&official.drafts).enumerate() {
+                    compare(format!("{name} with draft {}", i + 1), own, expected);
+                }
+            }
         }
     }
 }
