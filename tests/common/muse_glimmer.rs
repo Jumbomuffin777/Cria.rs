@@ -64,7 +64,7 @@ pub fn write(dir: &Path) {
         ] {
             let name = format!("{text}.layers.{l}.mlp.{name}_proj");
             c.nvfp4(&name, shape, 0.022, &[]);
-            c.f32(format!("{name}.input_scale"), &[], 0.01);
+            c.f32(format!("{name}.input_scale"), &[], 0.0, 0.01);
         }
         for name in [
             "input_layernorm",

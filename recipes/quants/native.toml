@@ -16,3 +16,14 @@ match = ["*.mlp.experts.*"]
 format = "bf16"
 tier_hint = "adaptive_hot"
 pack_layout = "expert_grouped"
+
+# A table of integers, which BF16 cannot hold
+[[rules]]
+match = ["*.lookup.tokens"]
+format = "fp32"
+
+# Only the rows of the last tokens are read.
+[[rules]]
+match = ["*.lookup.embed.weight"]
+format = "bf16"
+tier_hint = "ram_or_nvme"

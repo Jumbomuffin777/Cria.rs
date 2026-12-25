@@ -50,8 +50,8 @@ class Checkpoint:
         self.tensors[name] = value
         self.values[name] = value.float()
 
-    def f32(self, name, shape, spread):
-        value = (torch.rand(shape, generator=self.random) * 2 - 1) * spread
+    def f32(self, name, shape, spread, center=0.0):
+        value = center + (torch.rand(shape, generator=self.random) * 2 - 1) * spread
         self.tensors[name] = self.values[name] = value
 
     def load_into(self, model, unused=()):
@@ -62,14 +62,19 @@ class Checkpoint:
         return model.float().eval()
 
 
-def write(folder, config, checkpoint, tokens, logits, config_name="config.json", **others):
+def save(folder, config, checkpoint, config_name="config.json"):
     folder.mkdir(parents=True, exist_ok=True)
     (folder / config_name).write_text(json.dumps(config, indent=1), encoding="utf-8")
     tensors = {n: t.contiguous() for n, t in checkpoint.tensors.items()}
-    save_file(tensors, folder / "model.safetensors")
+    save_file(tensors, folder / "model.safetensors", metadata={"format": "pt"})
+
+
+def write(folder, config, checkpoint, tokens, logits, config_name="config.json", **others):
+    save(folder, config, checkpoint, config_name)
     reference = {"tokens": tokens.to(torch.int32)}
     for name, value in {"logits": logits, **others}.items():
         reference[name] = value.float().contiguous()
     # Another extension, because every `.safetensors` file belongs to the checkpoint
     save_file(reference, folder / "reference.st")
-    print(f"{folder.name}: {len(tensors)} tensors, {len(tokens)} tokens, logits up to {logits.abs().max():.2f}")
+    count, largest = len(checkpoint.tensors), logits.abs().max()
+    print(f"{folder.name}: {count} tensors, {len(tokens)} tokens, logits up to {largest:.2f}")

@@ -30,7 +30,7 @@ layers = [
     ["delta_product"], ["experts"], ["delta_product"], ["attention"], ["experts"],
     ["delta_product"], ["experts"], ["delta_product"], ["mlp"], ["delta_product"], ["mlp"],
 ]
-streams = { count = 3, max_forget = 0.1 }
+streams = { count = 3, mixing = { type = "fixed", max_forget = 0.1 } }
 
 [decoder.output]
 norm = { eps = 1e-5 }
@@ -79,6 +79,7 @@ activation = "squared_relu"
 limit = 16.0
 router = { bias = true, normalize = true, scale = 3.16 }
 shared = 4096
+shared_limit = 16.0
 latent = { channels = 768, eps = 1e-5 }
 early = true
 
@@ -100,5 +101,6 @@ activation = "squared_relu"
 limit = 16.0
 router = { bias = true, normalize = true, scale = 3.16 }
 shared = 4096
+shared_limit = 16.0
 latent = { channels = 768, eps = 1e-5 }
 early = true

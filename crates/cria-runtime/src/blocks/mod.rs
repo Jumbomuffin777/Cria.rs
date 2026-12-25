@@ -7,6 +7,8 @@
 mod device;
 mod host;
 mod linear;
+mod lookup;
+mod numpy;
 
 pub use device::BlockEngine;
 pub use host::HostBlocks;
@@ -15,7 +17,9 @@ use crate::RuntimeError;
 use crate::math::{sigmoid, silu, softplus};
 use crate::qwen4::linear;
 use cria_ocp::OcpBundle;
-use cria_recipes::{Decoder, DeltaProduct, Loops, ModelRecipe, Norm, Output, StepOrder, Streams};
+use cria_recipes::{
+    Decoder, DeltaProduct, Loops, Mixing, ModelRecipe, Norm, Output, StepOrder, Streams,
+};
 
 fn decoder(model: &ModelRecipe) -> Result<&Decoder, RuntimeError> {
     let decoder = model.decoder.as_ref();
@@ -68,8 +72,50 @@ fn embedding(bundle: &OcpBundle, d: &Decoder, token: u32) -> Result<Vec<f32>, Ru
     Ok(x)
 }
 
-/// How a block mixes several residual streams: a factor for each of them.
-struct Mix {
+/// How a block mixes several residual streams.
+enum Mix {
+    Fixed(FixedMix),
+    Hyper(HyperMix),
+}
+
+impl Mix {
+    /// Read the weights of the block with this prefix.
+    fn load(bundle: &OcpBundle, prefix: &str, s: &Streams) -> Result<Self, RuntimeError> {
+        let logits = |name: &str| bundle.dequantize(&format!("{prefix}.{name}"));
+        Ok(match s.mixing {
+            Mixing::Fixed { max_forget } => {
+                let keep = |x: f32| 1.0 - max_forget as f32 * sigmoid(-x);
+                let write = logits("write_mix")?;
+                Self::Fixed(FixedMix {
+                    read: read_weights(bundle, &format!("{prefix}.read_mix"))?,
+                    write: write.into_iter().map(|x| 2.0 * sigmoid(x)).collect(),
+                    keep: logits("keep_mix")?.into_iter().map(keep).collect(),
+                })
+            }
+            Mixing::Hyper { .. } => Self::Hyper(HyperMix::load(bundle, prefix, s)?),
+        })
+    }
+
+    /// Read how the end of the model weights the streams.
+    fn load_end(bundle: &OcpBundle, s: &Streams) -> Result<Self, RuntimeError> {
+        Ok(match s.mixing {
+            Mixing::Fixed { .. } => Self::Fixed(FixedMix {
+                read: read_weights(bundle, "model.read_mix")?,
+                write: Vec::new(),
+                keep: Vec::new(),
+            }),
+            Mixing::Hyper { .. } => Self::Hyper(HyperMix::load(bundle, "model", s)?),
+        })
+    }
+}
+
+/// Weights of a sum of streams that are the same for every token.
+fn read_weights(bundle: &OcpBundle, name: &str) -> Result<Vec<f32>, RuntimeError> {
+    Ok(bundle.dequantize(name)?.into_iter().map(sigmoid).collect())
+}
+
+/// A factor for each stream, whatever the token.
+struct FixedMix {
     /// Weights of the sum that the block reads.
     read: Vec<f32>,
     /// Weights with which its output is added.
@@ -78,23 +124,38 @@ struct Mix {
     keep: Vec<f32>,
 }
 
-impl Mix {
-    fn load(bundle: &OcpBundle, prefix: &str, s: &Streams) -> Result<Self, RuntimeError> {
-        let logits = |name: &str| bundle.dequantize(&format!("{prefix}.{name}"));
-        let keep = |x: f32| 1.0 - s.max_forget as f32 * sigmoid(-x);
-        Ok(Self {
-            read: Self::weights(bundle, &format!("{prefix}.read_mix"))?,
-            write: logits("write_mix")?
-                .into_iter()
-                .map(|x| 2.0 * sigmoid(x))
-                .collect(),
-            keep: logits("keep_mix")?.into_iter().map(keep).collect(),
-        })
-    }
+/// Weights that a matrix makes from the streams of a token. The end of the model has none for writing.
+struct HyperMix {
+    /// One row for every stream to read, and then one for every stream to write.
+    matrix: Vec<f32>,
+    /// Factors of the products for reading and for writing, and what is added to each product then.
+    scale: Vec<f32>,
+    bias: Vec<f32>,
+    /// Largest weights for reading and for writing, and what is added to all of them.
+    most: [f32; 2],
+    least: f32,
+    eps: f32,
+}
 
-    /// Weights of a sum of streams that is only read.
-    fn weights(bundle: &OcpBundle, name: &str) -> Result<Vec<f32>, RuntimeError> {
-        Ok(bundle.dequantize(name)?.into_iter().map(sigmoid).collect())
+impl HyperMix {
+    fn load(bundle: &OcpBundle, prefix: &str, s: &Streams) -> Result<Self, RuntimeError> {
+        let Mixing::Hyper {
+            magnitude,
+            least,
+            eps,
+        } = s.mixing
+        else {
+            unreachable!("the caller matched the kind");
+        };
+        let read = |part: &str| bundle.dequantize(&format!("{prefix}.hyper_connection.{part}"));
+        Ok(Self {
+            matrix: read("weight")?,
+            scale: read("scale")?,
+            bias: read("bias")?,
+            most: [1.0, magnitude as f32],
+            least: least as f32,
+            eps: eps as f32,
+        })
     }
 }
 

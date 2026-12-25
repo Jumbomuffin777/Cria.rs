@@ -5,7 +5,7 @@
 
 use super::{ModelArchitecture, ScalePart, Source, invalid, layer_of, read, require};
 use crate::{
-    Activation, Attention, Block, Decoder, DeltaProduct, Draft, Index, Latent, Mlp,
+    Activation, Attention, Block, Decoder, DeltaProduct, Draft, Index, Latent, Mixing, Mlp,
     ModelDimensions, ModelMeta, ModelRecipe, Moe, Norm, Op, Output, RecipeError, Router, StepOrder,
     Streams,
 };
@@ -265,9 +265,10 @@ impl ModelArchitecture for NemoChonk {
                     scale: m.routed_scale,
                 },
                 shared: Some(m.expert_hidden_dim * m.num_shared_experts),
+                shared_limit: limit,
                 latent: Some(Latent {
                     channels: m.expert_latent_dim,
-                    eps: p.norm_eps,
+                    eps: Some(p.norm_eps),
                 }),
                 early,
             })
@@ -335,7 +336,9 @@ impl ModelArchitecture for NemoChonk {
             input_norm: None,
             streams: Some(Streams {
                 count: r.wide_residual.num_residuals,
-                max_forget: r.wide_residual.retention.max_forget,
+                mixing: Mixing::Fixed {
+                    max_forget: r.wide_residual.retention.max_forget,
+                },
             }),
             loops: None,
             output: Output {

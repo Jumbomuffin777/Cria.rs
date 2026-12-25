@@ -189,6 +189,10 @@ mod tests {
                 include_str!("../../cria-ocp/tests/headers/nemochonk-flash-422b-a24b.json"),
                 "nemochonk-flash-422b-a24b.toml",
             ),
+            (
+                include_str!("../../cria-ocp/tests/headers/hy4.1-flash.json"),
+                "hy4.1-flash.toml",
+            ),
         ] {
             let config: serde_json::Value = serde_json::from_str(config).unwrap();
             let read = arch::detect(&config).unwrap().recipe(&config).unwrap();

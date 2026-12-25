@@ -27,6 +27,10 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/reference"
           "$RUNNER_TEMP/reference/bin/pip" install -q -r tools/requirements-reference.txt
           "$RUNNER_TEMP/reference/bin/python" tools/tiny_reference.py "$RUNNER_TEMP/tiny"
+      # The code of these models is not in a release yet.
+      - run: |
+          "$RUNNER_TEMP/reference/bin/pip" install -q -r tools/requirements-hy4.txt
+          "$RUNNER_TEMP/reference/bin/python" tools/tiny_reference.py "$RUNNER_TEMP/tiny" hy_v4_flash
       - run: cargo test -p cria-runtime --test blocks --locked -- --include-ignored --nocapture
         env:
           CRIA_TINY: ${{ runner.temp }}/tiny

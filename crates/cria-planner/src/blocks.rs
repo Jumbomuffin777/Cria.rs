@@ -50,7 +50,11 @@ pub(crate) fn state_bytes(
                 m.inner() * m.state + windows(m.heads, m.kernel, channels, 1)
             }
             // Attention keeps everything in pages.
-            Op::Attention(_) | Op::Mlp(_) | Op::Moe(_) => 0,
+            Op::Attention(_)
+            | Op::LatentAttention(_)
+            | Op::Lookup(_)
+            | Op::Mlp(_)
+            | Op::Moe(_) => 0,
         };
         // Every pass of a loop has a state of its own.
         values * passes
@@ -70,7 +74,7 @@ fn page_bytes(model: &ModelRecipe, d: &Decoder, shape: &BatchShape) -> u64 {
             let key = |i: Index| if i.rounded { i.dim + 4 } else { 4 * i.dim };
             caches * KV_PAGE * (own + index(a, shape.context).map_or(0, key))
         }
-        Op::DeltaProduct(_) | Op::Mamba2(_) | Op::Mlp(_) | Op::Moe(_) => 0,
+        _ => 0,
     });
     page.sum::<usize>() as u64 * shape.kv_tokens.div_ceil(KV_PAGE) as u64
 }
@@ -109,6 +113,7 @@ fn buffer_bytes(model: &ModelRecipe, d: &Decoder, shape: &BatchShape) -> u64 {
                 query = query.max(p.values());
                 mixed = mixed.max(p.values());
             }
+            Op::LatentAttention(_) | Op::Lookup(_) => {}
             Op::Mamba2(m) => {
                 proj = proj.max(m.inputs());
                 query = query.max(m.inner());

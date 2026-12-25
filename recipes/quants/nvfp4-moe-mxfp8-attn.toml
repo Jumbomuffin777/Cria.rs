@@ -14,6 +14,32 @@ pack_layout = "row_major"
 match = ["*.mlp.gate.bias"]
 format = "fp32"
 
+# Small, published in full precision, and part of every token's path
+[[rules]]
+match = [
+    "model.hyper_connection.*",
+    "*.self_attn.hyper_connection.*",
+    "*.mlp.hyper_connection.*",
+    "*.self_attn.sink",
+    "*.self_attn.index.pool.*",
+    "*.lookup.tokens",
+]
+format = "fp32"
+
+# The model rounds each of these embeddings with a scale of its own. No format here has that, and
+# rounding them twice would lose more.
+[[rules]]
+match = ["*.lookup.embed.weight"]
+format = "bf16"
+tier_hint = "ram_or_nvme"
+
+# Read from the host's embeddings
+[[rules]]
+match = ["*.lookup.*"]
+format = "bf16"
+tier_hint = "vram"
+pack_layout = "row_major"
+
 [[rules]]
 match = [
     "*norm*",

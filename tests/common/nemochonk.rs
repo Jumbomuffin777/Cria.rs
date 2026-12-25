@@ -114,7 +114,7 @@ fn experts(c: &mut Checkpoint, layer: &str) {
     let name = |n: &str| format!("{layer}.{n}");
     // The choice of experts needs clear margins, or rounding would decide it.
     c.bf16(name("gate.weight"), &[EXPERTS, HIDDEN], 0.0, 0.6);
-    c.f32(name("router_biases"), &[EXPERTS], 0.05);
+    c.f32(name("router_biases"), &[EXPERTS], 0.0, 0.05);
     let part = |n: &str| name(&format!("routed_expert_{n}.weight"));
     c.bf16(part("down_proj"), &[32, HIDDEN], 0.0, 0.2);
     c.bf16(part("norm"), &[32], 1.0, 0.1);

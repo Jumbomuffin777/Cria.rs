@@ -154,6 +154,7 @@ impl ModelArchitecture for NemotronH {
                             scale: c.routed_scaling_factor,
                         },
                         shared: Some(c.moe_shared_expert_intermediate_size),
+                        shared_limit: None,
                         latent: None,
                         early: false,
                     };

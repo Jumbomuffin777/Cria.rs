@@ -94,7 +94,7 @@ pub fn write(dir: &Path) {
             _ => {
                 // The choice of experts needs clear margins, or rounding would decide it.
                 c.bf16(name("gate.weight"), &[EXPERTS, HIDDEN], 0.0, 0.6);
-                c.f32(name("gate.e_score_correction_bias"), &[EXPERTS], 0.05);
+                c.f32(name("gate.e_score_correction_bias"), &[EXPERTS], 0.0, 0.05);
                 c.bf16(
                     name("shared_experts.up_proj.weight"),
                     &[96, HIDDEN],

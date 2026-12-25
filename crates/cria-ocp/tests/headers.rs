@@ -118,7 +118,9 @@ fn dry_run(source: &SafetensorsSource, model: &ModelRecipe) {
     let saved: u64 = rounded.map(|t| t.data_len + 3 * t.scale_len).sum();
     assert_eq!(planes.sum::<u64>() + saved, report.total_input_bytes);
     for t in &manifest.tensors {
-        assert_eq!(Some(t.format), source.stored_format(&t.name), "{}", t.name);
+        // Tables of integers have no such format, and are read as floats.
+        let stored = source.stored_format(&t.name).unwrap_or(QuantFormat::Fp32);
+        assert_eq!(t.format, stored, "{}", t.name);
         let shard = &manifest.shards[t.shard as usize];
         assert!(t.scale_offset + t.scale_len <= shard.byte_len);
         assert!(t.data_offset + t.data_len <= t.scale_offset);
@@ -221,4 +223,29 @@ fn nemochonk_flash_422b_a24b() {
     dry_run(&source, &model);
     let name = "mtp_layers.0.routed_expert_up_proj.weight";
     notices_changes(&tensors, &model, name);
+}
+
+#[test]
+fn hy41_flash() {
+    let Published { tensors, model } = published("hy4.1-flash");
+    let source = SafetensorsSource::from_headers(tensors.clone(), &model).unwrap();
+    // The experts of a layer come as two tensors, and every one has three matrices.
+    let count = 1436 - 41 * 2 + 41 * 512 * 3;
+    assert_eq!(validate_text_tensors(&source, &model).unwrap(), count);
+    let skipped = source.skipped();
+    assert_eq!(skipped["vision encoder"], 441);
+    assert_eq!(skipped["separate drafter"], 91);
+    // The weights of the streams, the routers' biases, the sinks, and what makes keys of groups
+    let full = 3 * (2 * 42 + 1) + 41 + 42 + 4 * 12;
+    assert_eq!(kept(&source, QuantFormat::Fp32), full);
+    // Four tables map tokens to numbers.
+    assert_eq!(kept(&source, QuantFormat::Bf16), count - full - 4);
+    dry_run(&source, &model);
+    for name in [
+        "model.layers.2.self_attn.kv_b_proj.weight",
+        "model.layers.1.engram_layer.key_projs.3.weight",
+        "model.layers.41.self_attn.compressed_indexer.query_projection.weight",
+    ] {
+        notices_changes(&tensors, &model, name);
+    }
 }

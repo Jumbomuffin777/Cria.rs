@@ -6,7 +6,7 @@
 use super::linear::{Linear, load_stack};
 use super::{
     Mix, Passes, decoder, delta_convolution, embedding, ends, finish_logits, norm_factors,
-    normalize, rotation,
+    normalize, read_weights, rotation,
 };
 use crate::RuntimeError;
 use crate::executor::{DeviceMemory, Executor, Limits, Output, StepTimes};
@@ -124,8 +124,8 @@ struct DeviceMoe {
     choice: Choice,
     stacks: ExpertStacks,
     shared: Option<DeviceMlp>,
-    /// Matrices to and from the channels of the experts, and the norm of their sum.
-    latent: Option<([Linear; 2], NormWeights)>,
+    /// Matrices to and from the channels of the experts, and the norm of their sum if there is one.
+    latent: Option<([Linear; 2], Option<NormWeights>)>,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -364,7 +364,7 @@ impl BlockEngine {
         let reading = |name: String, norm: NormWeights| {
             let mix = d
                 .streams
-                .map(|_| Mix::weights(&bundle, &name))
+                .map(|_| read_weights(&bundle, &name))
                 .transpose()?;
             Ok::<_, RuntimeError>(NormWeights {
                 mix: mix.map(|mix| floats(&c, &mix)),
@@ -548,6 +548,11 @@ impl BlockEngine {
                         places: places(shape.matrices(), shape.windows(config.drafts)),
                     })
                 }
+                Op::LatentAttention(_) | Op::Lookup(_) => {
+                    return Err(RuntimeError::Model(format!(
+                        "{prefix} does not run on the device yet"
+                    )));
+                }
                 Op::Mamba2(m) => {
                     let shape = MambaShape {
                         heads: m.heads,
@@ -600,10 +605,11 @@ impl BlockEngine {
                     let bias = m.router.bias.then(bias).transpose()?;
                     let activation = activation(m.activation, m.limit)?;
                     let shared = format!("{prefix}.shared_expert");
-                    let shared = m
-                        .shared
-                        .map(|n| load_mlp(&c, &bundle, &shared, activation, n));
-                    let shared = shared.transpose()?;
+                    let load = |n: usize| {
+                        let activation = self::activation(m.activation, m.shared_limit)?;
+                        load_mlp(&c, &bundle, &shared, activation, n)
+                    };
+                    let shared = m.shared.map(load).transpose()?;
                     if let Some(mlp) = &shared {
                         proj = proj.max(mlp.activation.inputs() * mlp.hidden);
                         mixed = mixed.max(mlp.hidden);
@@ -619,16 +625,17 @@ impl BlockEngine {
                         let matrix = |part: &str| {
                             Linear::load(&c, &bundle, &[format!("{prefix}.latent_{part}.weight")])
                         };
-                        let norm = NormWeights {
-                            mix: None,
-                            factors: floats(
-                                &c,
-                                &bundle.dequantize(&format!("{prefix}.latent_norm.weight"))?,
-                            ),
-                            shift: None,
-                            eps: l.eps as f32,
+                        let norm = |eps: f64| {
+                            let name = format!("{prefix}.latent_norm.weight");
+                            Ok::<_, RuntimeError>(NormWeights {
+                                mix: None,
+                                factors: floats(&c, &bundle.dequantize(&name)?),
+                                shift: None,
+                                eps: eps as f32,
+                            })
                         };
-                        Ok::<_, RuntimeError>(([matrix("down")?, matrix("up")?], norm))
+                        let matrices = [matrix("down")?, matrix("up")?];
+                        Ok::<_, RuntimeError>((matrices, l.eps.map(norm).transpose()?))
                     });
                     let stack = |part: &str| {
                         let name = |e| format!("{prefix}.experts.{e}.{part}_proj.weight");
@@ -676,7 +683,12 @@ impl BlockEngine {
             // The draft layers have a single stream.
             let streams = d.streams.filter(|_| layer.is_some());
             let mix = streams
-                .map(|s| Mix::load(&bundle, &prefix, &s))
+                .map(|s| match Mix::load(&bundle, &prefix, &s)? {
+                    Mix::Fixed(mix) => Ok(mix),
+                    Mix::Hyper(_) => Err(RuntimeError::Model(
+                        "streams that weight themselves do not run on the device yet".into(),
+                    )),
+                })
                 .transpose()?;
             let early = match &block.op {
                 Op::Moe(m) if m.early => {
@@ -1139,7 +1151,9 @@ impl BlockEngine {
                 };
                 let n = m.stacks.hidden;
                 collect(c, s, rows, k, &e.picked, None, &b.latent, n);
-                rms_norm(c, s, rows, &norm.factors, norm.eps, &b.latent, n);
+                if let Some(norm) = norm {
+                    rms_norm(c, s, rows, &norm.factors, norm.eps, &b.latent, n);
+                }
                 up.run(c, &b.latent, &b.delta, &count);
                 if let Some(shared) = shared {
                     add(c, s, rows, shared, &b.delta, h);

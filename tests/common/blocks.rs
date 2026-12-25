@@ -6,6 +6,8 @@
 pub mod checkpoint;
 #[path = "dory2.rs"]
 pub mod dory2;
+#[path = "hy_v4_flash.rs"]
+pub mod hy_v4_flash;
 #[path = "muse_glimmer.rs"]
 pub mod muse_glimmer;
 #[path = "nemochonk.rs"]
@@ -73,6 +75,15 @@ pub const FAMILIES: &[Family] = &[
         quants: &[Some("native")],
         draft: true,
     },
+    Family {
+        name: "hy_v4_flash",
+        write: hy_v4_flash::write,
+        vocab: hy_v4_flash::VOCAB,
+        layers: hy_v4_flash::PICKED.len(),
+        // It has a table of integers, which no bundle does.
+        quants: &[Some("native"), Some("nvfp4-moe-mxfp8-attn")],
+        draft: false,
+    },
 ];
 
 /// Checkpoints that `tools/tiny_reference.py` writes, and the recipe to pack them with if they need one.
@@ -82,6 +93,7 @@ pub const REFERENCES: &[(&str, Option<&str>)] = &[
     ("dory2", None),
     ("nemochonk", Some("native")),
     ("nemochonk_flash", None),
+    ("hy_v4_flash", Some("native")),
 ];
 
 /// Write the checkpoint of `family` into `dir` and open it, packed with a recipe if one is given.

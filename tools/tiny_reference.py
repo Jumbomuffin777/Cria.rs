@@ -11,7 +11,8 @@ Models with a loop also get the logits with other numbers of passes, and with ke
 passes share. For models with draft layers there are their logits after each token and the one that
 follows, and then after one more.
 
-Needs the packages in tools/requirements-reference.txt.
+Needs the packages in tools/requirements-reference.txt. The official code of some families is not in a
+release of Transformers yet. They only run by name, with tools/requirements-hy4.txt installed on top.
 """
 
 import re
@@ -211,14 +212,19 @@ def nemochonk_flash(folder):
     tiny_nemochonk.nemochonk(folder, large=True)
 
 
-FAMILIES = {
-    f.__name__: f for f in [muse_glimmer, nemotron_h, dory2, nemochonk, nemochonk_flash]
-}
+def hy_v4_flash(folder):
+    import tiny_hy4
+
+    tiny_hy4.hy_v4_flash(folder)
+
+
+RELEASED = [muse_glimmer, nemotron_h, dory2, nemochonk, nemochonk_flash]
+FAMILIES = {f.__name__: f for f in [*RELEASED, hy_v4_flash]}
 
 
 def main():
     out = Path(sys.argv[1])
-    for name in sys.argv[2:] or FAMILIES:
+    for name in sys.argv[2:] or [f.__name__ for f in RELEASED]:
         FAMILIES[name](out / name)
 
 

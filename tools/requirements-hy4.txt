@@ -1,0 +1,2 @@
+# Pull request 50903, which adds Hy4.1 Flash
+transformers @ https://github.com/huggingface/transformers/archive/aac86b4686cb8d29465a21ff9fb40c3c08b82098.zip

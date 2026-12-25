@@ -32,13 +32,33 @@ pub struct Decoder {
 }
 
 /// Residual streams side by side, which all start as the token's embedding. A block reads a weighted
-/// sum of them. It adds its output to each with a weight of its own, while a part of what was there
-/// fades. All weights are learned for the block, and are the same for every token.
+/// sum of them, and adds its output to each with another weight.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Streams {
     pub count: usize,
-    /// Largest part of a stream that a block can erase.
-    pub max_forget: f64,
+    pub mixing: Mixing,
+}
+
+/// Where the weights of a block for its streams come from.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Mixing {
+    /// They are learned, and the same for every token. When a block writes, a part of what was there
+    /// fades.
+    Fixed {
+        /// Largest part of a stream that a block can erase.
+        max_forget: f64,
+    },
+    /// They follow from the streams themselves (hyper-connections): a matrix reads all streams of a
+    /// token, which are brought to length one per channel. Nothing fades.
+    Hyper {
+        /// Largest weight with which a block writes. It reads with weights of up to one.
+        magnitude: f64,
+        /// Added to every weight.
+        least: f64,
+        /// Epsilon of the norm.
+        eps: f64,
+    },
 }
 
 /// Layers that guess further tokens from the last hidden state (multi-token prediction). That state,
@@ -121,6 +141,8 @@ pub struct Block {
 pub enum Op {
     Attention(Attention),
     DeltaProduct(DeltaProduct),
+    LatentAttention(LatentAttention),
+    Lookup(Lookup),
     Mamba2(Mamba2),
     Mlp(Mlp),
     Moe(Moe),
@@ -167,6 +189,72 @@ pub struct Index {
     /// Round keys and queries to E4M3 with a power of two as scale, as in training.
     #[serde(default)]
     pub rounded: bool,
+}
+
+/// Attention that keeps one short vector per token for all heads (multi-head latent attention). A matrix
+/// makes a key and a value for each head from it. Another part of the keys is the same for all heads,
+/// and turns with the position. Its channels turn in pairs of neighbors.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LatentAttention {
+    pub heads: usize,
+    /// Channels of a head's keys and queries that do not turn, and then of those that do.
+    pub plain: usize,
+    pub rotary: usize,
+    /// Channels of a head's values.
+    pub value: usize,
+    /// Channels of the vector that is kept, and of the one that queries are made from.
+    pub latent: usize,
+    pub query_latent: usize,
+    /// Epsilon of the norms of both.
+    pub eps: f64,
+    pub rope_theta: f64,
+    /// How many tokens a token sees, itself included. All of them without a window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<usize>,
+    /// Every head has a learned score for seeing nothing.
+    #[serde(default)]
+    pub sink: bool,
+    /// Multiply the output of the heads with `sigmoid(gate_proj * input)`.
+    #[serde(default)]
+    pub gate: bool,
+    /// Choose the tokens to attend to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<LatentIndex>,
+}
+
+/// Finds the tokens that are worth attending to, like [`Index`], but in groups of neighbors with one
+/// key. That key is a learned mixture of the keys of its tokens. Queries come from the same vector as
+/// those of attention. The last channels of both turn with the position, as they do in attention.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LatentIndex {
+    pub heads: usize,
+    pub dim: usize,
+    /// Tokens to see. A token always sees its own group up to itself, and the best earlier groups.
+    pub picks: usize,
+    /// Tokens per group.
+    pub group: usize,
+    /// Epsilon of the norms of a token's key, and of a group's.
+    pub eps: f64,
+}
+
+/// Embeddings for the last few tokens, which are looked up by their hash and added to the streams. How
+/// much a stream takes up depends on how well it fits a key that is made from the embeddings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Lookup {
+    /// Tokens in the longest run. All runs from two tokens on are looked up.
+    pub longest: usize,
+    /// Channels of an embedding.
+    pub dim: usize,
+    /// Rows of the table that each hash can reach, for the shortest run first.
+    pub rows: Vec<usize>,
+    /// Seed of the hash's factors. The checkpoint does not have them, so they are drawn again.
+    pub seed: u64,
+    /// Stands for tokens before the start. It has no embeddings of its own.
+    pub pad: u32,
+    /// Tokens that have a number of their own in the hash. All others count as `pad`.
+    pub tokens: usize,
+    /// Epsilon of all norms.
+    pub eps: f64,
 }
 
 /// Gated DeltaProduct: every value head has a matrix that maps keys to values. For each token the matrix
@@ -237,7 +325,8 @@ pub struct Mlp {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Activation {
-    /// `silu(gate_proj * x) * (up_proj * x)`
+    /// `silu(gate_proj * x) * (up_proj * x)`. A limit cuts off larger values of both products, and
+    /// smaller negative ones of the second.
     Swiglu,
     /// `max(y, 0)²` of `y = up_proj * x`. With a limit, `limit * tanh(y / limit)` takes its place.
     SquaredRelu,
@@ -252,15 +341,18 @@ pub struct Moe {
     /// Hidden channels of an expert.
     pub hidden: usize,
     pub activation: Activation,
-    /// Bound of the hidden channels, see [`Activation`].
+    /// Bound of the hidden channels of the picked experts, see [`Activation`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<f64>,
     pub router: Router,
     /// Hidden channels of an expert that every token uses.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared: Option<usize>,
-    /// Channels that the picked experts read and write. One matrix leads there and another one back,
-    /// and the experts' sum goes through a norm in between. Without this, experts use the stream's.
+    /// Bound of its hidden channels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_limit: Option<f64>,
+    /// Channels that the picked experts read and write. One matrix leads there and another one back.
+    /// Without this, experts use the stream's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latent: Option<Latent>,
     /// The router and the picked experts read what the block before this one read, through a norm of
@@ -273,8 +365,9 @@ pub struct Moe {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Latent {
     pub channels: usize,
-    /// Epsilon of the norm behind the experts.
-    pub eps: f64,
+    /// Epsilon of a norm for the sum of the experts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eps: Option<f64>,
 }
 
 /// Scores are `sigmoid(gate * x)`. The experts with the best scores are picked.
@@ -309,7 +402,8 @@ impl Op {
     /// Name of the block inside its layer. A layer has at most one block with the same name.
     pub fn part(&self) -> &'static str {
         match self {
-            Self::Attention(_) => "self_attn",
+            Self::Attention(_) | Self::LatentAttention(_) => "self_attn",
+            Self::Lookup(_) => "lookup",
             Self::DeltaProduct(_) | Self::Mamba2(_) => "linear_attn",
             Self::Mlp(_) | Self::Moe(_) => "mlp",
         }
@@ -343,6 +437,40 @@ impl Op {
                     || p.kernel < 2
                 {
                     return invalid("invalid DeltaProduct dimensions");
+                }
+            }
+            Self::LatentAttention(a) => {
+                let sizes = [
+                    a.heads,
+                    a.plain,
+                    a.value,
+                    a.latent,
+                    a.query_latent,
+                    a.rotary,
+                ];
+                if sizes.contains(&0) || !a.rotary.is_multiple_of(2) || a.window == Some(0) {
+                    return invalid("invalid dimensions of latent attention");
+                }
+                if let Some(i) = a.index
+                    && (i.heads == 0
+                        || i.group == 0
+                        || i.dim <= a.rotary
+                        || i.picks <= i.group
+                        || !i.picks.is_multiple_of(i.group)
+                        || a.window.is_some())
+                {
+                    return invalid("invalid index for latent attention");
+                }
+            }
+            Self::Lookup(l) => {
+                if l.longest < 2
+                    || l.dim == 0
+                    || l.rows.is_empty()
+                    || l.rows.contains(&0)
+                    || !l.rows.len().is_multiple_of(l.longest - 1)
+                    || l.pad as usize >= l.tokens
+                {
+                    return invalid("invalid lookup of runs of tokens");
                 }
             }
             Self::Mamba2(m) => {
@@ -379,14 +507,16 @@ impl Op {
     /// much it writes to each, and how much of each it keeps. See [`Streams`].
     fn mixes(&self) -> &'static [&'static str] {
         match self {
+            // It writes to every stream on its own.
+            Self::Lookup(_) => &[],
             Self::Moe(m) if m.early => &["read_mix", "write_mix", "keep_mix", "early_read_mix"],
             _ => &["read_mix", "write_mix", "keep_mix"],
         }
     }
 
     /// Weights without the block's norms.
-    fn weights(&self, h: usize) -> Vec<Weight> {
-        use TensorCategory::{LinearAttention, Norm, RoutedExpert, Router, SharedExpert};
+    fn weights(&self, h: usize, streams: usize) -> Vec<Weight> {
+        use TensorCategory::{LinearAttention, Norm, Ple, RoutedExpert, Router, SharedExpert};
         let mut weights: Vec<Weight> = Vec::new();
         let mut add = |name: &str, shape: &[usize], category| {
             weights.push((name.to_string(), shape.to_vec(), category, None));
@@ -414,6 +544,57 @@ impl Op {
                         add(&format!("index.{name}.weight"), &[n], Norm);
                         add(&format!("index.{name}.bias"), &[n], Norm);
                     }
+                }
+            }
+            Self::LatentAttention(a) => {
+                let attention = TensorCategory::Attention;
+                let (queries, values) = (a.heads * (a.plain + a.rotary), a.heads * a.value);
+                add("q_down_proj.weight", &[a.query_latent, h], attention);
+                add("q_norm.weight", &[a.query_latent], Norm);
+                add("q_up_proj.weight", &[queries, a.query_latent], attention);
+                add("kv_down_proj.weight", &[a.latent + a.rotary, h], attention);
+                add("kv_norm.weight", &[a.latent], Norm);
+                let both = a.heads * (a.plain + a.value);
+                add("kv_up_proj.weight", &[both, a.latent], attention);
+                add("o_proj.weight", &[h, values], attention);
+                if a.gate {
+                    add("gate_proj.weight", &[values, h], attention);
+                }
+                if a.sink {
+                    add("sink", &[a.heads], attention);
+                }
+                if let Some(i) = a.index {
+                    let n = i.dim;
+                    add(
+                        "index.q_proj.weight",
+                        &[i.heads * n, a.query_latent],
+                        attention,
+                    );
+                    add("index.k_proj.weight", &[n, h], attention);
+                    add("index.head_proj.weight", &[i.heads, h], attention);
+                    add("index.k_norm.weight", &[n], Norm);
+                    add("index.pool.value_proj.weight", &[n, n], attention);
+                    add("index.pool.gate_proj.weight", &[n, n], attention);
+                    add("index.pool.places", &[i.group, n], attention);
+                    add("index.pool.norm.weight", &[n], Norm);
+                }
+            }
+            Self::Lookup(l) => {
+                add("embed.weight", &[l.rows.iter().sum(), l.dim], Ple);
+                add("tokens", &[l.tokens], Ple);
+                for i in 0..l.rows.len() {
+                    add(&format!("embed_norm.{i}.weight"), &[l.dim], Norm);
+                }
+                let inputs = l.rows.len() * l.dim;
+                add("value_proj.weight", &[h, inputs], Ple);
+                add("value_proj.bias", &[h], Ple);
+                add("value_factors", &[h], Ple);
+                for s in 0..streams {
+                    add(&format!("key_proj.{s}.weight"), &[h, inputs], Ple);
+                    add(&format!("key_proj.{s}.bias"), &[h], Ple);
+                    add(&format!("key_norm.{s}.weight"), &[h], Norm);
+                    add(&format!("stream_norm.{s}.weight"), &[h], Norm);
+                    add(&format!("stream_factors.{s}"), &[h], Ple);
                 }
             }
             Self::DeltaProduct(p) => {
@@ -484,7 +665,9 @@ impl Op {
                 }
                 if let Some(l) = m.latent {
                     add("latent_down.weight", &[l.channels, h], SharedExpert);
-                    add("latent_norm.weight", &[l.channels], Norm);
+                    if l.eps.is_some() {
+                        add("latent_norm.weight", &[l.channels], Norm);
+                    }
                     add("latent_up.weight", &[h, l.channels], SharedExpert);
                 }
                 for e in 0..m.experts {
@@ -599,10 +782,26 @@ impl Decoder {
         {
             return invalid("invalid residual streams");
         }
-        if let Some(d) = &self.draft
-            && (d.layers.is_empty() || d.depth == 0)
-        {
-            return invalid("invalid draft layers");
+        // Not every block can work with every kind of streams.
+        for block in self.blocks.values() {
+            let hyper = self
+                .streams
+                .is_some_and(|s| matches!(s.mixing, Mixing::Hyper { .. }));
+            let fits = match &block.op {
+                Op::Lookup(_) => hyper && block.output_norm.is_none(),
+                Op::Moe(m) => !(m.early && hyper),
+                _ => true,
+            };
+            if !fits || (block.output_norm.is_some() && self.streams.is_some() && !hyper) {
+                return invalid("a block does not fit the residual streams");
+            }
+        }
+        if let Some(d) = &self.draft {
+            let known = |name: &String| self.blocks.get(name).map(|block| &block.op);
+            let lookup = |name| matches!(known(name), Some(Op::Lookup(_)));
+            if d.layers.is_empty() || d.depth == 0 || d.layers.iter().flatten().any(lookup) {
+                return invalid("invalid draft layers");
+            }
         }
         let draft = self.draft.iter().flat_map(|d| &d.layers);
         for names in self.layers.iter().chain(draft) {
@@ -612,6 +811,13 @@ impl Decoder {
                     return invalid(format!("decoder.layers names an unknown block '{name}'"));
                 };
                 parts.push(block.op.part());
+            }
+            let lookup = names.iter().skip(1).any(|name| {
+                let block = self.blocks.get(name);
+                block.is_some_and(|block| matches!(block.op, Op::Lookup(_)))
+            });
+            if lookup {
+                return invalid("a lookup belongs at the start of a layer");
             }
             let count = parts.len();
             parts.sort_unstable();
@@ -670,6 +876,15 @@ impl Decoder {
         Ok(())
     }
 
+    /// The tensors that give `kinds` weights for each of `count` streams.
+    fn hyper(kinds: usize, count: usize, h: usize) -> Vec<(&'static str, Vec<usize>)> {
+        vec![
+            ("hyper_connection.weight", vec![kinds * count, count * h]),
+            ("hyper_connection.bias", vec![kinds * count]),
+            ("hyper_connection.scale", vec![kinds]),
+        ]
+    }
+
     /// Every weight of the model, under its name in a bundle.
     pub(crate) fn tensors(&self, d: &ModelDimensions) -> Vec<LogicalTensorSpec> {
         let h = d.hidden_size;
@@ -706,20 +921,36 @@ impl Decoder {
                     add(name, vec![h], TensorCategory::Norm, l, None);
                 }
             }
-            for (name, shape, category, expert) in block.op.weights(h) {
+            let count = self.streams.map_or(1, |s| s.count);
+            for (name, shape, category, expert) in block.op.weights(h, count) {
                 add(format!("{prefix}.{name}"), shape, category, l, expert);
             }
             // The draft layers have a single stream.
-            let streams = self.streams.filter(|_| l.is_some());
-            for name in streams.iter().flat_map(|_| block.op.mixes()) {
-                let count = self.streams.map_or(1, |s| s.count);
+            let mixing = self.streams.filter(|_| l.is_some()).map(|s| s.mixing);
+            let mixes = match (mixing, block.op.mixes()) {
+                (Some(Mixing::Fixed { .. }), names) => {
+                    names.iter().map(|name| (*name, vec![count])).collect()
+                }
+                (Some(Mixing::Hyper { .. }), [_, ..]) => Self::hyper(2, count, h),
+                _ => Vec::new(),
+            };
+            for (name, shape) in mixes {
                 let name = format!("{prefix}.{name}");
-                add(name, vec![count], TensorCategory::Residual, l, None);
+                add(name, shape, TensorCategory::Residual, l, None);
             }
         }
-        if let Some(s) = self.streams {
-            let name = "model.read_mix".to_string();
-            add(name, vec![s.count], TensorCategory::Residual, None, None);
+        // At the end of the model, the streams are only read.
+        let end = match self.streams {
+            Some(Streams {
+                count,
+                mixing: Mixing::Fixed { .. },
+            }) => vec![("read_mix", vec![count])],
+            Some(Streams { count, .. }) => Self::hyper(1, count, h),
+            None => Vec::new(),
+        };
+        for (name, shape) in end {
+            let name = format!("model.{name}");
+            add(name, shape, TensorCategory::Residual, None, None);
         }
         if self.draft.is_some() {
             for name in ["embed_norm", "state_norm", "norm"] {

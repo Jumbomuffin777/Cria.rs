@@ -47,11 +47,11 @@ impl Checkpoint {
         self.add(name, Dtype::BF16, shape, bytes);
     }
 
-    /// F32 values around zero.
-    pub fn f32(&mut self, name: impl Into<String>, shape: &[usize], spread: f32) {
+    /// F32 values around `center`.
+    pub fn f32(&mut self, name: impl Into<String>, shape: &[usize], center: f32, spread: f32) {
         let n: usize = shape.iter().product();
         let bytes = (0..n)
-            .flat_map(|_| (spread * self.noise()).to_le_bytes())
+            .flat_map(|_| (center + spread * self.noise()).to_le_bytes())
             .collect();
         self.add(name, Dtype::F32, shape, bytes);
     }
