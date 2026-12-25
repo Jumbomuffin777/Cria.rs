@@ -106,12 +106,12 @@ cria serve NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16 --passes 2
 | Model | Prompts as in Transformers | Thinking apart from the answer | Tool calls |
 |---|---|---|---|
 | Qwen4 | its own encoder, compared token by token | yes | yes |
-| Cascade 3, Dory2.0 | 20 of 20 each | yes | yes |
+| Qwen3, Cascade 3, Dory2.0 | 20 of 20 each | yes | yes |
 | Muse Glimmer 1.5, Hy4.1 Flash, DeepSeek V4.1 Flash, GLM-5.4 | 20 of 20 each | yes | not yet |
 | NemoChonk | no, its `tekken.json` is not supported yet | | |
 
 - `tools/chat_reference.py` renders the published templates with Transformers in CI, and cria.rs has to give the same text. The chats have system messages, thinking, tools, calls and results, each with four efforts.
-- An effort becomes the closest one that a template knows. Cascade 3 and Dory2.0 can only turn thinking on or off, and GLM-5.4 always thinks.
+- An effort becomes the closest one that a template knows. Qwen3, Cascade 3 and Dory2.0 can only turn thinking on or off, and GLM-5.4 always thinks.
 - Tools are refused for models whose calls have a format that cria.rs cannot read, instead of passing calls on as text.
 - The reading of answers was only tested with made-up ones, because no published weights of these models have run.
 - Markers such as `<|eot|>` inside a message stay text for Qwen4. With a template they become control tokens, as in Transformers.

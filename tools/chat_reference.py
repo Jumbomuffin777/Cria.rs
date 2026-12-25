@@ -32,8 +32,15 @@ def names(family):
     return {e: {"reasoning_effort": n} for e, n in zip(SWITCH, NAMES[family], strict=True)}
 
 
-# Repository, revision, and the SHA-256 of its template and of its tokenizer configuration
+# Repository, revision, and the SHA-256 of its template and of its tokenizer configuration. Older checkpoints
+# have the template in there.
 MODELS = {
+    "Qwen/Qwen3-0.6B": (
+        "c1899de289a04d12100db370d81485cdf75e47ca",
+        None,
+        "d5d09f07b48c3086c508b30d1c9114bd1189145b74e982a265350c923acd8101",
+        SWITCH,
+    ),
     "zai-org/GLM-5.4": (
         "e123c583d8cea643b7fec941d9b4b925a4ca4c2b",
         "2614a3c896d53e265f564c23701173c0049f985dacfbae79fc4bcd9f5ba083f4",
@@ -138,8 +145,13 @@ def main():
     out = Path(sys.argv[1])
     for model, (revision, template_sum, config_sum, efforts) in MODELS.items():
         base = f"{HUB}/{model}/resolve/{revision}"
-        template = vllm_on_cpu.fetch(f"{base}/chat_template.jinja", template_sum)
         config = vllm_on_cpu.fetch(f"{base}/tokenizer_config.json", config_sum)
+        files = {"tokenizer_config.json": config}
+        if template_sum is None:
+            template = json.loads(config)["chat_template"]
+        else:
+            template = vllm_on_cpu.fetch(f"{base}/chat_template.jinja", template_sum)
+            files["chat_template.jinja"] = template
         tokens = {}
         for name in ["bos_token", "eos_token"]:
             token = json.loads(config).get(name)
@@ -164,7 +176,6 @@ def main():
                 chats.append(chat | {"prompt": prompt})
         folder = out / model.split("/")[1]
         folder.mkdir(parents=True, exist_ok=True)
-        files = {"chat_template.jinja": template, "tokenizer_config.json": config}
         files["tokenizer.json"] = json.dumps(VOCABULARY)
         files["chats.json"] = json.dumps(chats, ensure_ascii=False, indent=1)
         for name, text in files.items():
