@@ -1,10 +1,13 @@
-//! Sums over the rows of a cube, with the row widths that all kinds of devices need.
+//! Sums over the rows of a cube, with the row widths that all kinds of devices need, and products
+//! with every scale that a checkpoint may hold.
 
 #![cfg(feature = "gpu")]
 
 #[path = "common/gpu.rs"]
 mod gpu;
 
+use cria_kernels::batch::gemm::{Geometry, RowCount};
+use cria_kernels::blocks::product::{Columns, Fp4Matrix, four_bit_geometry, product_fp4};
 use cubecl::client::Client;
 
 /// Rows of the width that kernels use here, and narrower ones, of which a subgroup holds more.
@@ -39,6 +42,51 @@ fn rows_add_up(_: &str, c: Client) {
     }
 }
 
+/// The scales of NVFP4 are E4M3 values, down to subnormal ones. A device may flush a subnormal `f32`
+/// to zero, but must not lose a scale.
+fn every_scale_counts(_: &str, c: Client) {
+    // One row for each scale that is a number, and the last one again to fill a word.
+    let (m, k) = (128, 32);
+    let byte = |row: usize| row.min(126) as u8;
+    let scales: Vec<u8> = (0..m).flat_map(|row| [byte(row); 2]).collect();
+    let weights = Fp4Matrix {
+        // The code of 1.0 in every place.
+        data: c.create_from_slice(&vec![0x22; m * k / 2]),
+        scales: c.create_from_slice(&scales),
+        m,
+        k,
+        factor: Some(1.0),
+    };
+    for rows in [1, 2, 4, 8, 16] {
+        let ones = c.create_from_slice(bytemuck::cast_slice(&vec![1.0f32; rows * k]));
+        let out = c.empty(rows * m * 4);
+        let count = RowCount {
+            step: c.create_from_slice(bytemuck::cast_slice(&[rows as u32])),
+            len: 1,
+            at: 0,
+            capacity: rows,
+        };
+        let to = Columns {
+            stride: m,
+            offset: 0,
+        };
+        for split in [true, false] {
+            let g = Geometry {
+                split,
+                ..four_bit_geometry(&c, m, k, rows)
+            };
+            product_fp4(&c, &weights, &ones, &out, to, &count, g);
+            let found = c.read_one(out.clone()).unwrap();
+            for (i, found) in bytemuck::cast_slice::<u8, f32>(&found).iter().enumerate() {
+                let byte = byte(i % m);
+                let expected = k as f32 * cria_ocp::e4m3_to_f32(byte);
+                assert_eq!(*found, expected, "scale {byte:#04x} in {rows} rows, {g:?}");
+            }
+        }
+    }
+}
+
 gpu::gpu_tests! {
     rows_add_up: crate::rows_add_up;
+    every_scale_counts: crate::every_scale_counts;
 }

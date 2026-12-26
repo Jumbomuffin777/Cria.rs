@@ -1,6 +1,6 @@
 # Apple Metal
 
-`cria` runs on the GPU of Apple silicon, through wgpu, with kernels in Metal's own language. This was checked on a Mac Studio with an M5 Max (18 CPU cores, 40 GPU cores, 64 GB of memory) and macOS 27.3, on 2026-12-25.
+`cria` runs on the GPU of Apple silicon, through wgpu, with kernels in Metal's own language. This was checked on a Mac Studio with an M5 Max (18 CPU cores, 40 GPU cores, 64 GB of memory) and macOS 27.3, on 2026-12-26.
 
 ```bash
 cargo build --release -p cria-cli --features metal
@@ -29,9 +29,10 @@ wgpu reports 4 to 64 lanes, which are the bounds of Metal itself. `cria probe` c
 
 ## What was different
 
-No kernel had to change. These things did:
+Only the kernel for NVFP4 had to change. These things were different:
 
 - **Parts of buffers:** on Metal, wgpu only binds a part of a buffer that starts at a multiple of 32 bytes. With Vulkan and CUDA, kernels get addresses, so nobody noticed that matrices which share a buffer can start elsewhere. That only happens in tiny models. Such parts now get a buffer of their own.
+- **Smallest numbers:** Metal treats numbers below 1.2e-38 as zero, and so does Vulkan on a Radeon. The fast kernel for NVFP4 unpacked its seven smallest scales through such numbers, so it read them as zero. The weights of Muse Glimmer have no such scales. Now no step on the way is that small, and a test covers every scale.
 - **Rounding:** the test `round_off_does_not_decide_results` failed on this processor. The system's `exp` and the order of vector sums differ from x86 in the last bit, and that pushed one activation over the edge between two codes. The small model has weights now that stay clear of such edges on both.
 
 ## Memory
@@ -66,23 +67,27 @@ All tests with small models pass. They cover the seven families of the block eng
 | Dory2.0 4B, 2 passes | 158 | all | 2.1e-5 | 5.4e-8 |
 | Dory2.0 4B, 4 passes | 158 | all | 2.2e-5 | 6.3e-8 |
 | Dory2.0 4B, 2,300 tokens | the last 128 | all | 4.7e-5 | 1.3e-7 |
-| Muse Glimmer 30B | 379 | all | 2.2e-5 | 3.5e-8 |
-| Muse Glimmer 30B, 2,300 tokens | the last 128 | all | 6.3e-4 | 6.5e-8 |
+| Muse Glimmer 30B | 379 | all | 2.3e-5 | 3.7e-8 |
+| Muse Glimmer 30B, 2,300 tokens | the last 128 | all | 6.6e-4 | 6.7e-8 |
 
 [How they were compared](models.md#real-weights), and why the last difference is larger.
 
 ## Speed
 
-One request in one slot, 128 tokens after a prompt of 2,000, without guesses (`--drafter off`), as the median of three runs. Qwen4 answered five typical prompts instead, first without and then with guesses from its draft layer.
+One request in one slot, 128 tokens after a prompt of 2,000, without guesses (`--drafter off`), as the median of three runs. Where the table says so, five typical short prompts were answered instead, with and without guesses.
 
 | | Prompt | Answer | Share of the bandwidth |
 |---|---|---|---|
-| Dory2.0 4B, 2 passes | 593 tok/s | 46.4 tok/s | 78% |
-| Muse Glimmer 30B | 118 tok/s | 20.8 tok/s | 51% |
-| Qwen4 35B | | 88.7 tok/s | |
-| Qwen4 35B, with guesses | | 152.6 tok/s | |
+| Dory2.0 4B, 2 passes | 593 tok/s | 46.1 tok/s | 77% |
+| Muse Glimmer 30B | 136 tok/s | 25.6 tok/s | 62% |
+| Muse Glimmer 30B, short prompts | | 30.4 tok/s | 74% |
+| Muse Glimmer 30B, short prompts, 7 guesses from DFlash-2 | | 41.7 tok/s | |
+| Qwen4 35B, short prompts | | 88.1 tok/s | |
+| Qwen4 35B, short prompts, guesses from its draft layer | | 152.6 tok/s | |
 
-For each token of an answer, Dory2.0 reads 10.3 GB of BF16 weights and Muse Glimmer 14.9 GB of four-bit ones, which also take time to unpack. The same measurements for [other GPUs](intel-arc.md#speed).
+For each token of an answer, Dory2.0 reads 10.3 GB of BF16 weights and Muse Glimmer 14.9 GB of four-bit ones, which also take time to unpack. The same measurements for [other GPUs](intel-arc.md#speed), and [more about DFlash-2](models.md#dflash-2-drafters).
+
+Seven guesses are the default, but five are faster on this machine: 44.1 tok/s. Each further guess costs time here, because products with several rows are limited by arithmetic and not by memory. So where guesses are often wrong, they can also slow an answer down: at temperature 0.7, seven guesses made four of the five prompts faster, but the essay only reached 0.80 times its usual speed.
 
 The server was checked with Qwen4 and one slot. Both official SDKs pass their tests, and in a minute of mixed requests none of 79 answers was wrong and the memory stayed the same.
 
