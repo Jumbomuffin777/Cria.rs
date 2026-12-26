@@ -254,7 +254,12 @@ pub fn probe_system(bench_io: bool) -> SystemProbe {
     }
 }
 
-/// Memory that programs can still get before others lose theirs.
+/// Memory that programs can still get before others lose theirs, as of now.
+pub fn available_ram_bytes() -> u64 {
+    let wanted = RefreshKind::nothing().with_memory(MemoryRefreshKind::everything());
+    System::new_with_specifics(wanted).map_or(0, |sys| available_ram(&sys))
+}
+
 fn available_ram(sys: &System) -> u64 {
     // On a Mac, `available_memory` also counts what programs use, because the system could compress it.
     match cfg!(target_vendor = "apple") {

@@ -15,7 +15,7 @@ use crate::tuning::{TuneCache, TuneDevice, Tuning};
 use cria_ocp::OcpBundle;
 use cria_planner::{
     ExecutionPlan, GpuDeviceInfo, KvFormat, MemoryTopology, PlanRequest, SystemProbe,
-    build_auto_plan, build_plan, draft_outputs,
+    available_ram_bytes, build_auto_plan, build_plan, draft_outputs,
 };
 use cria_recipes::{Engine, HardwareRecipe, QuantFormat};
 use cubecl::prelude::Client;
@@ -357,10 +357,7 @@ fn warm_tables(bundle: &Arc<OcpBundle>) {
     let names = Lexical::table_names(&bundle.manifest.model_recipe);
     let len = |name: &String| Some(bundle.tensor_view(name).ok()?.data.len() as u64);
     let bytes: u64 = names.iter().filter_map(len).sum();
-    let free = sysinfo::System::new().map_or(0, |mut system| {
-        system.refresh_memory();
-        system.available_memory()
-    });
+    let free = available_ram_bytes();
     if bytes == 0 || free < 2 * bytes {
         return;
     }
