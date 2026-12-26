@@ -1,17 +1,19 @@
 //! Norms over all channels of a row.
 
-use crate::batch::{PLANES, ROWS, Step, UNITS, arg, cube_sum};
+use crate::batch::{ROWS, Step, UNITS, arg, cube_sum};
+use crate::rows::{self, rows_of};
 use cubecl::{prelude::*, server::Handle};
 
 /// Bring one row to length one per channel, and weight its channels.
 #[cube(launch_unchecked)]
 fn rms_rows(header: &[u32], factors: &[f32], x: &mut [f32], n: u32, eps: f32) {
+    let planes = rows_of(UNITS).comptime();
     let row = CUBE_POS_X;
     if row >= header[ROWS] {
         terminate!();
     }
     let line = row * n;
-    let mut partial = Shared::<[f32]>::new_slice(PLANES);
+    let mut partial = Shared::<[f32]>::new_slice(planes);
     let mut square = 0.0f32;
     let mut i = UNIT_POS;
     while i < n {
@@ -31,13 +33,14 @@ fn rms_rows(header: &[u32], factors: &[f32], x: &mut [f32], n: u32, eps: f32) {
 /// then what is added to them.
 #[cube(launch_unchecked)]
 fn layer_rows(header: &[u32], x: &[f32], factors: &[f32], out: &mut [f32], n: u32, eps: f32) {
+    let planes = rows_of(UNITS).comptime();
     let row = CUBE_POS_X;
     if row >= header[ROWS] {
         terminate!();
     }
     let line = row * n;
     // Two sets of sums, so a slow unit never reads those of the other sum.
-    let mut partial = Shared::<[f32]>::new_slice(2 * PLANES);
+    let mut partial = Shared::<[f32]>::new_slice(2 * planes);
     let mut sum = 0.0f32;
     let mut i = UNIT_POS;
     while i < n {
@@ -52,7 +55,7 @@ fn layer_rows(header: &[u32], x: &[f32], factors: &[f32], out: &mut [f32], n: u3
         square += v * v;
         i += UNITS as u32;
     }
-    let gain = 1.0f32 / f32::sqrt(cube_sum(&mut partial, PLANES, square) / (n as f32) + eps);
+    let gain = 1.0f32 / f32::sqrt(cube_sum(&mut partial, planes, square) / (n as f32) + eps);
     let mut i = UNIT_POS;
     while i < n {
         let v = (x[(line + i) as usize] - mean) * gain * factors[i as usize];
@@ -75,7 +78,7 @@ pub fn rms_norm(
         rms_rows::launch_unchecked(
             c,
             CubeCount::Static(capacity as u32, 1, 1),
-            CubeDim::new_2d(32, PLANES as u32),
+            rows::cube(c, UNITS),
             s.header_arg(),
             arg(factors, n),
             arg(x, capacity * n),
@@ -101,7 +104,7 @@ pub fn layer_norm(
         layer_rows::launch_unchecked(
             c,
             CubeCount::Static(capacity as u32, 1, 1),
-            CubeDim::new_2d(32, PLANES as u32),
+            rows::cube(c, UNITS),
             s.header_arg(),
             arg(x, capacity * n),
             arg(factors, 2 * n),

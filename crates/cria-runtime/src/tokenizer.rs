@@ -473,7 +473,7 @@ impl CriaTokenizer {
     pub fn control_token(&self, text: &str) -> Option<u32> {
         match &self.backend {
             Backend::Tekken(t) => t.control_token(text),
-            Backend::Hf(_) => match self.encode(text).ok()?[..] {
+            Backend::Hf(_) => match self.encode_prompt(text).ok()?[..] {
                 [token] => Some(token),
                 _ => None,
             },
@@ -717,5 +717,7 @@ mod tests {
         let tokenizer = CriaTokenizer::from_json_str(&file.to_string(), None).unwrap();
         assert_eq!(tokenizer.encode("a").unwrap(), [256, 97]);
         assert_eq!(tokenizer.encode_prompt("<|im_start|>a").unwrap(), [256, 97]);
+        // Nor does the search for a control token, which would find two then.
+        assert_eq!(tokenizer.control_token("</tool_call>"), Some(261));
     }
 }

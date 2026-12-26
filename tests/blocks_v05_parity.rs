@@ -84,14 +84,11 @@ fn cuda() -> Client {
     cubecl::Device::Cuda(cubecl::device::CudaDevice::new(0)).client()
 }
 
+/// `CUBECL_WGPU_DEFAULT_DEVICE` can choose another GPU, or `Cpu` for a software driver.
 #[cfg(feature = "vulkan")]
 fn vulkan() -> Client {
-    vulkan_on(cubecl::device::WgpuDeviceKind::DefaultDevice)
-}
-
-#[cfg(feature = "vulkan")]
-fn vulkan_on(kind: cubecl::device::WgpuDeviceKind) -> Client {
-    let device = cubecl::device::WgpuDevice::new(kind).on(cubecl::device::WgpuBackend::Vulkan);
+    let gpu = cubecl::device::WgpuDeviceKind::DefaultDevice;
+    let device = cubecl::device::WgpuDevice::new(gpu).on(cubecl::device::WgpuBackend::Vulkan);
     cubecl::Device::Wgpu(device).client()
 }
 
@@ -148,37 +145,6 @@ fn planned(model: &ModelRecipe, slots: usize, context: usize) -> u64 {
     batch_memory(model, &shape).total()
 }
 
-/// Loads every model on a machine without a GPU. A software driver has fewer lanes than the kernels need, so
-/// results mean nothing there. But weights, buffers and compiled kernels are the same as on a GPU.
-#[cfg(feature = "vulkan")]
-#[test]
-#[ignore = "for machines without a GPU: needs a software Vulkan driver"]
-fn models_load_without_a_gpu() {
-    let client = vulkan_on(cubecl::device::WgpuDeviceKind::Cpu);
-    let temp = tempfile::tempdir().unwrap();
-    let load = |family: &Family| {
-        with_every_recipe(family, |quant, name| {
-            let bundle = common::open(temp.path(), family, quant);
-            let config = config(&bundle.manifest.model_recipe, 2, 64, false);
-            let mut engine = BlockEngine::new(bundle, client.clone(), config).unwrap();
-            let planned = planned(engine.model(), 2, 64);
-            assert_eq!(engine.device_bytes() as u64, planned, "{name}");
-            // Only longer sequences are searched. Without enough lanes, a search could leave its buffers.
-            let tokens = tokens(5, family.vocab);
-            (0..2).for_each(|slot| map(&mut engine, slot));
-            let segments = [0, 1].map(|slot| segment(slot, &tokens, 0, 4));
-            assert_eq!(engine.step(&segments).unwrap().len(), 8);
-            if family.draft {
-                guess(&mut engine, 0, &tokens, 0, 4);
-            }
-            println!("{name}: loaded as planned, and all kernels of a step ran");
-        });
-    };
-    let failed = |family: &&Family| catch_unwind(AssertUnwindSafe(|| load(family))).is_err();
-    let failed: Vec<_> = FAMILIES.iter().filter(failed).map(|f| f.name).collect();
-    assert!(failed.is_empty(), "{failed:?}");
-}
-
 /// Every step shape gives the same bits, recorded or not, and they are close to exact arithmetic.
 fn steps_match_the_host(family: &str, device: &str, client: Client) {
     let family = crate::family(family);
@@ -218,6 +184,12 @@ fn steps_match_the_host(family: &str, device: &str, client: Client) {
         let mut engine = open(true);
         let planned = planned(engine.model(), 2, 64);
         assert_eq!(engine.device_bytes() as u64, planned, "{name}");
+        // CubeCL moves pools before it records a step, and needs room for both copies then.
+        let (fixed, pooled) = engine.fixed_and_pooled_bytes();
+        assert!(
+            fixed >= planned && pooled == 0,
+            "{name}: {pooled} bytes in pools"
+        );
         let single = logits(&mut engine, 0, &tokens, 1);
         let worst = distance(&single, &exact);
         println!("{name}: largest relative difference to the host {worst:.1e}");

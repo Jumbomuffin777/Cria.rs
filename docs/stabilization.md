@@ -72,10 +72,10 @@ The prompts cover chat turns, repeated EOS tokens that restart the n-gram histor
 
 ## Limits
 
-- Batched steps need Qwen4 and one device. Other models and pipeline plans run token by token behind the same scheduler and server.
+- Batched steps need one device, and Qwen4 or one of the [models that are lists of blocks](models.md). Qwen3 and pipeline plans run token by token behind the same scheduler and server.
 - Experts that run on the CPU round differently, so answers can differ between runs where two tokens are almost equally likely. [Results do not depend on the load](serving.md#results-do-not-depend-on-the-load) has the details.
 - Vulkan last ran real weights on a [Radeon](v0.4-benchmarks.md#vulkan-on-a-radeon). On an RTX 4090, that has not been repeated since plans respect the VRAM that is free.
-- Vulkan needs subgroups of 32 or 64 lanes, as NVIDIA and AMD have them. `cria` refuses other devices, such as Intel's, because the kernels would add up wrong rows there.
+- Vulkan needs subgroups of at least eight lanes. NVIDIA, AMD and [Intel Arc](intel-arc.md) have them, and so do software drivers. `cria` refuses other devices, because the kernels would add up wrong rows there.
 - Vulkan drivers have no subnormal numbers, so the seven smallest FP8 numbers are read as zero. In real Qwen4 weights, that is 1.6e-6 of a matrix's norm.
 - A drafter that is a second model was only tested with small synthetic models.
 - `ScaledMma` is a hook for Blackwell's block-scaled matrix units. It is unverified, and nothing implements it.

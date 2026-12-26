@@ -1,18 +1,18 @@
 //! Bandwidth-first fused register-dequant GEMV kernels (`MXFP4`, `MXFP8`, `BF16`).
 //!
-//! Layout: 1 warp/plane (32 lanes) cooperatively computes 1 output row using 128-bit coalesced
+//! Layout: the units of a cube's row cooperatively compute an output using 128-bit coalesced
 //! `Vector<u32, Const<4>>` loads over `.ocp` split Data/Scale planes with zero unpacked weights in VRAM.
 
 use crate::ops::dequant::{
     bf16_u16_to_f32_cube, dot_mxfp4_word, dot_mxfp8_word, load_ue8m0_scale,
 };
-use crate::rows::row_sum;
+use crate::rows::{row_lanes, row_sum};
 use cubecl::prelude::*;
 
 /// Fused MXFP4 (`E2M1`, `k=32`, `UE8M0`) GEMV: `[M, K] × [B, K] -> [B, M]`.
 ///
-/// Bandwidth-tuned geometry: `CubeDim::new_2d(32, 8)` (8 warps/cube), **4 output rows per warp**
-/// so each `x` vector load is reused across 4 rows (`CubeCount::Static(M.div_ceil(32), B, 1)`).
+/// Bandwidth-tuned geometry: cubes of 256 units, with **4 outputs per row of the cube**, so each `x` vector
+/// load is reused across 4 of them.
 /// - `w_data`: `M * (K / 32)` `Vector<u32, Const<4>>` elements (16 bytes = 1 full 32-weight block).
 /// - `w_scales`: packed `UE8M0` bytes viewed as `u32` words (4 scales per word).
 /// - `x`: `B * (K / 4)` `Vector<f32, Const<4>>` activations.
@@ -25,6 +25,7 @@ pub fn gemv_mxfp4_kernel(
     m: u32,
     k: u32,
 ) {
+    let lanes = row_lanes().comptime();
     let row0 = (CUBE_POS_X * CUBE_DIM_Y + UNIT_POS_Y) << 2u32;
     let row1 = row0 + 1u32;
     let row2 = row0 + 2u32;
@@ -97,7 +98,7 @@ pub fn gemv_mxfp4_kernel(
             + dot_mxfp4_word(w4_3.extract(3usize), x6, x7))
             * s3;
 
-        b += 32usize;
+        b += lanes;
     }
 
     let total0 = row_sum(acc0);
@@ -120,8 +121,7 @@ pub fn gemv_mxfp4_kernel(
 
 /// Fused MXFP8 (`E4M3FN`, `k=32`, `UE8M0`) GEMV: `[M, K] × [B, K] -> [B, M]`.
 ///
-/// Bandwidth-tuned geometry: `CubeDim::new_2d(32, 8)` (8 warps/cube), **2 output rows per warp**
-/// (`CubeCount::Static(M.div_ceil(16), B, 1)`).
+/// Bandwidth-tuned geometry: cubes of 256 units, with **2 outputs per row of the cube**.
 /// - `w_data`: `M * (K / 16)` `Vector<u32, Const<4>>` elements (2 float4-sized words = 32 FP8 weights/block).
 /// - `w_scales`: packed `UE8M0` bytes viewed as `u32` words.
 /// - `x`: `B * (K / 4)` `Vector<f32, Const<4>>` activations.
@@ -134,6 +134,7 @@ pub fn gemv_mxfp8_kernel(
     m: u32,
     k: u32,
 ) {
+    let lanes = row_lanes().comptime();
     let row0 = (CUBE_POS_X * CUBE_DIM_Y + UNIT_POS_Y) << 1u32;
     let row1 = row0 + 1u32;
     let batch = CUBE_POS_Y;
@@ -190,7 +191,7 @@ pub fn gemv_mxfp8_kernel(
             + dot_mxfp8_word(w1_hi.extract(3usize), x7))
             * s1;
 
-        b += 32usize;
+        b += lanes;
     }
 
     let total0 = row_sum(acc0);
@@ -205,7 +206,7 @@ pub fn gemv_mxfp8_kernel(
 
 /// Fused BF16 GEMV: `[M, K] × [B, K] -> [B, M]` (`K % 2 == 0`).
 ///
-/// Launch geometry: `CubeDim::new_2d(32, 4)`, `CubeCount::Static(M.div_ceil(4), B, 1)`.
+/// Launch geometry: cubes of 128 units, with an output per row of the cube.
 /// - `w_data`: `M * (K / 2)` `u32` words (each holds 2 BF16 values, low 16 bits first).
 #[cube(launch_unchecked)]
 pub fn gemv_bf16_kernel(
@@ -215,6 +216,7 @@ pub fn gemv_bf16_kernel(
     m: u32,
     k: u32,
 ) {
+    let lanes = row_lanes().comptime();
     let row = CUBE_POS_X * CUBE_DIM_Y + UNIT_POS_Y;
     let batch = CUBE_POS_Y;
     if row >= m {
@@ -233,7 +235,7 @@ pub fn gemv_bf16_kernel(
         let w1 = bf16_u16_to_f32_cube(word >> 16u32);
         let x_idx = x_base + (j << 1usize);
         acc += w0 * x[x_idx] + w1 * x[x_idx + 1usize];
-        j += 32usize;
+        j += lanes;
     }
 
     let total = row_sum(acc);

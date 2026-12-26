@@ -9,9 +9,9 @@
 
 use super::round::{FP8, e4m3_exponent, power};
 use crate::batch::attention::{PAGE, decode, encode};
-use crate::batch::{PLANES, ROW_WORDS, ROWS, Step, UNITS, arg};
+use crate::batch::{ROW_WORDS, ROWS, Step, UNITS, arg};
 use crate::ops::dequant::exp_neg_cube;
-use crate::rows::{row_count, row_max, row_sum};
+use crate::rows::{self, row_count, row_lanes, row_max, row_sum, rows_of};
 use cubecl::{prelude::*, server::Handle};
 
 /// Sizes of an index.
@@ -121,6 +121,8 @@ fn prepare_vectors(
     #[comptime] centered: bool,
     #[comptime] turned: bool,
 ) {
+    let lanes = row_lanes().comptime();
+    let step = comptime!(lanes as u32);
     let row = CUBE_POS_Y;
     if row >= header[ROWS] {
         terminate!();
@@ -134,7 +136,7 @@ fn prepare_vectors(
             let mut i = UNIT_POS_X;
             while i < n {
                 sum += keys[(at + i) as usize];
-                i += 32u32;
+                i += step;
             }
             mean = row_sum(sum) / (n as f32);
         }
@@ -143,7 +145,7 @@ fn prepare_vectors(
         while i < n {
             let v = keys[(at + i) as usize] - mean;
             square += v * v;
-            i += 32u32;
+            i += step;
         }
         let gain = 1.0f32 / f32::sqrt(row_sum(square) / (n as f32) + eps);
         let entry = (row * ROW_WORDS as u32) as usize;
@@ -157,7 +159,7 @@ fn prepare_vectors(
                 let v = key_channel(keys, factors, at, i, n, mean, gain);
                 let v = select(v < 0.0f32, -v, v);
                 high = select(v > high, v, high);
-                i += 32u32;
+                i += step;
             }
             let exponent = e4m3_exponent(row_max(high));
             let inverse = power(254u32 - exponent);
@@ -172,7 +174,7 @@ fn prepare_vectors(
                     codes |= encode(v * inverse, m, FP8);
                 }
                 pages[(to + word) as usize] = codes;
-                word += 32u32;
+                word += step;
             }
             if UNIT_POS_X == 0u32 {
                 pages[(to + words) as usize] = exponent << 23u32;
@@ -190,7 +192,7 @@ fn prepare_vectors(
                     v = v * cos + select(i % 2u32 == 1u32, 1.0f32, -1.0f32) * other * sin;
                 }
                 pages[(to + i) as usize] = u32::reinterpret(v);
-                i += 32u32;
+                i += step;
             }
         }
     } else {
@@ -201,7 +203,7 @@ fn prepare_vectors(
             let v = queries[(at + i) as usize];
             let v = select(v < 0.0f32, -v, v);
             high = select(v > high, v, high);
-            i += 32u32;
+            i += step;
         }
         let exponent = e4m3_exponent(row_max(high));
         let scale = power(exponent);
@@ -210,7 +212,7 @@ fn prepare_vectors(
         while i < n {
             let code = encode(queries[(at + i) as usize] * inverse, 0usize, FP8);
             queries[(at + i) as usize] = decode(code, 0usize, FP8) * scale;
-            i += 32u32;
+            i += step;
         }
     }
 }
@@ -236,6 +238,8 @@ fn pool_rows(
     #[comptime] dim: usize,
     #[comptime] group: usize,
 ) {
+    let lanes = row_lanes().comptime();
+    let step = comptime!(lanes as u32);
     let row = CUBE_POS_X;
     if row >= header[ROWS] {
         terminate!();
@@ -274,7 +278,7 @@ fn pool_rows(
                 values[t] += value * key;
                 scores[t] += gate * key;
             }
-            j += 32u32;
+            j += step;
         }
         let mut high = f32::new(-1e30f32);
         #[unroll]
@@ -364,6 +368,8 @@ fn score_tokens(
     #[comptime] complete: bool,
     #[comptime] masked: bool,
 ) {
+    let lanes = row_lanes().comptime();
+    let step = comptime!(lanes as u32);
     let row = CUBE_POS_Y;
     if row >= header[ROWS] {
         terminate!();
@@ -401,7 +407,7 @@ fn score_tokens(
                     dots[h] += queries[(i + h as u32 * n) as usize] * k;
                 }
             }
-            word += 32u32;
+            word += step;
         }
         scale = f32::reinterpret(pages[(key + words) as usize]);
     } else {
@@ -413,7 +419,7 @@ fn score_tokens(
             for h in 0..heads {
                 dots[h] += queries[(line + i + h as u32 * n) as usize] * k;
             }
-            i += 32u32;
+            i += step;
         }
     }
     let own = row * weights_stride + weights_at;
@@ -542,6 +548,7 @@ fn select_tokens(
     area: u32,
     #[comptime] complete: bool,
 ) {
+    let planes = rows_of(UNITS).comptime();
     let row = CUBE_POS_X;
     if row >= header[ROWS] {
         terminate!();
@@ -557,7 +564,7 @@ fn select_tokens(
     let from = select(UNIT_POS * share < count, UNIT_POS * share, count);
     let to = select(from + share < count, from + share, count);
     // Alternate between two sets of sums, so a slow unit never reads the next round's values.
-    let mut sums = Shared::<[u32]>::new_slice(2 * PLANES);
+    let mut sums = Shared::<[u32]>::new_slice(2 * planes);
     let mut threshold = 0u32;
     for n in 0..32u32 {
         let candidate = threshold | (0x8000_0000u32 >> n);
@@ -566,14 +573,14 @@ fn select_tokens(
             let bits = sortable(scores[(line + t) as usize]);
             above += select(bits >= candidate, 1u32, 0u32);
         }
-        let set = (n % 2u32) as usize * PLANES;
+        let set = (n % 2u32) as usize * planes;
         let own = row_count(above);
         if UNIT_POS_X == 0u32 {
             sums[set + UNIT_POS_Y as usize] = own;
         }
         sync_cube();
         let mut total = 0u32;
-        for plane in 0..PLANES {
+        for plane in 0..planes {
             total += sums[set + plane];
         }
         threshold = select(total >= picks, candidate, threshold);
@@ -630,9 +637,9 @@ pub struct IndexBuffers {
 }
 
 impl IndexBuffers {
-    /// Scores per row for sequences of up to `context` tokens. Cubes write them in groups.
+    /// Scores per row for sequences of up to `context` tokens.
     pub fn stride(context: usize) -> usize {
-        context.next_multiple_of(PLANES)
+        context.next_multiple_of(8)
     }
 }
 
@@ -716,7 +723,7 @@ pub fn keep_keys(
         prepare_vectors::launch_unchecked(
             c,
             CubeCount::Static(1 + vectors as u32, capacity as u32, 1),
-            CubeDim::new_1d(32),
+            rows::single(c),
             s.header_arg(),
             s.rows_arg(),
             ids(),
@@ -741,7 +748,7 @@ pub fn keep_keys(
             pool_rows::launch_unchecked(
                 c,
                 CubeCount::Static(capacity as u32, 1, 1),
-                CubeDim::new_2d(32, PLANES as u32),
+                rows::cube(c, UNITS),
                 s.header_arg(),
                 s.rows_arg(),
                 ids(),
@@ -788,7 +795,7 @@ pub fn pick_keys(
         select_tokens::launch_unchecked(
             c,
             CubeCount::Static(capacity as u32, 1, 1),
-            CubeDim::new_2d(32, PLANES as u32),
+            rows::cube(c, UNITS),
             s.header_arg(),
             s.rows_arg(),
             arg(scores, capacity * stride),
@@ -800,11 +807,12 @@ pub fn pick_keys(
             i.complete,
         );
     };
+    let cubes = compared.div_ceil(rows::rows(c, UNITS));
     unsafe {
         score_tokens::launch_unchecked(
             c,
-            CubeCount::Static(compared.div_ceil(PLANES) as u32, capacity as u32, 1),
-            CubeDim::new_2d(32, PLANES as u32),
+            CubeCount::Static(cubes as u32, capacity as u32, 1),
+            rows::cube(c, UNITS),
             s.header_arg(),
             s.rows_arg(),
             ids(),

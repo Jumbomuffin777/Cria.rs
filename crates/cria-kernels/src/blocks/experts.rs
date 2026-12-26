@@ -8,14 +8,14 @@ use crate::batch::moe::{
     ABSENT, ExpertBuffers, ExpertGeometry, TILE, add_four, block_scale, code_table, decode_four,
     group_picks, open_tile, tile_count, tile_words,
 };
-use crate::batch::{PLANES, ROWS, Step, UNITS, arg};
+use crate::batch::{ROWS, Step, UNITS, arg};
 use crate::ops::dequant::{bf16_u16_to_f32_cube, e4m3_byte_to_f32_cube, exp_neg_cube};
 use crate::recurrent::softplus_cube;
-use crate::rows::row_sum;
+use crate::rows::{self, row_lanes, row_sum};
 use cubecl::{prelude::*, server::Handle};
 
-/// Planes per cube.
-const EXPERT_PLANES: usize = 4;
+/// Units per cube.
+const EXPERT_UNITS: usize = 128;
 
 const MXFP4: u32 = 0;
 const NVFP4: u32 = 1;
@@ -180,6 +180,8 @@ fn hidden_tiles(
     #[comptime] gated: bool,
     #[comptime] kind: u32,
 ) {
+    let lanes = row_lanes().comptime();
+    let step = comptime!(lanes as u32);
     // The table needs all planes, also those without a row.
     let table = code_table();
     let first = (CUBE_POS_X * CUBE_DIM_Y + UNIT_POS_Y) * run as u32;
@@ -249,7 +251,7 @@ fn hidden_tiles(
                 }
             }
         }
-        j += 32u32;
+        j += step;
     }
     #[unroll]
     for i in 0..tile {
@@ -289,6 +291,8 @@ fn output_tiles(
     #[comptime] block: usize,
     #[comptime] format: u32,
 ) {
+    let lanes = row_lanes().comptime();
+    let step = comptime!(lanes as u32);
     let table = code_table();
     let first = (CUBE_POS_X * CUBE_DIM_Y + UNIT_POS_Y) * run as u32;
     let t = CUBE_POS_Y;
@@ -337,7 +341,7 @@ fn output_tiles(
                 }
             }
         }
-        j += 32u32;
+        j += step;
     }
     #[unroll]
     for i in 0..tile {
@@ -436,7 +440,7 @@ pub fn choose(
         choose_rows::launch_unchecked(
             c,
             CubeCount::Static(capacity as u32, 1, 1),
-            CubeDim::new_2d(32, PLANES as u32),
+            rows::cube(c, UNITS),
             s.header_arg(),
             arg(logits, capacity * n),
             bias,
@@ -486,9 +490,9 @@ pub fn run_experts(
     let (up, up_scales) = plane(&e.up);
     let (gate, gate_scales) = plane(e.gate.as_ref().unwrap_or(&e.up));
     let (down, down_scales) = plane(&e.down);
-    let dim = CubeDim::new_2d(32, EXPERT_PLANES as u32);
-    let cubes = |rows: usize| {
-        let x = rows.div_ceil(EXPERT_PLANES * g.run);
+    let dim = rows::cube(c, EXPERT_UNITS);
+    let cubes = |outputs: usize| {
+        let x = outputs.div_ceil(rows::rows(c, EXPERT_UNITS) * g.run);
         CubeCount::Static(x as u32, picks as u32, 1)
     };
     let tile = if g.grouped { TILE } else { 1 };
@@ -504,7 +508,7 @@ pub fn run_experts(
             group_picks::launch_unchecked(
                 c,
                 CubeCount::Static(1, 1, 1),
-                CubeDim::new_2d(32, PLANES as u32),
+                rows::cube(c, UNITS),
                 s.header_arg(),
                 arg(&b.slots, picks),
                 tiles(),

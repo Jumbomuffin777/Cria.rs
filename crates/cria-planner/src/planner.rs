@@ -783,6 +783,28 @@ mod tests {
     }
 
     #[test]
+    fn every_model_can_be_planned_for_one_request_and_for_many() {
+        let hw = HardwareRecipe::from_file("../../recipes/hardware/nvidia-sm89-ada.toml").unwrap();
+        let topo = MemoryTopology::from_simulated_vram(&[4 << 40], 64 << 30, 16.);
+        let mut planned = 0;
+        for file in std::fs::read_dir("../../recipes/models").unwrap() {
+            let model = ModelRecipe::from_file(file.unwrap().path()).unwrap();
+            for slots in [1, 3] {
+                let req = PlanRequest {
+                    context_len: model.dimensions.max_position_embeddings.min(4096),
+                    slots,
+                    ..Default::default()
+                };
+                let quant = QuantRecipe::native();
+                let plan = build_auto_plan(&model, &quant, &hw, &topo, &req, None).unwrap();
+                assert!(plan.fits_core_in_vram, "{}", model.meta.id);
+                planned += 1;
+            }
+        }
+        assert!(planned >= 24);
+    }
+
+    #[test]
     fn qwen4_state_is_charged_to_vram() {
         let load = |path: &str| std::fs::read_to_string(format!("../../recipes/{path}")).unwrap();
         let model = ModelRecipe::from_toml_str(&load("models/qwen4-35b-a3b.toml")).unwrap();

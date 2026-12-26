@@ -5,9 +5,10 @@
 //! certain row. Drafted rows leave only their inputs behind, and the next step replays the accepted
 //! ones.
 
-use super::{PLANES, ROWS, SEGMENT_WORDS, SEGMENTS, Step, UNITS, arg, cube_sum};
+use super::{ROWS, SEGMENT_WORDS, SEGMENTS, Step, UNITS, arg, cube_sum};
 use crate::ops::dequant::{exp_neg_cube, silu_f32_cube};
 use crate::recurrent::{DeltaNetWeights, LexicalWeights, softplus_cube};
+use crate::rows::{self, rows_of};
 use cubecl::{prelude::*, server::Handle};
 
 /// Inputs per unit and row that a convolution window keeps: query, key and value channel.
@@ -42,6 +43,7 @@ fn delta_rows(
     #[comptime] taps: usize,
     #[comptime] drafts: usize,
 ) {
+    let planes = rows_of(2 * dv).comptime();
     let segment = CUBE_POS_Y;
     if segment >= header[SEGMENTS] {
         terminate!();
@@ -97,7 +99,7 @@ fn delta_rows(
     let mut squares = Shared::<[f32]>::new_slice(6usize);
     let mut shared_q = Shared::<[f32]>::new_slice(keys);
     let mut shared_k = Shared::<[f32]>::new_slice(keys);
-    let mut partial = Shared::<[f32]>::new_slice(dv / 16);
+    let mut partial = Shared::<[f32]>::new_slice(planes);
     let root = f32::sqrt(dk as f32);
 
     for t in 0..replay + rows {
@@ -284,7 +286,7 @@ pub fn delta_step(
         delta_rows::launch_unchecked(
             c,
             CubeCount::Static(w.value_heads as u32, segments as u32, 1),
-            CubeDim::new_2d(32, (w.value_dim / 16) as u32),
+            rows::cube(c, 2 * w.value_dim),
             s.header_arg(),
             s.segments_arg(),
             arg(proj, capacity * columns),
@@ -325,11 +327,12 @@ fn lexical_gates(
     streams: u32,
     eps: f32,
 ) {
+    let planes = rows_of(UNITS).comptime();
     let row = CUBE_POS_Y;
     if row >= header[ROWS] {
         terminate!();
     }
-    let mut partial = Shared::<[f32]>::new_slice(3 * PLANES);
+    let mut partial = Shared::<[f32]>::new_slice(3 * planes);
     let b = CUBE_POS_X;
     let stream = (row * streams + b) * h;
     let key = row * (streams + 1u32) * h + b * h;
@@ -348,8 +351,8 @@ fn lexical_gates(
     }
     let width = h as f32;
     let ik = 1.0f32 / f32::sqrt(cube_sum(&mut partial, 0, kk) / width + eps);
-    let iq = 1.0f32 / f32::sqrt(cube_sum(&mut partial, PLANES, qq) / width + eps);
-    let raw = cube_sum(&mut partial, 2 * PLANES, kq) * ik * iq / f32::sqrt(width);
+    let iq = 1.0f32 / f32::sqrt(cube_sum(&mut partial, planes, qq) / width + eps);
+    let raw = cube_sum(&mut partial, 2 * planes, kq) * ik * iq / f32::sqrt(width);
     let magnitude = select(raw < 0.0f32, -raw, raw);
     let root = f32::sqrt(select(magnitude < 0.000001f32, 0.000001f32, magnitude));
     let signed = select(raw < 0.0f32, -root, select(raw > 0.0f32, root, 0.0f32));
@@ -478,7 +481,7 @@ pub fn lexical_step(
         lexical_gates::launch_unchecked(
             c,
             CubeCount::Static(b as u32, capacity as u32, 1),
-            CubeDim::new_2d(32, PLANES as u32),
+            rows::cube(c, UNITS),
             s.header_arg(),
             arg(x, capacity * n),
             arg(proj, capacity * (n + h)),

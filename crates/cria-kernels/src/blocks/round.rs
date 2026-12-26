@@ -1,8 +1,8 @@
 //! Rounding to small formats in blocks, for models that were trained with rounded activations.
 
 use crate::batch::attention::{decode, encode};
-use crate::batch::{ROWS, Step, arg};
-use crate::rows::row_max;
+use crate::batch::{ROWS, Step, UNITS, arg};
+use crate::rows::{self, row_lanes, row_max};
 use cubecl::{prelude::*, server::Handle};
 
 pub(super) const FP8: u32 = 2;
@@ -43,6 +43,18 @@ pub(super) fn size(x: f32) -> f32 {
     select(x < 0.0f32, -x, x)
 }
 
+/// Size of the largest of the first `n` numbers.
+#[cube]
+pub(super) fn largest(v: &Array<f32>, #[comptime] n: usize) -> f32 {
+    let mut high = size(v[0]);
+    #[unroll]
+    for m in 1..n {
+        let own = size(v[m]);
+        high = select(own > high, own, high);
+    }
+    high
+}
+
 /// E2M1 code of a number, rounded to even. Larger ones become six.
 #[cube]
 pub(super) fn encode_e2m1(x: f32) -> u32 {
@@ -71,25 +83,37 @@ pub(super) fn decode_e2m1(code: u32) -> f32 {
     select((code & 8u32) == 8u32, -v, v)
 }
 
-/// One block of one row. A lane takes one value.
+/// One block of one row. The lanes share its values.
 #[cube(launch_unchecked)]
 fn round_rows(header: &[u32], x: &mut [f32], n: u32, least: f32, #[comptime] four_bit: bool) {
+    let lanes = row_lanes().comptime();
     let row = CUBE_POS_Y;
     let block = CUBE_POS_X * CUBE_DIM_Y + UNIT_POS_Y;
     if row >= header[ROWS] || block * BLOCK as u32 >= n {
         terminate!();
     }
+    let per = comptime!(BLOCK / lanes);
     let at = (row * n + block * BLOCK as u32 + UNIT_POS_X) as usize;
-    let v = x[at];
-    let high = row_max(size(v));
+    let mut v = Array::<f32>::new(per);
+    #[unroll]
+    for m in 0..per {
+        v[m] = x[at + m * lanes];
+    }
+    let high = row_max(largest(&v, per));
     let high = select(high > least, high, least);
     if four_bit {
         let scale = power(e2m1_exponent(high));
-        x[at] = decode_e2m1(encode_e2m1(v / scale)) * scale;
+        #[unroll]
+        for m in 0..per {
+            x[at + m * lanes] = decode_e2m1(encode_e2m1(v[m] / scale)) * scale;
+        }
     } else {
         let scale = power(e4m3_exponent(high));
-        let code = encode(v / scale, 0usize, FP8);
-        x[at] = decode(code, 0usize, FP8) * scale;
+        #[unroll]
+        for m in 0..per {
+            let code = encode(v[m] / scale, 0usize, FP8);
+            x[at + m * lanes] = decode(code, 0usize, FP8) * scale;
+        }
     }
 }
 
@@ -102,8 +126,8 @@ pub enum Rounding {
 
 /// Round `[capacity, n]` values in place.
 pub fn round(c: &Client, s: &Step, capacity: usize, to: Rounding, x: &Handle, n: usize) {
-    const PLANES: usize = 8;
     assert!(n.is_multiple_of(BLOCK));
+    let cubes = (n / BLOCK).div_ceil(rows::rows(c, UNITS));
     let least = match to {
         // The models were trained with these limits.
         Rounding::E4m3 => 1e-4,
@@ -112,8 +136,8 @@ pub fn round(c: &Client, s: &Step, capacity: usize, to: Rounding, x: &Handle, n:
     unsafe {
         round_rows::launch_unchecked(
             c,
-            CubeCount::Static((n / BLOCK).div_ceil(PLANES) as u32, capacity as u32, 1),
-            CubeDim::new_2d(BLOCK as u32, PLANES as u32),
+            CubeCount::Static(cubes as u32, capacity as u32, 1),
+            rows::cube(c, UNITS),
             s.header_arg(),
             arg(x, capacity * n),
             n as u32,

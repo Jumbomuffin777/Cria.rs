@@ -5,6 +5,7 @@
 pub mod answer;
 pub mod blocks;
 pub mod chat;
+mod device_memory;
 pub mod executor;
 pub mod expert_cache;
 pub mod gpu_engine;

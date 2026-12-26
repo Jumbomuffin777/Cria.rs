@@ -64,8 +64,12 @@ pub struct TuneDevice {
 
 impl TuneDevice {
     pub fn new(gpu: &GpuDeviceInfo, backend: &str) -> Self {
+        let device = match gpu.device_id {
+            Some(id) => format!("{} ({id:04x})", gpu.name),
+            None => gpu.name.clone(),
+        };
         Self {
-            device: gpu.name.clone(),
+            device,
             backend: backend.into(),
             driver: gpu.driver_version.clone().unwrap_or_default(),
             kernels: format!("{:016x}", cria_kernels::batch::kernel_revision()),
@@ -170,6 +174,9 @@ impl TuneCache {
 
     /// Store new winners, and drop those of older drivers and kernels on this device.
     pub fn store(&mut self, winners: &[(Operation, Winner)]) -> Result<(), RuntimeError> {
+        if winners.is_empty() {
+            return Ok(());
+        }
         let d = &self.device;
         let change = self.db.transaction().map_err(failed)?;
         change

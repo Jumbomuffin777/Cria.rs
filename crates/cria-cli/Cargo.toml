@@ -39,8 +39,16 @@ name = "qwen4_v04_slots"
 path = "../../tests/qwen4_v04_slots.rs"
 
 [[test]]
+name = "rows_on_devices"
+path = "../../tests/rows_on_devices.rs"
+
+[[test]]
 name = "blocks_v05_parity"
 path = "../../tests/blocks_v05_parity.rs"
+
+[[test]]
+name = "blocks_real_parity"
+path = "../../tests/blocks_real_parity.rs"
 
 [[test]]
 name = "qwen4_real_parity"

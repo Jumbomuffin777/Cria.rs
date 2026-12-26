@@ -1,5 +1,5 @@
 //! Device-side decode primitives. All dimensions are element counts.
-use crate::rows::row_sum;
+use crate::rows::{self, row_lanes, row_sum};
 use cubecl::{prelude::*, server::Handle};
 
 #[cube(launch_unchecked)]
@@ -77,6 +77,7 @@ fn prepare(
     pos: u32,
     eps: f32,
 ) {
+    let lanes = row_lanes().comptime();
     let key = CUBE_POS_X >= nq;
     let head = select(key, CUBE_POS_X - nq, CUBE_POS_X) as usize;
     let width = d as usize;
@@ -86,7 +87,7 @@ fn prepare(
     while j < width {
         let val = if key { k[start + j] } else { q[start + j] };
         ss += val * val;
-        j += 32usize;
+        j += lanes;
     }
     let inv = 1.0f32 / f32::sqrt(row_sum(ss) / (d as f32) + eps);
     let half = width / 2usize;
@@ -111,12 +112,13 @@ fn prepare(
             query[a] = u * cos - w * sin;
             query[b] = w * cos + u * sin;
         }
-        i += 32usize;
+        i += lanes;
     }
 }
 
 #[cube(launch_unchecked)]
 fn score(q: &[f32], kv: &[f32], scores: &mut [f32], nq: u32, nk: u32, d: u32, count: u32) {
+    let lanes = row_lanes().comptime();
     // Keep the time dimension on X to support sequences beyond the CUDA Y limit.
     let h = CUBE_POS_Y;
     let t = CUBE_POS_X;
@@ -126,7 +128,7 @@ fn score(q: &[f32], kv: &[f32], scores: &mut [f32], nq: u32, nk: u32, d: u32, co
     let mut j = UNIT_POS_X as usize;
     while j < d as usize {
         dot += q[q0 + j] * kv[k0 + j];
-        j += 32usize;
+        j += lanes;
     }
     let total = row_sum(dot);
     if UNIT_POS_X == 0u32 {
@@ -211,7 +213,7 @@ pub fn attention(
         prepare::launch_unchecked(
             client,
             CubeCount::Static((nq + nk) as u32, 1, 1),
-            CubeDim::new_1d(32),
+            rows::single(client),
             BufferArg::from_raw_parts(q, nq * d),
             BufferArg::from_raw_parts(k, nk * d),
             BufferArg::from_raw_parts(v, nk * d),
@@ -229,7 +231,7 @@ pub fn attention(
         score::launch_unchecked(
             client,
             CubeCount::Static(len as u32, nq as u32, 1),
-            CubeDim::new_1d(32),
+            rows::single(client),
             BufferArg::from_raw_parts(query, nq * d),
             BufferArg::from_raw_parts(cache.clone(), len * stride),
             BufferArg::from_raw_parts(scores.clone(), nq * len),
@@ -318,19 +320,20 @@ pub fn route(client: &Client, logits: Handle, n: usize, k: usize) -> (Handle, Ha
 
 #[cube(launch_unchecked)]
 fn group_norm(x: &[f32], w: &[f32], out: &mut [f32], width: u32, eps: f32) {
+    let lanes = row_lanes().comptime();
     let start = (CUBE_POS_X * width) as usize;
     let mut j = UNIT_POS_X as usize;
     let mut ss = 0.0f32;
     while j < width as usize {
         let v = x[start + j];
         ss += v * v;
-        j += 32usize;
+        j += lanes;
     }
     let inv = 1.0f32 / f32::sqrt(row_sum(ss) / (width as f32) + eps);
     let mut i = UNIT_POS_X as usize;
     while i < width as usize {
         out[start + i] = x[start + i] * inv * w[start + i];
-        i += 32usize;
+        i += lanes;
     }
 }
 
@@ -341,7 +344,7 @@ pub fn normalize(c: &Client, x: Handle, w: Handle, b: usize, h: usize, eps: f32)
         group_norm::launch_unchecked(
             c,
             CubeCount::Static(b as u32, 1, 1),
-            CubeDim::new_1d(32),
+            rows::single(c),
             BufferArg::from_raw_parts(x, n),
             BufferArg::from_raw_parts(w, n),
             BufferArg::from_raw_parts(out.clone(), n),

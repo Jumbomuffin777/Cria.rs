@@ -7,10 +7,10 @@
 
 use super::window::{close_window, has_channel, keep_inputs, open_window, own_channel, take_in};
 use crate::batch::recurrent::{Place, StateBuffer};
-use crate::batch::{PLANES, SEGMENT_WORDS, SEGMENTS, Step, UNITS, arg};
+use crate::batch::{SEGMENT_WORDS, SEGMENTS, Step, UNITS, arg};
 use crate::ops::dequant::exp_neg_cube;
 use crate::recurrent::softplus_cube;
-use crate::rows::row_sum;
+use crate::rows::{self, row_lanes, row_sum, rows_of};
 use cubecl::{prelude::*, server::Handle};
 
 /// Added to the squared length of keys and queries.
@@ -59,13 +59,14 @@ fn channel_of(
     )
 }
 
-/// Load a key or query of length `32 * parts` from the shared channels, and bring it to length one.
+/// Load a key or query from the shared channels, `parts` values per lane, and bring it to length one.
 #[cube]
 fn unit_vector(to: &mut Array<f32>, mixed: &Shared<[f32]>, from: u32, #[comptime] parts: usize) {
+    let lanes = row_lanes().comptime();
     let mut square = 0.0f32;
     #[unroll]
     for m in 0..parts {
-        let v = mixed[(from + UNIT_POS_X + (32 * m) as u32) as usize];
+        let v = mixed[(from + UNIT_POS_X + (lanes * m) as u32) as usize];
         to[m] = v;
         square += v * v;
     }
@@ -101,7 +102,10 @@ fn delta_rows(
     #[comptime] taps: usize,
     #[comptime] drafts: usize,
     #[comptime] heads_first: bool,
+    #[comptime] units: usize,
 ) {
+    let lanes = row_lanes().comptime();
+    let planes = rows_of(units).comptime();
     let segment = CUBE_POS_Y;
     if segment >= header[SEGMENTS] {
         terminate!();
@@ -116,7 +120,7 @@ fn delta_rows(
     let kept = replay + segments[at + 5];
 
     let channels = comptime!((steps + 1) * keys + steps * dv);
-    let own = comptime!(((steps + 1) * keys + steps * dv).div_ceil(UNITS));
+    let own = comptime!(((steps + 1) * keys + steps * dv).div_ceil(units));
     let count = channels as u32;
     let gates = heads * dv as u32;
     let all = (steps + 1) as u32 * key_heads * keys as u32 + steps as u32 * gates;
@@ -133,7 +137,7 @@ fn delta_rows(
     let mut weight = Array::<f32>::new(own * taps);
     #[unroll]
     for m in 0..own {
-        let k = own_channel(count, m);
+        let k = own_channel(count, m, units);
         let from = channel_of(k, h, group, key_heads, heads, keys, dv, steps, heads_first);
         column[m] = from;
         #[unroll]
@@ -141,11 +145,11 @@ fn delta_rows(
             weight[m * taps + p] = conv[from as usize * taps + p];
         }
     }
-    open_window(&mut past, state, window, count, own, taps);
+    open_window(&mut past, state, window, count, own, taps, units);
 
     // A plane has some rows of the matrix, and a lane some of their columns.
-    let per = comptime!(dv / PLANES);
-    let parts = comptime!(keys / 32usize);
+    let per = comptime!(dv / planes);
+    let parts = comptime!(keys / lanes);
     let mine = UNIT_POS_Y * per as u32;
     let base = slot * stride + matrices + (h * dv as u32 + mine) * keys as u32 + UNIT_POS_X;
     let mut matrix = Array::<f32>::new(per * parts);
@@ -153,7 +157,7 @@ fn delta_rows(
     for c in 0..per {
         #[unroll]
         for m in 0..parts {
-            matrix[c * parts + m] = state[(base + (c * keys + 32 * m) as u32) as usize];
+            matrix[c * parts + m] = state[(base + (c * keys + lanes * m) as u32) as usize];
         }
     }
     let rate = head[(2u32 * h) as usize];
@@ -171,7 +175,7 @@ fn delta_rows(
         let set = (t % 2u32) * count;
         #[unroll]
         for m in 0..own {
-            let k = own_channel(count, m);
+            let k = own_channel(count, m, units);
             // Gates come first in a projected row.
             let raw = if live {
                 proj[(line + gates + column[m]) as usize]
@@ -179,7 +183,7 @@ fn delta_rows(
                 state[(saved + k) as usize]
             };
             let y = take_in(&mut past, &weight, raw, 0.0f32, m, taps);
-            if has_channel(count, m) {
+            if has_channel(count, m, units) {
                 mixed[(set + k) as usize] = y;
             }
         }
@@ -235,7 +239,7 @@ fn delta_rows(
                 sum += matrix[c * parts + m] * key[m];
             }
             let y = row_sum(sum) / root;
-            if live && UNIT_POS_X == c as u32 {
+            if live && UNIT_POS_X == (c % lanes) as u32 {
                 out[(row * gates + h * dv as u32 + mine + c as u32) as usize] = y;
             }
         }
@@ -245,16 +249,16 @@ fn delta_rows(
             for c in 0..per {
                 #[unroll]
                 for m in 0..parts {
-                    state[(base + (c * keys + 32 * m) as u32) as usize] = matrix[c * parts + m];
+                    state[(base + (c * keys + lanes * m) as u32) as usize] = matrix[c * parts + m];
                 }
             }
-            close_window(state, window, &past, count, own, taps);
+            close_window(state, window, &past, count, own, taps, units);
         }
         // Replayed inputs were read before the barrier above, so they can be overwritten. Without
         // drafts every row is certain, and this never happens.
         if t >= kept {
             let saved = pending + (t - kept) * entry_len;
-            keep_inputs(state, saved, &past, count, own, taps);
+            keep_inputs(state, saved, &past, count, own, taps, units);
             if UNIT_POS == 0u32 {
                 state[(saved + count) as usize] = fade;
                 #[unroll]
@@ -316,8 +320,8 @@ impl DeltaShape {
 
     /// Whether the kernel can divide the block between its units.
     pub fn is_supported(&self) -> bool {
-        self.value_dim.is_multiple_of(PLANES)
-            && self.value_dim <= 32 * PLANES
+        self.value_dim.is_multiple_of(8)
+            && self.value_dim <= UNITS
             && self.key_dim.is_multiple_of(32)
     }
 }
@@ -347,11 +351,12 @@ pub fn delta_product(
     out: &Handle,
 ) {
     assert!(d.is_supported());
+    let units = rows::sharing(c, UNITS, d.value_dim);
     unsafe {
         delta_rows::launch_unchecked(
             c,
             CubeCount::Static(d.value_heads as u32, segments as u32, 1),
-            CubeDim::new_2d(32, PLANES as u32),
+            rows::cube(c, units),
             s.header_arg(),
             s.segments_arg(),
             arg(proj, capacity * d.columns()),
@@ -372,6 +377,7 @@ pub fn delta_product(
             d.taps,
             state.drafts,
             d.heads_first,
+            units,
         );
     }
 }

@@ -1,23 +1,22 @@
 //! Short causal convolutions inside the kernels of recurrent blocks.
 //!
-//! A cube runs one head, which reads `count` channels. Every unit owns each 256th of them. It keeps
-//! their last `taps` inputs in registers for a whole segment, oldest first.
+//! A cube runs one head, which reads `count` channels. They are dealt out to its `units` units, which keep
+//! the last `taps` inputs of theirs in registers for a whole segment, oldest first.
 
-use crate::batch::UNITS;
 use crate::ops::dequant::silu_f32_cube;
 use cubecl::prelude::*;
 
 /// Channel `m` of this unit. Units without one repeat the first channel, and must not store it.
 #[cube]
-pub(super) fn own_channel(count: u32, #[comptime] m: usize) -> u32 {
-    let k = UNIT_POS + (m * UNITS) as u32;
+pub(super) fn own_channel(count: u32, #[comptime] m: usize, #[comptime] units: usize) -> u32 {
+    let k = UNIT_POS + (m * units) as u32;
     select(k < count, k, 0u32)
 }
 
 /// Whether this unit has a channel `m`.
 #[cube]
-pub(super) fn has_channel(count: u32, #[comptime] m: usize) -> bool {
-    UNIT_POS + ((m * UNITS) as u32) < count
+pub(super) fn has_channel(count: u32, #[comptime] m: usize, #[comptime] units: usize) -> bool {
+    UNIT_POS + ((m * units) as u32) < count
 }
 
 /// Load the last inputs of all own channels. The first [`take_in`] drops entry 0.
@@ -29,10 +28,11 @@ pub(super) fn open_window(
     count: u32,
     #[comptime] own: usize,
     #[comptime] taps: usize,
+    #[comptime] units: usize,
 ) {
     #[unroll]
     for m in 0..own {
-        let k = own_channel(count, m);
+        let k = own_channel(count, m, units);
         #[unroll]
         for p in 0..taps - 1 {
             past[m * taps + p + 1] = state[(window + p as u32 * count + k) as usize];
@@ -72,11 +72,12 @@ pub(super) fn close_window(
     count: u32,
     #[comptime] own: usize,
     #[comptime] taps: usize,
+    #[comptime] units: usize,
 ) {
     #[unroll]
     for m in 0..own {
-        if has_channel(count, m) {
-            let k = own_channel(count, m);
+        if has_channel(count, m, units) {
+            let k = own_channel(count, m, units);
             #[unroll]
             for p in 0..taps - 1 {
                 state[(window + p as u32 * count + k) as usize] = past[m * taps + p + 1];
@@ -94,11 +95,12 @@ pub(super) fn keep_inputs(
     count: u32,
     #[comptime] own: usize,
     #[comptime] taps: usize,
+    #[comptime] units: usize,
 ) {
     #[unroll]
     for m in 0..own {
-        if has_channel(count, m) {
-            let k = own_channel(count, m);
+        if has_channel(count, m, units) {
+            let k = own_channel(count, m, units);
             state[(saved + k) as usize] = past[m * taps + taps - 1];
         }
     }

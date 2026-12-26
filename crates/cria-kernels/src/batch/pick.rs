@@ -3,6 +3,7 @@
 
 use super::{OUTPUTS, Step, UNITS, arg};
 use crate::ops::dequant::exp_neg_cube;
+use crate::rows;
 use cubecl::{prelude::*, server::Handle};
 
 /// Parts of the vocabulary that are searched side by side.
@@ -73,7 +74,7 @@ pub fn pick(c: &Client, s: &Step, capacity: usize, logits: &Handle, vocab: usize
         pick_tokens::launch_unchecked(
             c,
             CubeCount::Static(PARTS as u32, capacity as u32, 1),
-            CubeDim::new_2d(32, (UNITS / 32) as u32),
+            rows::cube(c, UNITS),
             s.header_arg(),
             arg(logits, capacity * vocab),
             arg(out, capacity * PICK_WORDS),

@@ -3,9 +3,9 @@
 
 use super::gemm::ROW_GROUP;
 use super::moe::ABSENT;
-use super::{OUTPUTS, PLANES, ROWS, Step, UNITS, arg, cube_sum};
+use super::{OUTPUTS, ROWS, Step, UNITS, arg, cube_sum};
 use crate::ops::dequant::{bf16_u16_to_f32_cube, exp_neg_cube};
-use crate::rows::row_sum;
+use crate::rows::{self, row_lanes, row_sum, rows_of};
 use cubecl::{prelude::*, server::Handle};
 use std::cmp::min;
 
@@ -90,6 +90,7 @@ fn update_streams(
     #[comptime] norm: bool,
     #[comptime] gather: bool,
 ) {
+    let planes = rows_of(UNITS).comptime();
     let b = CUBE_POS_X;
     let entry = CUBE_POS_Y;
     let active = if gather {
@@ -105,7 +106,7 @@ fn update_streams(
     } else {
         entry
     };
-    let mut partial = Shared::<[f32]>::new_slice(PLANES);
+    let mut partial = Shared::<[f32]>::new_slice(planes);
     let stream = (row * streams + b) * h;
     let mut gate = 0.0f32;
     if comptime!(source == BLOCK || source == EXPERTS) {
@@ -177,6 +178,7 @@ fn collapse_streams(
     #[comptime] streams: usize,
     #[comptime] tile: usize,
 ) {
+    let lanes = row_lanes().comptime();
     let i = CUBE_POS_X * CUBE_DIM_Y + UNIT_POS_Y;
     let batch = CUBE_POS_Y * tile as u32;
     if i >= h || batch >= header[rows_at] {
@@ -221,7 +223,7 @@ fn collapse_streams(
                 }
             }
         }
-        j += 32usize;
+        j += lanes;
     }
     #[unroll]
     for t in 0..tile {
@@ -330,7 +332,7 @@ impl Streams {
             update_streams::launch_unchecked(
                 c,
                 CubeCount::Static(self.count as u32, capacity as u32, 1),
-                CubeDim::new_2d(32, PLANES as u32),
+                rows::cube(c, UNITS),
                 s.header_arg(),
                 s.outputs_arg(),
                 arg(delta, delta_len),
@@ -373,12 +375,13 @@ impl Streams {
     ) {
         assert!(up.scales.is_none() && up.k.is_multiple_of(4) && latent_width.is_multiple_of(4));
         let batches = capacity.div_ceil(tile);
+        let cubes = self.hidden.div_ceil(rows::rows(c, UNITS));
         let rows = batches * tile;
         unsafe {
             collapse_streams::launch_unchecked(
                 c,
-                CubeCount::Static(self.hidden.div_ceil(PLANES) as u32, batches as u32, 1),
-                CubeDim::new_2d(32, PLANES as u32),
+                CubeCount::Static(cubes as u32, batches as u32, 1),
+                rows::cube(c, UNITS),
                 s.header_arg(),
                 arg(&up.data, up.m * up.k / 4),
                 arg(latent, rows * latent_width / 4),

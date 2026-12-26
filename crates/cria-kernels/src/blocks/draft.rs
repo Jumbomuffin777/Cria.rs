@@ -1,6 +1,7 @@
 //! The input of layers that guess tokens.
 
-use crate::batch::{PLANES, ROWS, Step, UNITS, arg, cube_sum};
+use crate::batch::{ROWS, Step, UNITS, arg, cube_sum};
+use crate::rows::{self, rows_of};
 use cubecl::{prelude::*, server::Handle};
 
 /// Put the normalized embedding of a token next to a hidden state, which goes through its norm here.
@@ -16,13 +17,14 @@ fn join_rows(
     h: u32,
     eps: f32,
 ) {
+    let planes = rows_of(UNITS).comptime();
     let row = CUBE_POS_X;
     if row >= header[ROWS] {
         terminate!();
     }
     let from = sources[row as usize] * h;
     let to = 2u32 * row * h;
-    let mut partial = Shared::<[f32]>::new_slice(PLANES);
+    let mut partial = Shared::<[f32]>::new_slice(planes);
     let mut square = 0.0f32;
     let mut i = UNIT_POS;
     while i < h {
@@ -58,7 +60,7 @@ pub fn join(
         join_rows::launch_unchecked(
             c,
             CubeCount::Static(capacity as u32, 1, 1),
-            CubeDim::new_2d(32, PLANES as u32),
+            rows::cube(c, UNITS),
             s.header_arg(),
             arg(sources, capacity),
             arg(tokens, capacity * h),

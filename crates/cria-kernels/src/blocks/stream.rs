@@ -2,7 +2,8 @@
 //! side by side.
 
 use super::hyper::{OwnWeights, Waiting, weigh};
-use crate::batch::{OUTPUTS, PLANES, ROWS, Step, UNITS, arg, cube_sum};
+use crate::batch::{OUTPUTS, ROWS, Step, UNITS, arg, cube_sum};
+use crate::rows::{self, rows_of};
 use cubecl::{prelude::*, server::Handle};
 
 /// The stream after a block's output was added. `gain` normalizes the output, and `factors` weight its
@@ -52,6 +53,7 @@ fn advance_rows(
     #[comptime] shifted: bool,
     #[comptime] gather: bool,
 ) {
+    let planes = rows_of(UNITS).comptime();
     let entry = CUBE_POS_X;
     let active = if gather {
         header[OUTPUTS]
@@ -67,7 +69,7 @@ fn advance_rows(
         entry
     };
     let line = row * h;
-    let mut partial = Shared::<[f32]>::new_slice(2 * PLANES);
+    let mut partial = Shared::<[f32]>::new_slice(2 * planes);
     let mut gain = 1.0f32;
     if comptime!(add && normed) {
         let mut sum = 0.0f32;
@@ -91,7 +93,7 @@ fn advance_rows(
         i += UNITS as u32;
     }
     if read {
-        let inv = 1.0f32 / f32::sqrt(cube_sum(&mut partial, PLANES, sum) / (h as f32) + eps);
+        let inv = 1.0f32 / f32::sqrt(cube_sum(&mut partial, planes, sum) / (h as f32) + eps);
         let to = entry * h;
         let mut i = UNIT_POS;
         while i < h {
@@ -158,6 +160,7 @@ fn mix_rows(
     #[comptime] read: bool,
     #[comptime] gather: bool,
 ) {
+    let planes = rows_of(UNITS).comptime();
     let entry = CUBE_POS_X;
     let active = if gather {
         header[OUTPUTS]
@@ -176,7 +179,7 @@ fn mix_rows(
     let line = at * streams as u32;
     // Rows that are only gathered leave the streams as they are.
     let joins = comptime!(add && gather);
-    let mut partial = Shared::<[f32]>::new_slice(PLANES);
+    let mut partial = Shared::<[f32]>::new_slice(planes);
     let mut square = 0.0f32;
     let mut i = UNIT_POS;
     while i < h {
@@ -296,7 +299,7 @@ impl Stream {
         let vector = |v: Option<&Handle>, len: usize| v.map_or(arg(none, 1), |v| arg(v, len));
         let delta = added.map_or(arg(none, 1), |a| arg(a.delta, n));
         let cubes = CubeCount::Static(capacity as u32, 1, 1);
-        let dim = CubeDim::new_2d(32, PLANES as u32);
+        let dim = rows::cube(c, UNITS);
         if self.count > 1 {
             assert!(
                 gain.is_none() && shift.is_none(),

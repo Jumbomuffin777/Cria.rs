@@ -3,9 +3,9 @@
 //! One projection of the embeddings is added to all streams. Each stream has another one as a key, and
 //! takes up more the better it fits that key.
 
-use crate::batch::{PLANES, ROWS, Step, UNITS, arg};
+use crate::batch::{ROWS, Step, UNITS, arg};
 use crate::ops::dequant::exp_neg_cube;
-use crate::rows::row_sum;
+use crate::rows::{self, row_sum, rows_of};
 use cubecl::{prelude::*, server::Handle};
 
 /// Sums over all channels that a stream needs before it can change.
@@ -33,6 +33,7 @@ fn take_rows(
     eps: f32,
     #[comptime] normed: bool,
 ) {
+    let planes = rows_of(UNITS).comptime();
     let row = CUBE_POS_Y;
     let stream = CUBE_POS_X;
     if row >= header[ROWS] || present[row as usize] == 0u32 {
@@ -64,7 +65,7 @@ fn take_rows(
         sums[3] += key * factors[(own + i) as usize] * old * factors[(own + h + i) as usize];
         i += UNITS as u32;
     }
-    let mut parts = Shared::<[f32]>::new_slice(PLANES * SUMS);
+    let mut parts = Shared::<[f32]>::new_slice(planes * SUMS);
     let plane = UNIT_POS_Y as usize * SUMS;
     #[unroll]
     for i in 0..SUMS {
@@ -77,7 +78,7 @@ fn take_rows(
     #[unroll]
     for i in 0..SUMS {
         let mut total = 0.0f32;
-        for plane in 0..PLANES {
+        for plane in 0..planes {
             total += parts[plane * SUMS + i];
         }
         sums[i] = total;
@@ -135,7 +136,7 @@ pub fn take_up(
         take_rows::launch_unchecked(
             c,
             CubeCount::Static(streams as u32, capacity as u32, 1),
-            CubeDim::new_2d(32, PLANES as u32),
+            rows::cube(c, UNITS),
             s.header_arg(),
             arg(present, capacity),
             arg(products, capacity * (1 + streams) * h),

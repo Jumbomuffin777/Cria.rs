@@ -9,9 +9,9 @@ use super::attention::{PageShape, PageTable};
 use super::index::IndexShape;
 use super::round::{FP8, power};
 use crate::batch::attention::{PAGE, PageFormat, decode, encode, limit};
-use crate::batch::{PLANES, ROW_WORDS, ROWS, Step, UNITS, arg};
+use crate::batch::{ROW_WORDS, ROWS, Step, UNITS, arg};
 use crate::ops::dequant::{bf16_u16_to_f32_cube, exp_neg_cube};
-use crate::rows::{row_max, row_sum};
+use crate::rows::{self, row_lanes, row_max, row_sum};
 use cubecl::{prelude::*, server::Handle};
 
 /// Sizes of latent attention.
@@ -134,6 +134,8 @@ fn keep_rows(
     #[comptime] packing: usize,
     #[comptime] scaled: bool,
 ) {
+    let lanes = row_lanes().comptime();
+    let step = comptime!(lanes as u32);
     let row = CUBE_POS_Y;
     if row >= header[ROWS] {
         terminate!();
@@ -147,7 +149,7 @@ fn keep_rows(
     while i < n {
         let v = proj[(at + i) as usize];
         square += v * v;
-        i += 32u32;
+        i += step;
     }
     let gain = 1.0f32 / f32::sqrt(row_sum(square) / (n as f32) + eps);
     if keeps {
@@ -177,7 +179,7 @@ fn keep_rows(
                 let turned = select(i < latent, 0.0f32, v);
                 latent_high = select(own > latent_high, own, latent_high);
                 rotary_high = select(turned > rotary_high, turned, rotary_high);
-                i += 32u32;
+                i += step;
             }
             let latent_high = row_max(latent_high);
             let rotary_high = row_max(rotary_high);
@@ -201,7 +203,7 @@ fn keep_rows(
                 codes |= encode(v / scale, m, format);
             }
             pages[(to + word) as usize] = codes;
-            word += 32u32;
+            word += step;
         }
     } else {
         let to = row * source;
@@ -209,7 +211,7 @@ fn keep_rows(
         while i < n {
             sources[(to + i) as usize] =
                 proj[(at + i) as usize] * gain * factors[(factor + i) as usize];
-            i += 32u32;
+            i += step;
         }
     }
 }
@@ -265,6 +267,8 @@ fn head_rows(
     #[comptime] coded: bool,
     #[comptime] gated: bool,
 ) {
+    let lanes = row_lanes().comptime();
+    let step = comptime!(lanes as u32);
     let row = CUBE_POS_Y;
     let o = CUBE_POS_X * CUBE_DIM_Y + UNIT_POS_Y;
     if row >= header[ROWS] || o >= heads * m {
@@ -287,7 +291,7 @@ fn head_rows(
                 part += decode(word, i, FP8) * x[at + i];
             }
             sum += part * power(exponent & 0xFFu32);
-            j += 32u32;
+            j += step;
         }
     } else {
         let words = k / 2u32;
@@ -296,7 +300,7 @@ fn head_rows(
             let at = (from + 2u32 * j) as usize;
             sum += bf16_u16_to_f32_cube(word) * x[at];
             sum += f32::reinterpret(word & 0xFFFF_0000u32) * x[at + 1];
-            j += 32u32;
+            j += step;
         }
     }
     let mut y = row_sum(sum);
@@ -360,6 +364,8 @@ fn attend_rows(
     #[comptime] turns: usize,
     #[comptime] planes: usize,
 ) {
+    let lanes = row_lanes().comptime();
+    let step = comptime!(lanes as u32);
     let row = CUBE_POS_Y;
     if row >= header[ROWS] {
         terminate!();
@@ -395,7 +401,7 @@ fn attend_rows(
         for n in 0..loads {
             #[unroll]
             for m in 0..packing {
-                let i = (UNIT_POS_X + 32u32 * n as u32) * packing as u32 + m as u32;
+                let i = (UNIT_POS_X + step * n as u32) * packing as u32 + m as u32;
                 q[(h * loads + n) * packing + m] = x[(line + h as u32 * latent + i) as usize];
                 acc[(h * loads + n) * packing + m] = 0.0f32;
             }
@@ -403,7 +409,7 @@ fn attend_rows(
         let query = (row * heads + first_head + h as u32 + 1u32) * dim - rotary;
         #[unroll]
         for n in 0..turns {
-            let word = UNIT_POS_X + 32u32 * n as u32;
+            let word = UNIT_POS_X + step * n as u32;
             let inside = word < rotary_words;
             #[unroll]
             for m in 0..packing {
@@ -475,7 +481,7 @@ fn attend_rows(
         }
         #[unroll]
         for n in 0..loads {
-            let word = entry + UNIT_POS_X + 32u32 * n as u32;
+            let word = entry + UNIT_POS_X + step * n as u32;
             let word = load(pages, earlier, word, early, again);
             #[unroll]
             for m in 0..packing {
@@ -490,7 +496,7 @@ fn attend_rows(
         #[unroll]
         for n in 0..turns {
             // Lanes without a word multiply any other one with zero.
-            let word = UNIT_POS_X + 32u32 * n as u32;
+            let word = UNIT_POS_X + step * n as u32;
             let word = select(word < rotary_words, word, 0u32);
             let word = load(pages, earlier, entry + latent_words + word, early, again);
             #[unroll]
@@ -526,10 +532,10 @@ fn attend_rows(
 
     // Bring all planes to the same maximum, then add them in order.
     let plane = UNIT_POS_Y as usize;
-    let block = own * loads * packing * 32;
+    let block = own * loads * packing * lanes;
     let mut highs = Shared::<[f32]>::new_slice(planes * own);
     let mut sums = Shared::<[f32]>::new_slice(planes * own);
-    let mut parts = Shared::<[f32]>::new_slice(planes * own * loads * packing * 32);
+    let mut parts = Shared::<[f32]>::new_slice(planes * own * loads * packing * lanes);
     if UNIT_POS_X == 0u32 {
         #[unroll]
         for h in 0..own {
@@ -552,8 +558,8 @@ fn attend_rows(
         for n in 0..loads {
             #[unroll]
             for m in 0..packing {
-                let i = (UNIT_POS_X as usize + 32 * n) * packing + m;
-                parts[plane * block + h * loads * packing * 32 + i] =
+                let i = (UNIT_POS_X as usize + lanes * n) * packing + m;
+                parts[plane * block + h * loads * packing * lanes + i] =
                     acc[(h * loads + n) * packing + m] * shrink;
             }
         }
@@ -569,7 +575,7 @@ fn attend_rows(
             total += sums[p * own + h as usize];
         }
         x[(line + o) as usize] = value / total;
-        o += 32u32 * planes as u32;
+        o += step * planes as u32;
     }
 }
 
@@ -644,7 +650,7 @@ pub fn keep(
         keep_rows::launch_unchecked(
             c,
             CubeCount::Static(2, capacity as u32, 1),
-            CubeDim::new_1d(32),
+            rows::single(c),
             s.header_arg(),
             s.rows_arg(),
             arg(&table.ids, table.len),
@@ -704,11 +710,12 @@ pub fn head_products(
         None => arg(&w.data, 1),
     };
     let (values, width, first) = gates.unwrap_or((x, 1, 0));
+    let cubes = (heads * m).div_ceil(rows::rows(c, UNITS));
     unsafe {
         head_rows::launch_unchecked(
             c,
-            CubeCount::Static((heads * m).div_ceil(PLANES) as u32, capacity as u32, 1),
-            CubeDim::new_2d(32, PLANES as u32),
+            CubeCount::Static(cubes as u32, capacity as u32, 1),
+            rows::cube(c, UNITS),
             s.header_arg(),
             arg(&w.data, heads * m * k / if coded { 4 } else { 2 }),
             scales,
@@ -734,7 +741,18 @@ pub(super) fn split(c: &Client, heads: usize, n: usize) -> (usize, usize) {
     let fits = |&(own, planes): &(usize, usize)| {
         heads.is_multiple_of(own) && planes * own * (n + 2) * 4 <= room
     };
-    let sizes = [(4, 8), (2, 8), (4, 4), (2, 4), (1, 8), (1, 4), (1, 2)];
+    let most = rows::rows(c, UNITS);
+    let shares = [
+        (4, 1),
+        (2, 1),
+        (4, 2),
+        (2, 2),
+        (1, 1),
+        (1, 2),
+        (1, 4),
+        (1, 8),
+    ];
+    let sizes = shares.map(|(own, share)| (own, most / share));
     sizes.into_iter().find(fits).unwrap_or((1, 1))
 }
 
@@ -792,12 +810,13 @@ pub fn attend(
     let format = shape.format;
     let (heads, latent, packing) = (a.heads, a.latent, format.packing());
     let (own, planes) = split(c, heads, latent);
+    let lanes = rows::lanes(c);
     head_products(c, s, capacity, &w.queries, b.query, a.dim(), None, b.found);
     unsafe {
         attend_rows::launch_unchecked(
             c,
             CubeCount::Static((heads / own) as u32, capacity as u32, 1),
-            CubeDim::new_2d(32, planes as u32),
+            rows::cube(c, planes * lanes),
             s.header_arg(),
             s.rows_arg(),
             arg(&table.ids, table.len),
@@ -830,8 +849,8 @@ pub fn attend(
             b.first_run.is_some(),
             a.sink,
             own,
-            latent / 32 / packing,
-            (a.rotary / packing).div_ceil(32),
+            latent / lanes / packing,
+            (a.rotary / packing).div_ceil(lanes),
             planes,
         );
     }
