@@ -107,7 +107,6 @@ fn open_bundle(path: &Path, loops: LoopArgs) -> Result<Arc<OcpBundle>> {
 // Clippy complains.
 #[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
-#[allow(clippy::large_enum_variant)]
 enum Commands {
     /// Probe local GPUs (CUDA, Vulkan/Metal), CPU SIMD, RAM, and storage throughput.
     Probe {
