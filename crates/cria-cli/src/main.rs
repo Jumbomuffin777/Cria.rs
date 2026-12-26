@@ -1,6 +1,6 @@
 //! `cria` CLI entrypoint (`probe`, `pack`, `inspect`, `plan`, `bench`, `run`, `serve`).
 
-#[cfg(any(feature = "vulkan", feature = "cuda"))]
+#[cfg(feature = "gpu")]
 mod serve;
 
 use anyhow::{Context, Result, bail};
@@ -9,12 +9,12 @@ use cria_kernels::{
     BackendKind, detect_cpu_simd_isa, dot_mxfp4_row_scalar, dot_mxfp8_row_scalar, matvec_mxfp4_cpu,
     matvec_mxfp8_cpu, quant_scheme_for,
 };
-#[cfg(any(feature = "vulkan", feature = "cuda"))]
+#[cfg(feature = "gpu")]
 use cria_kernels::{
     launch_gemv_mxfp4, launch_gemv_mxfp8, launch_grouped_moe_down_reduce_mxfp4,
     launch_grouped_moe_gate_up_swiglu_mxfp4,
 };
-#[cfg(any(feature = "vulkan", feature = "cuda"))]
+#[cfg(feature = "gpu")]
 use cria_ocp::dequantize_tensor;
 use cria_ocp::{
     OcpBundle, PackOptions, PackReport, open_source, open_source_of, pack_bundle, plan_bundle,
@@ -25,14 +25,14 @@ use cria_planner::VulkanPlace;
 use cria_planner::{
     ExecutionPlan, MemoryTopology, PlanRequest, build_auto_plan, build_plan, probe_system,
 };
-#[cfg(any(feature = "vulkan", feature = "cuda"))]
+#[cfg(feature = "gpu")]
 use cria_planner::{GpuDeviceInfo, KvFormat, SystemProbe};
 use cria_recipes::{HardwareRecipe, ModelRecipe, QuantFormat, QuantRecipe};
 use cria_runtime::{
     ChatMessage, CriaTokenizer, HostBlocks, Limits, PAGE_TOKENS, Qwen4State, ReasoningEffort,
     ReferenceEngine, SlotConfig, SlotManager, Tuning, top1_argmax,
 };
-#[cfg(any(feature = "vulkan", feature = "cuda"))]
+#[cfg(feature = "gpu")]
 use cria_runtime::{
     DrafterChoice, GpuEngine, Request, Sampling, Serving, ServingOptions, SlotMetrics, SlotStatus,
     StepTimes, TieredExpertConfig, kl_divergence, open_planned, open_serving,
@@ -240,7 +240,7 @@ enum Commands {
         verify_parity: Option<PathBuf>,
     },
     /// Serve a bundle over HTTP with the chat APIs of OpenAI and Anthropic.
-    #[cfg(any(feature = "vulkan", feature = "cuda"))]
+    #[cfg(feature = "gpu")]
     Serve(serve::ServeArgs),
     /// Measure how a long prompt slows down other slots that are decoding.
     BenchServing {
@@ -782,7 +782,7 @@ fn main() -> Result<()> {
                 return Ok(());
             }
 
-            #[cfg(any(feature = "vulkan", feature = "cuda"))]
+            #[cfg(feature = "gpu")]
             {
                 let snapshot_bytes = checkpoint_mib
                     .checked_mul(1 << 20)
@@ -958,7 +958,7 @@ fn main() -> Result<()> {
                     );
                 }
             }
-            #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
+            #[cfg(not(feature = "gpu"))]
             {
                 let _ = (
                     plan,
@@ -980,7 +980,7 @@ fn main() -> Result<()> {
                 );
             }
         }
-        #[cfg(any(feature = "vulkan", feature = "cuda"))]
+        #[cfg(feature = "gpu")]
         Commands::BenchServing {
             bundle,
             text,
@@ -1015,7 +1015,7 @@ fn main() -> Result<()> {
             print_serving(&serving);
             bench_serving(&mut serving.slots, &ids, decoding, prefill, steps, answer)?;
         }
-        #[cfg(any(feature = "vulkan", feature = "cuda"))]
+        #[cfg(feature = "gpu")]
         Commands::BenchDrafts {
             bundle,
             backend,
@@ -1039,13 +1039,13 @@ fn main() -> Result<()> {
             let device = open_gpu(&backend, gpu)?;
             bench_drafts(&bundle, device, &options, max_tokens, rounds, temperature)?;
         }
-        #[cfg(any(feature = "vulkan", feature = "cuda"))]
+        #[cfg(feature = "gpu")]
         Commands::Serve(args) => serve::run(args)?,
-        #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
+        #[cfg(not(feature = "gpu"))]
         Commands::BenchDrafts { .. } => {
             bail!("rebuild cria-cli with `--features vulkan` or `--features cuda`");
         }
-        #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
+        #[cfg(not(feature = "gpu"))]
         Commands::BenchServing { .. } => {
             bail!("rebuild cria-cli with `--features vulkan` or `--features cuda`");
         }
@@ -1066,7 +1066,7 @@ fn main() -> Result<()> {
                 bench_cpu_simd(&op, m, k, iters, warmup)?;
                 return Ok(());
             }
-            #[cfg(any(feature = "vulkan", feature = "cuda"))]
+            #[cfg(feature = "gpu")]
             {
                 let (client, probe, gpu) = open_gpu(&backend, gpu)?;
                 let peak = probe
@@ -1080,7 +1080,7 @@ fn main() -> Result<()> {
                     bench_gpu_gemv(client, peak, &op, &backend, m, k, iters, warmup)?;
                 }
             }
-            #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
+            #[cfg(not(feature = "gpu"))]
             {
                 let _ = (backend, gpu, m, k, iters, warmup);
                 bail!(
@@ -1224,7 +1224,7 @@ fn bench_pack(m: usize, k: usize, iters: usize) -> Result<()> {
 }
 
 /// Print what [`open_serving`] decided.
-#[cfg(any(feature = "vulkan", feature = "cuda"))]
+#[cfg(feature = "gpu")]
 fn print_serving(serving: &Serving) {
     if let Some(plan) = &serving.plan {
         print_batch_plan(plan);
@@ -1288,7 +1288,7 @@ fn plan_experts(gpu: &cria_planner::GpuAllocation) -> usize {
     gpu.total_routed_experts_assigned / gpu.assigned_layers.len().max(1)
 }
 
-#[cfg(any(feature = "vulkan", feature = "cuda"))]
+#[cfg(feature = "gpu")]
 fn parse_kv_format(name: &str) -> Result<Option<KvFormat>> {
     Ok(match name {
         "auto" => None,
@@ -1300,7 +1300,7 @@ fn parse_kv_format(name: &str) -> Result<Option<KvFormat>> {
     })
 }
 
-#[cfg(any(feature = "vulkan", feature = "cuda"))]
+#[cfg(feature = "gpu")]
 fn parse_drafter(name: &str, model: Option<PathBuf>) -> Result<DrafterChoice> {
     match model {
         Some(path) => Ok(DrafterChoice::Model(path)),
@@ -1309,7 +1309,7 @@ fn parse_drafter(name: &str, model: Option<PathBuf>) -> Result<DrafterChoice> {
 }
 
 /// GPU `number` of the probe, or else the first one for `backend`.
-#[cfg(any(feature = "vulkan", feature = "cuda"))]
+#[cfg(feature = "gpu")]
 fn find_gpu<'a>(
     probe: &'a SystemProbe,
     backend: &str,
@@ -1330,7 +1330,7 @@ fn find_gpu<'a>(
 
 /// Open GPU `number` of the probe, or else the first one for `backend`. Plans need the probe, and the number
 /// of the GPU in it.
-#[cfg(any(feature = "vulkan", feature = "cuda"))]
+#[cfg(feature = "gpu")]
 fn open_gpu(backend: &str, number: Option<usize>) -> Result<OpenedGpu> {
     let probe = probe_system(false);
     let gpu = find_gpu(&probe, backend, number)?;
@@ -1339,7 +1339,7 @@ fn open_gpu(backend: &str, number: Option<usize>) -> Result<OpenedGpu> {
 }
 
 /// Answer all prompts at once and print the outputs with timings.
-#[cfg(any(feature = "vulkan", feature = "cuda"))]
+#[cfg(feature = "gpu")]
 fn run_slots(
     mut slots: SlotManager,
     prompts: Vec<Vec<u32>>,
@@ -1391,7 +1391,7 @@ fn run_slots(
 
 /// Prompts of the drafting benchmark: free text, new code, an edit that repeats its input, structured
 /// output, and step-by-step reasoning.
-#[cfg(any(feature = "vulkan", feature = "cuda"))]
+#[cfg(feature = "gpu")]
 const DRAFT_PROMPTS: [(&str, &str); 5] = [
     (
         "essay",
@@ -1424,7 +1424,7 @@ const DRAFT_PROMPTS: [(&str, &str); 5] = [
 
 /// Answer [`DRAFT_PROMPTS`] by turns without and with guesses, on the same engine. Other programs
 /// then disturb both sides alike.
-#[cfg(any(feature = "vulkan", feature = "cuda"))]
+#[cfg(feature = "gpu")]
 fn bench_drafts(
     bundle: &PathBuf,
     (client, probe, gpu): OpenedGpu,
@@ -1559,10 +1559,10 @@ fn bench_drafts(
 }
 
 /// Prompt tokens of every decoding slot in the serving benchmark.
-#[cfg(any(feature = "vulkan", feature = "cuda"))]
+#[cfg(feature = "gpu")]
 const BENCH_PROMPT: usize = 256;
 
-#[cfg(any(feature = "vulkan", feature = "cuda"))]
+#[cfg(feature = "gpu")]
 fn print_host_times(from: StepTimes, to: StepTimes, steps: usize) {
     let ms = |a: f64, b: f64| (b - a) * 1e3 / steps.max(1) as f64;
     println!(
@@ -1578,7 +1578,7 @@ fn print_host_times(from: StepTimes, to: StepTimes, steps: usize) {
 }
 
 /// Time between tokens of `decoding` slots, first alone and then beside a prompt of `prefill` tokens.
-#[cfg(any(feature = "vulkan", feature = "cuda"))]
+#[cfg(feature = "gpu")]
 fn bench_serving(
     slots: &mut SlotManager,
     text: &[u32],
@@ -1715,10 +1715,10 @@ fn bench_serving(
 }
 
 /// The client of a GPU, the probe it is from, and its number there.
-#[cfg(any(feature = "vulkan", feature = "cuda"))]
+#[cfg(feature = "gpu")]
 type OpenedGpu = (cubecl::client::Client, SystemProbe, usize);
 
-#[cfg(any(feature = "vulkan", feature = "cuda"))]
+#[cfg(feature = "gpu")]
 fn open_device(backend: &str, gpu: &GpuDeviceInfo) -> Result<cubecl::client::Client> {
     let client = match backend {
         #[cfg(feature = "vulkan")]
@@ -1751,7 +1751,7 @@ fn open_device(backend: &str, gpu: &GpuDeviceInfo) -> Result<cubecl::client::Cli
 }
 
 /// Memory bandwidth in GB/s of the GPUs that were measured, as their makers publish it.
-#[cfg(any(feature = "vulkan", feature = "cuda"))]
+#[cfg(feature = "gpu")]
 fn peak_bandwidth(gpu: &GpuDeviceInfo) -> Option<f64> {
     match (gpu.vendor_id, gpu.device_id?) {
         // GeForce RTX 4090
@@ -1764,7 +1764,7 @@ fn peak_bandwidth(gpu: &GpuDeviceInfo) -> Option<f64> {
     }
 }
 
-#[cfg(any(feature = "vulkan", feature = "cuda"))]
+#[cfg(feature = "gpu")]
 fn bandwidth(reached: f64, peak: Option<f64>) -> String {
     match peak {
         Some(peak) => {
@@ -1775,7 +1775,7 @@ fn bandwidth(reached: f64, peak: Option<f64>) -> String {
     }
 }
 
-#[cfg(any(feature = "vulkan", feature = "cuda"))]
+#[cfg(feature = "gpu")]
 #[allow(clippy::too_many_arguments)]
 fn bench_gpu_gemv(
     client: cubecl::client::Client,
@@ -1885,7 +1885,7 @@ fn bench_gpu_gemv(
     Ok(())
 }
 
-#[cfg(any(feature = "vulkan", feature = "cuda"))]
+#[cfg(feature = "gpu")]
 fn bench_grouped_moe(
     client: cubecl::client::Client,
     peak: Option<f64>,
@@ -2061,7 +2061,7 @@ fn bench_grouped_moe(
     Ok(())
 }
 
-#[cfg(any(feature = "vulkan", feature = "cuda"))]
+#[cfg(feature = "gpu")]
 fn upload_u32_padded(client: &cubecl::client::Client, bytes: &[u8]) -> cubecl::server::Handle {
     let rem = bytes.len() % 4;
     if rem == 0 {

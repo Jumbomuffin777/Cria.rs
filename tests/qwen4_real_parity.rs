@@ -10,7 +10,10 @@
 //!   resulting reference checks that every generated token is also the reference's choice.
 //! - `CRIA_QWEN4_VERBOSE=1`: print every layer, and where each position first deviates.
 
-#![cfg(any(feature = "vulkan", feature = "cuda"))]
+#![cfg(feature = "gpu")]
+
+#[path = "common/gpu.rs"]
+mod gpu;
 
 use cria_ocp::OcpBundle;
 use cria_planner::{KvFormat, probe_system};
@@ -33,13 +36,9 @@ const ROUTER_TIE: f32 = 2e-5;
 fn open_client(backend: &str) -> cubecl::client::Client {
     match backend {
         #[cfg(feature = "cuda")]
-        "cuda" => cubecl::Device::Cuda(cubecl::device::CudaDevice::new(0)).client(),
+        "cuda" => gpu::cuda(),
         #[cfg(feature = "vulkan")]
-        "vulkan" => cubecl::Device::Wgpu(
-            cubecl::device::WgpuDevice::new(cubecl::device::WgpuDeviceKind::DefaultDevice)
-                .on(cubecl::device::WgpuBackend::Vulkan),
-        )
-        .client(),
+        "vulkan" => gpu::vulkan(),
         other => panic!("backend {other} is not compiled in"),
     }
 }
