@@ -3,7 +3,7 @@ import json
 
 import openai
 import pytest
-from conftest import KEY
+from conftest import KEY, start
 from pydantic import BaseModel
 
 CALLS = """Two sums.</think>I will add.
@@ -188,3 +188,88 @@ def test_raw_responses(gpt):
     raw = gpt.chat.completions.with_raw_response.create(model="m", messages=[user("x")])
     assert raw.headers["x-request-id"].startswith("req_")
     assert raw.parse().choices[0].message.content == "Hello!"
+
+
+V05_CALL_SCRIPTS = [
+    (
+        "glm54",
+        "Two sums.</think>I will add."
+        "<tool_call>add<arg_key>a</arg_key><arg_value>1</arg_value><arg_key>b</arg_key><arg_value>2</arg_value></tool_call>"
+        "<tool_call>add<arg_key>a</arg_key><arg_value>3</arg_value><arg_key>b</arg_key><arg_value>4</arg_value></tool_call>",
+        "Done.</think>The sums are 3 and {total}.",
+    ),
+    (
+        "hy41",
+        "Two sums.</think:opensource>I will add."
+        "<tool_calls:opensource>"
+        "<tool_call:opensource>add<arg_key:opensource>a</arg_key:opensource><arg_value:opensource>1</arg_value:opensource><arg_key:opensource>b</arg_key:opensource><arg_value:opensource>2</arg_value:opensource></tool_call:opensource>"
+        "<tool_call:opensource>add<arg_key:opensource>a</arg_key:opensource><arg_value:opensource>3</arg_value:opensource><arg_key:opensource>b</arg_key:opensource><arg_value:opensource>4</arg_value:opensource></tool_call:opensource>"
+        "</tool_calls:opensource>",
+        "Done.</think:opensource>The sums are 3 and {total}.",
+    ),
+    (
+        "deepseek",
+        "Two sums.</think>I will add.\n\n<｜DSML｜ calls>\n"
+        '<｜DSML｜ invoke name="add">\n'
+        '<｜DSML｜ parameter name="a" string="false">1</｜DSML｜ parameter>\n'
+        '<｜DSML｜ parameter name="b" string="false">2</｜DSML｜ parameter>\n'
+        "</｜DSML｜ invoke>\n"
+        '<｜DSML｜ invoke name="add">\n'
+        '<｜DSML｜ parameter name="a" string="false">3</｜DSML｜ parameter>\n'
+        '<｜DSML｜ parameter name="b" string="false">4</｜DSML｜ parameter>\n'
+        "</｜DSML｜ invoke>\n"
+        "</｜DSML｜ calls>",
+        "Done.</think>The sums are 3 and {total}.",
+    ),
+    (
+        "muse",
+        " to=self<|message|>Two sums.<|eom|>"
+        "<|start|>assistant to=commentary<|message|>I will add.<|eom|>"
+        '<|start|>assistant to=add<|message|><atem:function_calls>\n<atem:invoke name="add">\n'
+        '<atem:parameter name="a">1</atem:parameter>\n<atem:parameter name="b">2</atem:parameter>\n'
+        "</atem:invoke>\n</atem:function_calls><|eom|>"
+        '<|start|>assistant to=add<|message|><atem:function_calls>\n<atem:invoke name="add">\n'
+        '<atem:parameter name="a">3</atem:parameter>\n<atem:parameter name="b">4</atem:parameter>\n'
+        "</atem:invoke>\n</atem:function_calls>",
+        " to=self<|message|>Done.<|eom|><|start|>assistant to=user<|message|>The sums are 3 and {total}.",
+    ),
+    (
+        "nemochonk",
+        '[THINK]Two sums.[/THINK]I will add.[TOOL_CALLS]add[ARGS]{"a": 1, "b": 2}[TOOL_CALLS]add[ARGS]{"a": 3, "b": 4}',
+        "[THINK]Done.[/THINK]The sums are 3 and {total}.",
+    ),
+]
+
+
+@pytest.mark.parametrize("profile,calls_script,followup_template", V05_CALL_SCRIPTS)
+def test_v05_family_openai_tool_roundtrip_and_stream(profile, calls_script, followup_template):
+    process, address = start(CRIA_PROFILE=profile)
+    try:
+        with openai.OpenAI(base_url=f"{address}/v1", api_key="none", max_retries=0) as client:
+            # 1. Streaming helper parses reasoning, content, and parallel tool calls.
+            with client.chat.completions.stream(
+                model="m", messages=[user(f"[[{calls_script}]]")], tools=[ADD]
+            ) as stream:
+                events = [event.type for event in stream]
+                streamed = stream.get_final_completion()
+            assert {"content.delta", "tool_calls.function.arguments.done"} <= set(events)
+            msg = streamed.choices[0].message
+            assert msg.content == "I will add."
+            assert msg.reasoning_content == "Two sums."
+            assert [c.function.parsed_arguments for c in msg.tool_calls] == [Add(a=1, b=2), Add(a=3, b=4)]
+            assert streamed.choices[0].finish_reason == "tool_calls"
+
+            # 2. Multi-turn round-trip sending tool results back to the server.
+            messages = [user(f"[[{calls_script}]]"), msg]
+            ordered = reversed(msg.tool_calls) if profile == "nemochonk" else msg.tool_calls
+            for call in ordered:
+                total = sum(json.loads(call.function.arguments).values())
+                followup = followup_template.format(total=total)
+                messages.append({"role": "tool", "tool_call_id": call.id, "content": f"[[{followup}]]"})
+            final = client.chat.completions.create(model="m", messages=messages, tools=[ADD])
+            assert final.choices[0].finish_reason == "stop"
+            assert final.choices[0].message.reasoning_content == "Done."
+            assert final.choices[0].message.content == "The sums are 3 and 7."
+    finally:
+        process.kill()
+        process.wait()

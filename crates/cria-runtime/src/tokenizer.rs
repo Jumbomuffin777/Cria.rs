@@ -1,6 +1,7 @@
 //! Real Hugging Face `tokenizer.json` (`tokenizers = "1.0"`) + Jinja2 chat template support.
 
 use crate::json::python_json;
+use crate::tekken::{TekkenDecodeStream, TekkenTokenizer};
 use crate::{ChatMessage, ReasoningEffort, RuntimeError};
 use minijinja::syntax::SyntaxConfig;
 use minijinja::value::{Kwargs, Serde};
@@ -8,7 +9,8 @@ use minijinja::{Environment, ErrorKind};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
-use tokenizers::{DecodeOptions, EncodeOptions, Tokenizer};
+use std::sync::Arc;
+use tokenizers::{DecodeOptions, DecodeStream, EncodeOptions, Tokenizer};
 
 /// Optional Hugging Face `tokenizer_config.json` subset.
 #[derive(Debug, Clone, Default)]
@@ -140,25 +142,80 @@ fn effort_name(template: &str, effort: ReasoningEffort) -> Option<&'static str> 
     names.iter().copied().find(known)
 }
 
-/// Wrapper around pure-Rust Hugging Face `tokenizers = "1.0"` + `minijinja` chat templates. Clones
-/// share the vocabulary.
+#[derive(Clone)]
+enum Backend {
+    Hf(Tokenizer),
+    Tekken(Arc<TekkenTokenizer>),
+}
+
+/// Wrapper around pure-Rust Hugging Face `tokenizers = "1.0"` + `minijinja` chat templates,
+/// and native Mistral `tekken.json` byte-level BPE tokenizers. Clones share the vocabulary.
 #[derive(Clone)]
 pub struct CriaTokenizer {
-    inner: Tokenizer,
+    backend: Backend,
     config: TokenizerConfig,
     /// Tokens that end an answer, as far as the model was published with a list of them.
     stops: Vec<u32>,
 }
 
+/// Incremental decoder over either a Hugging Face or Tekken tokenizer.
+pub(crate) enum TokenDecodeStream {
+    Hf(DecodeStream),
+    Tekken(TekkenDecodeStream),
+}
+
+impl TokenDecodeStream {
+    pub(crate) fn step(
+        &mut self,
+        tokenizer: &CriaTokenizer,
+        token: u32,
+    ) -> Result<Option<String>, RuntimeError> {
+        match (self, &tokenizer.backend) {
+            (Self::Hf(stream), Backend::Hf(_)) => stream
+                .step(&[token])
+                .map_err(|e| RuntimeError::Model(format!("decoding failed: {e}"))),
+            (Self::Tekken(stream), Backend::Tekken(tekken)) => {
+                let text = stream.push(tekken, token)?;
+                Ok(if text.is_empty() { None } else { Some(text) })
+            }
+            _ => unreachable!("stream always matches tokenizer backend"),
+        }
+    }
+
+    pub(crate) fn flush(&mut self, tokenizer: &CriaTokenizer, held: &mut Vec<u32>) -> Result<String, RuntimeError> {
+        match (self, &tokenizer.backend) {
+            (Self::Hf(stream), Backend::Hf(hf)) => {
+                let options = DecodeOptions::default().with_skip_special_tokens(true);
+                *stream = hf.decode_stream(Vec::new(), options);
+                tokenizer.decode(&std::mem::take(held), true)
+            }
+            (Self::Tekken(stream), Backend::Tekken(_)) => {
+                held.clear();
+                Ok(stream.flush())
+            }
+            _ => unreachable!("stream always matches tokenizer backend"),
+        }
+    }
+}
+
 impl CriaTokenizer {
-    /// Load `tokenizer.json` from `dir`, and what else is there for chats: `tokenizer_config.json`,
-    /// `chat_template.jinja` and `generation_config.json`.
+    /// Load `tokenizer.json` (or Mistral `tekken.json`) from `dir`, and what else is there for
+    /// chats: `tokenizer_config.json`, `chat_template.jinja` and `generation_config.json`.
     pub fn from_dir(dir: impl AsRef<Path>) -> Result<Self, RuntimeError> {
         let dir = dir.as_ref();
         let tok_path = dir.join("tokenizer.json");
-        let cfg_path = dir.join("tokenizer_config.json");
-        let mut tokenizer =
-            Self::from_files(&tok_path, cfg_path.exists().then_some(cfg_path.as_path()))?;
+        let tekken_path = dir.join("tekken.json");
+        let mut tokenizer = if tok_path.exists() {
+            let cfg_path = dir.join("tokenizer_config.json");
+            Self::from_files(&tok_path, cfg_path.exists().then_some(cfg_path.as_path()))?
+        } else if tekken_path.exists() {
+            Self::from_tekken_file(&tekken_path)?
+        } else {
+            return Err(RuntimeError::Model(format!(
+                "no tokenizer.json or tekken.json found in {}",
+                dir.display()
+            )));
+        };
         // Newer checkpoints keep the template in a file of its own, which then counts.
         if let Ok(template) = std::fs::read_to_string(dir.join("chat_template.jinja")) {
             tokenizer.config.chat_template = Some(template);
@@ -169,12 +226,37 @@ impl CriaTokenizer {
         Ok(tokenizer)
     }
 
-    /// Load from explicit `tokenizer.json` and optional `tokenizer_config.json` paths.
+    /// Load a Mistral `tekken.json` tokenizer from disk.
+    pub fn from_tekken_file(tekken_json: impl AsRef<Path>) -> Result<Self, RuntimeError> {
+        let path = tekken_json.as_ref();
+        let text = std::fs::read_to_string(path).map_err(|e| {
+            RuntimeError::Model(format!(
+                "failed to read tekken tokenizer {}: {e}",
+                path.display()
+            ))
+        })?;
+        Self::from_tekken_str(&text)
+    }
+
+    /// Load a Mistral `tekken.json` tokenizer directly from an in-memory JSON string.
+    pub fn from_tekken_str(tekken_json: &str) -> Result<Self, RuntimeError> {
+        let tekken = TekkenTokenizer::from_json_str(tekken_json)?;
+        Ok(Self {
+            backend: Backend::Tekken(Arc::new(tekken)),
+            config: TokenizerConfig::default(),
+            stops: Vec::new(),
+        })
+    }
+
+    /// Load from explicit `tokenizer.json` (or `tekken.json`) and optional `tokenizer_config.json`.
     pub fn from_files(
         tokenizer_json: impl AsRef<Path>,
         tokenizer_config_json: Option<&Path>,
     ) -> Result<Self, RuntimeError> {
         let tok_path = tokenizer_json.as_ref();
+        if tok_path.file_name().and_then(|n| n.to_str()) == Some("tekken.json") {
+            return Self::from_tekken_file(tok_path);
+        }
         let inner = std::fs::read_to_string(tok_path)
             .map_err(|e| e.to_string())
             .and_then(|json| Self::parse(&json))
@@ -198,7 +280,7 @@ impl CriaTokenizer {
         };
         let stops = Vec::new();
         Ok(Self {
-            inner,
+            backend: Backend::Hf(inner),
             config,
             stops,
         })
@@ -216,7 +298,7 @@ impl CriaTokenizer {
             .unwrap_or_default();
         let stops = Vec::new();
         Ok(Self {
-            inner,
+            backend: Backend::Hf(inner),
             config,
             stops,
         })
@@ -242,27 +324,38 @@ impl CriaTokenizer {
         parsed.map_err(|e| e.to_string())
     }
 
-    /// Encode text into token IDs using `tokenizers = "1.0"`.
+    /// Encode text into token IDs.
     pub fn encode(&self, text: &str) -> Result<Vec<u32>, RuntimeError> {
-        self.encode_with(text, &EncodeOptions::default())
+        match &self.backend {
+            Backend::Hf(_) => self.encode_with(text, &EncodeOptions::default()),
+            Backend::Tekken(t) => t.encode(text),
+        }
     }
 
     /// Encode a prompt that already has all its control tokens as text.
     pub(crate) fn encode_prompt(&self, text: &str) -> Result<Vec<u32>, RuntimeError> {
-        self.encode_with(text, &EncodeOptions::no_specials())
+        match &self.backend {
+            Backend::Hf(_) => self.encode_with(text, &EncodeOptions::no_specials()),
+            Backend::Tekken(t) => t.encode(text),
+        }
     }
 
     /// Encode untrusted text. Special-token strings are split like any other text.
     pub fn encode_text(&self, text: &str) -> Result<Vec<u32>, RuntimeError> {
-        self.encode_with(
-            text,
-            &EncodeOptions::no_specials().with_encode_special_tokens(true),
-        )
+        match &self.backend {
+            Backend::Hf(_) => self.encode_with(
+                text,
+                &EncodeOptions::no_specials().with_encode_special_tokens(true),
+            ),
+            Backend::Tekken(t) => t.encode_text(text),
+        }
     }
 
     fn encode_with(&self, text: &str, options: &EncodeOptions) -> Result<Vec<u32>, RuntimeError> {
-        let encodings = self
-            .inner
+        let Backend::Hf(inner) = &self.backend else {
+            unreachable!("encode_with is only used for Hugging Face tokenizers");
+        };
+        let encodings = inner
             .encode(text, options)
             .wait()
             .map_err(|e| RuntimeError::Model(format!("tokenize encode failed: {e}")))?;
@@ -274,10 +367,43 @@ impl CriaTokenizer {
 
     /// Decode token IDs back into a UTF-8 string.
     pub fn decode(&self, ids: &[u32], skip_special_tokens: bool) -> Result<String, RuntimeError> {
-        let opts = DecodeOptions::default().with_skip_special_tokens(skip_special_tokens);
-        self.inner
-            .decode(ids, &opts)
-            .map_err(|e| RuntimeError::Model(format!("tokenize decode failed: {e}")))
+        match &self.backend {
+            Backend::Hf(inner) => {
+                let opts = DecodeOptions::default().with_skip_special_tokens(skip_special_tokens);
+                inner
+                    .decode(ids, &opts)
+                    .map_err(|e| RuntimeError::Model(format!("tokenize decode failed: {e}")))
+            }
+            Backend::Tekken(t) => t.decode(ids, skip_special_tokens),
+        }
+    }
+
+    pub(crate) fn is_tekken(&self) -> bool {
+        matches!(self.backend, Backend::Tekken(_))
+    }
+
+    pub(crate) fn encode_tekken_chat(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[Value],
+        effort: ReasoningEffort,
+    ) -> Result<Vec<u32>, RuntimeError> {
+        let Backend::Tekken(tekken) = &self.backend else {
+            return Err(RuntimeError::Model(
+                "tekken chat requires a tekken.json tokenizer".into(),
+            ));
+        };
+        tekken.encode_chat(messages, tools, effort)
+    }
+
+    pub(crate) fn decode_stream(&self) -> TokenDecodeStream {
+        match &self.backend {
+            Backend::Hf(inner) => {
+                let options = DecodeOptions::default().with_skip_special_tokens(true);
+                TokenDecodeStream::Hf(inner.decode_stream(Vec::new(), options))
+            }
+            Backend::Tekken(tekken) => TokenDecodeStream::Tekken(tekken.decode_stream()),
+        }
     }
 
     /// Render chat messages with the model's own template, or as ChatML if it has none. ChatML has no place
@@ -345,10 +471,27 @@ impl CriaTokenizer {
 
     /// The token that stands for all of `text`, such as `<think>`.
     pub fn control_token(&self, text: &str) -> Option<u32> {
-        match self.encode(text).ok()?[..] {
-            [token] => Some(token),
-            _ => None,
+        match &self.backend {
+            Backend::Tekken(t) => t.control_token(text),
+            Backend::Hf(_) => match self.encode(text).ok()?[..] {
+                [token] => Some(token),
+                _ => None,
+            },
         }
+    }
+
+    /// The token that ends a reasoning block, if this tokenizer uses a dedicated end-of-think marker.
+    pub fn think_end_token(&self) -> Option<u32> {
+        let candidates: &[&str] = match self.reader_format() {
+            crate::chat::CallFormat::ArgTag { opensource: true } => {
+                &["</think:opensource>", "</think>"]
+            }
+            crate::chat::CallFormat::MistralTekken => &["[/THINK]", "</think>"],
+            _ => &["</think>", "</think:opensource>", "[/THINK]"],
+        };
+        candidates
+            .iter()
+            .find_map(|mark| self.control_token(mark))
     }
 
     /// A tokenizer with one token per byte and Qwen's control tokens, for tests without a model.
@@ -402,13 +545,12 @@ impl CriaTokenizer {
         "</tool_call>",
     ];
 
-    pub(crate) fn inner(&self) -> &Tokenizer {
-        &self.inner
-    }
-
     /// Tokens that end an answer: those that the model was published with, and common ones in its vocabulary.
     pub fn eos_token_ids(&self) -> Vec<u32> {
-        let mut ids = Vec::new();
+        let mut ids = match &self.backend {
+            Backend::Tekken(t) => t.eos_token_ids(),
+            Backend::Hf(_) => Vec::new(),
+        };
         let mut push_tok = |tok: &str| {
             if let Some(id) = self.control_token(tok)
                 && !ids.contains(&id)
@@ -419,7 +561,7 @@ impl CriaTokenizer {
         if let Some(ref eos) = self.config.eos_token {
             push_tok(eos);
         }
-        for tok in ["<|im_end|>", "<|endoftext|>", "</s>"] {
+        for tok in ["<|im_end|>", "<|endoftext|>", "<|eot|>", "</s>"] {
             push_tok(tok);
         }
         for &id in &self.stops {

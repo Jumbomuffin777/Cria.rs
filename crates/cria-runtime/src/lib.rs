@@ -20,6 +20,7 @@ pub mod serving;
 pub mod slots;
 pub mod speculative;
 pub mod state;
+mod tekken;
 pub mod tokenizer;
 pub mod tuning;
 

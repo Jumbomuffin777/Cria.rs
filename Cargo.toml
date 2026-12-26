@@ -33,6 +33,7 @@ cubek = { version = "=0.3.1", default-features = false }
 # Core utilities (aligned with cubecl 0.11.4 transitive versions where shared)
 anyhow = "1.0"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+base64 = "0.22"
 bytemuck = { version = "1.25", features = ["derive"] }
 clap = { version = "4.6", features = ["derive", "env"] }
 cudarc = { version = "0.19", default-features = false, features = [
@@ -42,6 +43,7 @@ cudarc = { version = "0.19", default-features = false, features = [
     "cuda-version-from-build-system",
     "fallback-latest",
 ] }
+fancy-regex = "0.19"
 futures-util = { version = "0.3", default-features = false }
 globset = "0.4"
 half = { version = "2.7", features = ["bytemuck", "serde"] }

@@ -56,14 +56,20 @@ impl Reply {
 }
 
 fn start(key: Option<&str>, step: Duration) -> Running {
+    start_profile(model::Profile::Qwen4, key, step)
+}
+
+fn start_profile(profile: model::Profile, key: Option<&str>, step: Duration) -> Running {
     let runtime = Runtime::new().unwrap();
     let key = key.map(String::from);
     let (address, stop, ended) = runtime.block_on(async {
-        let (engine, ended) = Engine::start(move || Ok(model::slots(step))).await.unwrap();
+        let (engine, ended) = Engine::start(move || Ok(model::slots_for(profile, step)))
+            .await
+            .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (stop, stopped) = oneshot::channel::<()>();
-        let server = Server::new(engine, model::settings(key));
+        let server = Server::new(engine, model::settings_for(profile, key));
         tokio::spawn(server.serve(listener, async { drop(stopped.await) }));
         (address, stop, ended)
     });
@@ -899,4 +905,173 @@ fn stopping_ends_running_requests() {
         server.runtime.block_on(ended).is_ok(),
         "the engine is still there"
     );
+}
+
+#[test]
+fn v05_families_call_tools_streaming_and_forced() {
+    use model::Profile;
+
+    let expected_arg0 = r#"{"a": 1, "note": "say \"hé\""}"#;
+    let expected_arg1 = r#"{"a": 2}"#;
+
+    let cases: &[(Profile, &str, &str, &str)] = &[
+        (
+            Profile::Glm54,
+            "Two sums.</think>I will add.\
+             <tool_call>add<arg_key>a</arg_key><arg_value>1</arg_value><arg_key>note</arg_key><arg_value>say \"hé\"</arg_value></tool_call>\
+             <tool_call>add<arg_key>a</arg_key><arg_value>2</arg_value></tool_call>",
+            "Plan.</think>xxxx<arg_key>a</arg_key><arg_value>5</arg_value></tool_call>",
+            "Plan.</think>xadd<arg_key>a</arg_key><arg_value>5</arg_value></tool_call>",
+        ),
+        (
+            Profile::Hy41,
+            "Two sums.</think:opensource>I will add.\
+             <tool_calls:opensource>\
+             <tool_call:opensource>add<arg_key:opensource>a</arg_key:opensource><arg_value:opensource>1</arg_value:opensource><arg_key:opensource>note</arg_key:opensource><arg_value:opensource>say \"hé\"</arg_value:opensource></tool_call:opensource>\
+             <tool_call:opensource>add<arg_key:opensource>a</arg_key:opensource><arg_value:opensource>2</arg_value:opensource></tool_call:opensource>\
+             </tool_calls:opensource>",
+            "Plan.</think:opensource>xxxxx<arg_key:opensource>a</arg_key:opensource><arg_value:opensource>5</arg_value:opensource></tool_call:opensource></tool_calls:opensource>",
+            "Plan.</think:opensource>xxadd<arg_key:opensource>a</arg_key:opensource><arg_value:opensource>5</arg_value:opensource></tool_call:opensource></tool_calls:opensource>",
+        ),
+        (
+            Profile::DeepSeekV41,
+            "Two sums.</think>I will add.\n\n<｜DSML｜ calls>\n\
+             <｜DSML｜ invoke name=\"add\">\n\
+             <｜DSML｜ parameter name=\"a\" string=\"false\">1</｜DSML｜ parameter>\n\
+             <｜DSML｜ parameter name=\"note\" string=\"true\">say \"hé\"</｜DSML｜ parameter>\n\
+             </｜DSML｜ invoke>\n\
+             <｜DSML｜ invoke name=\"add\">\n\
+             <｜DSML｜ parameter name=\"a\" string=\"false\">2</｜DSML｜ parameter>\n\
+             </｜DSML｜ invoke>\n\
+             </｜DSML｜ calls>",
+            // Forced tokens for named DeepSeek: "\n\n<"(3) + DSML(1) + " calls>\n<"(9) + DSML(1) + " invoke name=\""(14) + "add"(3) + "\">\n"(3) = 34 tokens
+            "Plan.</think>xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx<｜DSML｜ parameter name=\"a\" string=\"false\">5</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+            // Forced tokens for required DeepSeek: 28 tokens
+            "Plan.</think>xxxxxxxxxxxxxxxxxxxxxxxxxxxxadd\">\n<｜DSML｜ parameter name=\"a\" string=\"false\">5</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+        ),
+        (
+            Profile::MuseGlimmer,
+            " to=self<|message|>Two sums.<|eom|>\
+             <|start|>assistant to=commentary<|message|>I will add.<|eom|>\
+             <|start|>assistant to=add<|message|><atem:function_calls>\n\
+             <atem:invoke name=\"add\">\n\
+             <atem:parameter name=\"a\">1</atem:parameter>\n\
+             <atem:parameter name=\"note\">say \"hé\"</atem:parameter>\n\
+             </atem:invoke>\n\
+             </atem:function_calls><|eom|>\
+             <|start|>assistant to=add<|message|><atem:function_calls>\n\
+             <atem:invoke name=\"add\">\n\
+             <atem:parameter name=\"a\">2</atem:parameter>\n\
+             </atem:invoke>\n\
+             </atem:function_calls>",
+            // Forced tokens for named Muse: " to=add"(7) + <|message|>(1) + "<atem:function_calls>\n<atem:invoke name=\"add\">\n"(47) = 55 tokens
+            "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx<atem:parameter name=\"a\">5</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+            // Forced tokens for required Muse: " to=tool"(8) + <|message|>(1) + "<atem:function_calls>\n<atem:invoke name=\""(41) = 50 tokens
+            "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxadd\">\n<atem:parameter name=\"a\">5</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+        ),
+        (
+            Profile::NemoChonk,
+            "[THINK]Two sums.[/THINK]I will add.\
+             [TOOL_CALLS]add[ARGS]{\"a\": 1, \"note\": \"say \\\"hé\\\"\"}\
+             [TOOL_CALLS]add[ARGS]{\"a\": 2}",
+            // Forced tokens for named NemoChonk: [TOOL_CALLS](1) + "add"(3) + [ARGS](1) = 5 tokens
+            "xxxxx{\"a\": 5}",
+            // Forced tokens for required NemoChonk: [TOOL_CALLS](1)
+            "xadd[ARGS]{\"a\": 5}",
+        ),
+    ];
+
+    for &(profile, script, named_script, any_script) in cases {
+        let server = start_profile(profile, None, FAST);
+
+        // 1. Non-streaming parallel calls + reasoning + content.
+        let choice = server
+            .ask(CHAT, script, json!({ "tools": openai_tools() }))
+            .json()["choices"][0]
+            .clone();
+        assert_eq!(choice["finish_reason"], "tool_calls", "{profile:?}");
+        let msg = &choice["message"];
+        assert_eq!(msg["reasoning_content"], "Two sums.", "{profile:?}");
+        assert_eq!(msg["content"], "I will add.", "{profile:?}");
+        let calls = msg["tool_calls"].as_array().unwrap();
+        assert_eq!(calls.len(), 2, "{profile:?}");
+        assert_eq!(
+            calls[0]["function"],
+            json!({ "name": "add", "arguments": expected_arg0 }),
+            "{profile:?}"
+        );
+        assert_eq!(
+            calls[1]["function"],
+            json!({ "name": "add", "arguments": expected_arg1 }),
+            "{profile:?}"
+        );
+
+        // 2. Streaming SSE deltas assemble the exact same reasoning, text, and tool arguments.
+        let chunks = server
+            .ask(
+                CHAT,
+                script,
+                json!({ "tools": openai_tools(), "stream": true }),
+            )
+            .chunks();
+        let reasoning: String = chunks
+            .iter()
+            .filter_map(|c| c["choices"][0]["delta"]["reasoning_content"].as_str())
+            .collect();
+        let content: String = chunks
+            .iter()
+            .filter_map(|c| c["choices"][0]["delta"]["content"].as_str())
+            .collect();
+        assert_eq!(reasoning, "Two sums.", "{profile:?}");
+        assert_eq!(content, "I will add.", "{profile:?}");
+        let mut streamed = vec![String::new(); 2];
+        for call in chunks
+            .iter()
+            .filter_map(|c| c["choices"][0]["delta"]["tool_calls"].get(0))
+        {
+            let index = call["index"].as_u64().unwrap() as usize;
+            streamed[index] += call["function"]["arguments"].as_str().unwrap();
+        }
+        assert_eq!(streamed, [expected_arg0, expected_arg1], "{profile:?}");
+
+        // 3. parallel_tool_calls: false stops after the first call.
+        let one = server
+            .ask(
+                CHAT,
+                script,
+                json!({ "tools": openai_tools(), "parallel_tool_calls": false }),
+            )
+            .json()["choices"][0]
+            .clone();
+        assert_eq!(
+            one["message"]["tool_calls"].as_array().unwrap().len(),
+            1,
+            "{profile:?}"
+        );
+        assert_eq!(one["finish_reason"], "tool_calls", "{profile:?}");
+
+        // 4. Forced tool_choice (named and required).
+        for (forced_script, tool_choice) in [
+            (
+                named_script,
+                json!({ "type": "function", "function": { "name": "add" } }),
+            ),
+            (any_script, json!("required")),
+        ] {
+            let reply = server
+                .ask(
+                    CHAT,
+                    forced_script,
+                    json!({ "tools": openai_tools(), "tool_choice": tool_choice }),
+                )
+                .json();
+            let choice = &reply["choices"][0];
+            assert_eq!(choice["finish_reason"], "tool_calls", "{profile:?} {reply}");
+            assert_eq!(
+                choice["message"]["tool_calls"][0]["function"],
+                json!({ "name": "add", "arguments": "{\"a\": 5}" }),
+                "{profile:?}"
+            );
+        }
+    }
 }
