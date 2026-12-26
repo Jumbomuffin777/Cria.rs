@@ -602,7 +602,7 @@ fn main() -> Result<()> {
             };
             let hw_recipe = match hardware {
                 Some(path) => HardwareRecipe::from_file(path)?,
-                None => HardwareRecipe::from_file("recipes/hardware/nvidia-sm89-ada.toml")?,
+                None => HardwareRecipe::builtin(topo.gpus.first().map_or("", |gpu| &gpu.vendor)),
             };
 
             let req = PlanRequest {

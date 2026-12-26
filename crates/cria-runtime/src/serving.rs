@@ -194,10 +194,7 @@ pub fn plan_serving(
         (_, 0) => o.vram_budget,
         (budget, reserved) => budget.map(|b| b.saturating_sub(reserved)),
     };
-    let hardware = HardwareRecipe::from_toml_str(include_str!(
-        "../../../recipes/hardware/nvidia-sm89-ada.toml"
-    ))
-    .map_err(|e| fail(&e))?;
+    let hardware = HardwareRecipe::builtin(device.map_or("", |d| &d.vendor));
     let request = PlanRequest {
         context_len: o.context,
         slots: o.slots,

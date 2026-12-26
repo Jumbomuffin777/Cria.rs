@@ -1019,6 +1019,7 @@ dependencies = [
  "cudarc",
  "fancy-regex",
  "half",
+ "memmap2",
  "minijinja",
  "minijinja-contrib",
  "parking_lot 0.13.0",
