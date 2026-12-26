@@ -68,6 +68,22 @@ pub fn e4m3_lane_to_f32_cube(word: u32, #[comptime] n: u32) -> f32 {
     f32::reinterpret(bits) * 1.329_228e36f32
 }
 
+/// Decode the scale of an NVFP4 block, an `E4M3FN` value that is not negative, in the low 8 bits of
+/// `byte`.
+///
+/// The code's exponent and mantissa are moved to their place in an `f32`, with the difference between
+/// the exponent biases added. That is exact unless the code has no implicit leading bit. Such a value,
+/// `m * 2^-9`, is `2 * (2^-7 + m * 2^-10) - 2^-6`. No step needs a subnormal `f32`, which Metal and
+/// Vulkan flush to zero.
+#[cube]
+pub fn e4m3_scale_to_f32_cube(byte: u32) -> f32 {
+    let magnitude = byte & 0x7Fu32;
+    let normal = f32::reinterpret((magnitude << 20u32) + 0x3C00_0000u32);
+    // 2^-6
+    let small = fma(normal, 2.0f32, -0.015625f32);
+    select(magnitude < 8u32, small, normal)
+}
+
 /// Decode a `BF16` value stored in the low 16 bits of `bits` to `f32`.
 #[cube]
 pub fn bf16_u16_to_f32_cube(bits: u32) -> f32 {

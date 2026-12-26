@@ -47,6 +47,16 @@ fn shape(v: &TensorView<'_>) -> Result<(usize, usize), RuntimeError> {
     }
 }
 
+/// Kernels take the scales of NVFP4 blocks as magnitudes. Quantizers write no others.
+fn check_signs(name: &str, scales: &[u8]) -> Result<(), RuntimeError> {
+    if scales.iter().fold(0, |all, byte| all | byte) & 0x80 == 0 {
+        return Ok(());
+    }
+    Err(RuntimeError::Model(format!(
+        "{name} has negative scales, which no product can read"
+    )))
+}
+
 fn upload(client: &Client, group: &[TensorView<'_>]) -> Result<Weights, RuntimeError> {
     let first = group[0].entry;
     let k = shape(&group[0])?.1;
@@ -106,7 +116,12 @@ fn upload(client: &Client, group: &[TensorView<'_>]) -> Result<Weights, RuntimeE
         QuantFormat::Bf16 => wide(None),
         QuantFormat::Mxfp8E4m3 => wide(Some(upload_parts(client, &scales))),
         QuantFormat::Mxfp4E2m1 => four_bit(None),
-        QuantFormat::Nvfp4E2m1 => four_bit(Some(first.tensor_scale.unwrap_or(1.0))),
+        QuantFormat::Nvfp4E2m1 => {
+            for v in group {
+                check_signs(&v.entry.name, v.scales)?;
+            }
+            four_bit(Some(first.tensor_scale.unwrap_or(1.0)))
+        }
         QuantFormat::FractionalQ4 => int4(),
         other => {
             return Err(RuntimeError::Model(format!(
@@ -381,5 +396,17 @@ fn wide_geometry(w: &Matrix, rows: usize) -> Geometry {
         tile: rows.min(if huge { 16 } else { 8 }),
         run: if w.m <= 512 || huge { 4 } else { 2 },
         split: w.m <= 512,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_signs;
+
+    #[test]
+    fn negative_scales_are_refused() {
+        assert!(check_signs("weight", &[0x00, 0x01, 0x38, 0x7E]).is_ok());
+        let error = check_signs("weight", &[0x38, 0x81, 0x38]).unwrap_err();
+        assert!(error.to_string().contains("weight has negative scales"));
     }
 }

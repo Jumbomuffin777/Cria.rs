@@ -17,7 +17,7 @@ use crate::batch::moe::{add_four, code_table};
 use crate::batch::{UNITS, arg};
 use crate::ops::dequant::{
     dot_mxfp4_word, dot_u4_word, e2m1_nibble_to_f32_cube, e4m3_byte_to_f32_cube,
-    f16_u16_to_f32_cube, load_ue8m0_scale, sum_vec4,
+    e4m3_scale_to_f32_cube, f16_u16_to_f32_cube, load_ue8m0_scale, sum_vec4,
 };
 use crate::rows::{self, row_lanes, row_sum, rows_of};
 use cubecl::{prelude::*, server::Handle};
@@ -34,21 +34,13 @@ fn scale_of(scales: &[u32], block: u32, #[comptime] nv: bool) -> f32 {
     }
 }
 
-/// Fast branchless E4M3FN byte -> `f32` (4 ALU ops + 1 multiply by `2^120`, matching
-/// [`crate::ops::dequant::e4m3_lane_to_f32_cube`]).
-#[cube]
-fn e4m3_fast(byte: u32) -> f32 {
-    let top = byte << 24u32;
-    let bits = (top & 0x8000_0000u32) | ((top >> 4u32) & 0x07F0_0000u32);
-    f32::reinterpret(bits) * 1.329_228e36f32
-}
-
-/// Fast scale of a block of 16 codes (NVFP4) or 32 codes (MXFP4) for 32-lane devices.
+/// Scale of a block of 16 codes (NVFP4) or 32 codes (MXFP4) for 32-lane devices, which decode it once
+/// per 8 codes. An NVFP4 scale must not be negative.
 #[cube]
 fn scale_fast(scales: &[u32], block: u32, #[comptime] nv: bool) -> f32 {
     if nv {
         let word = scales[(block >> 2u32) as usize];
-        e4m3_fast(word >> ((block & 3u32) * 8u32))
+        e4m3_scale_to_f32_cube(word >> ((block & 3u32) * 8u32))
     } else {
         load_ue8m0_scale(scales, block as usize)
     }
@@ -567,8 +559,8 @@ pub struct Fp4Matrix {
     pub scales: Handle,
     pub m: usize,
     pub k: usize,
-    /// The factor of an NVFP4 tensor, which has an E4M3 scale per 16 codes. MXFP4 has none, and a
-    /// power of two per 32 codes.
+    /// The factor of an NVFP4 tensor, which has an E4M3 scale per 16 codes that is not negative.
+    /// MXFP4 has none, and a power of two per 32 codes.
     pub factor: Option<f32>,
 }
 
