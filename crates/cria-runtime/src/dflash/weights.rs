@@ -112,6 +112,13 @@ impl DFlash2Checkpoint {
             .ok_or_else(|| RuntimeError::Model(format!("missing DFlash tensor '{name}'")))
     }
 
+    /// A tensor of plain values.
+    fn floats(&self, name: &str) -> Result<&RawTensor, RuntimeError> {
+        let t = self.raw(name)?;
+        check_floats(name, t)?;
+        Ok(t)
+    }
+
     fn bytes(&self, t: &RawTensor) -> &[u8] {
         &self.mmaps[t.shard][t.offset..t.offset + t.len]
     }
@@ -130,7 +137,7 @@ impl DFlash2Checkpoint {
 
     /// Decode any plain floating-point tensor (`BF16`, `F16`, `F32`) to `Vec<f32>`.
     pub fn dequantize_plain(&self, name: &str) -> Result<(Vec<f32>, Vec<usize>), RuntimeError> {
-        let t = self.raw(name)?;
+        let t = self.floats(name)?;
         let n: usize = t.shape.iter().product();
         let mut out = vec![0.0f32; n];
         decode_floats_into(t.dtype, self.bytes(t), &mut out);
@@ -151,6 +158,7 @@ impl DFlash2Checkpoint {
                 t.shape
             )));
         }
+        check_floats(base, t)?;
         Ok(CodebookTable {
             mmap: Arc::clone(&self.mmaps[t.shard]),
             offset: t.offset,
@@ -193,7 +201,7 @@ impl DFlash2Checkpoint {
         let w = self.raw(&weight_name)?;
         let scale_name = format!("{prefix}.weight_scale");
         if let Some(scale) = self.tensors.get(&scale_name) {
-            let factor_t = self.raw(&format!("{prefix}.weight_scale_2"))?;
+            let factor_t = self.floats(&format!("{prefix}.weight_scale_2"))?;
             let mut factor_buf = [0.0f32; 1];
             decode_floats_into(factor_t.dtype, self.bytes(factor_t), &mut factor_buf);
             let [rows, half_cols] = w.shape[..] else {
@@ -221,6 +229,7 @@ impl DFlash2Checkpoint {
                 w.shape
             )));
         };
+        check_floats(&weight_name, w)?;
         let mut out = vec![0.0f32; rows * cols];
         decode_floats_into(w.dtype, self.bytes(w), &mut out);
         Ok((out, rows, cols))
@@ -267,7 +276,7 @@ impl DFlash2Checkpoint {
             let w = self.raw(&weight_name)?;
             let scale_name = format!("{prefix}.weight_scale");
             if let Some(scale) = self.tensors.get(&scale_name) {
-                let factor_t = self.raw(&format!("{prefix}.weight_scale_2"))?;
+                let factor_t = self.floats(&format!("{prefix}.weight_scale_2"))?;
                 let mut factor_buf = [0.0f32; 1];
                 decode_floats_into(factor_t.dtype, self.bytes(factor_t), &mut factor_buf);
                 let [rows, half_cols] = w.shape[..] else {
@@ -310,6 +319,7 @@ impl DFlash2Checkpoint {
                 owned_bf16.push(None);
                 raw_parts.push((self.bytes(w), &[], &[]));
             } else {
+                check_floats(&weight_name, w)?;
                 // Convert F16/F32 tiny test weights to BF16 for the wide BF16 GEMM kernel.
                 let mut f32s = vec![0.0f32; rows * cols];
                 decode_floats_into(w.dtype, self.bytes(w), &mut f32s);
@@ -432,6 +442,16 @@ fn dtype_width(dtype: Dtype) -> usize {
     }
 }
 
+/// Only these types hold plain values that [`decode_floats_into`] can read.
+fn check_floats(name: &str, t: &RawTensor) -> Result<(), RuntimeError> {
+    match t.dtype {
+        Dtype::BF16 | Dtype::F16 | Dtype::F32 => Ok(()),
+        other => Err(RuntimeError::Model(format!(
+            "'{name}' of the drafter is {other:?}, but has to be BF16, F16 or F32"
+        ))),
+    }
+}
+
 fn decode_floats_into(dtype: Dtype, raw: &[u8], dst: &mut [f32]) {
     match dtype {
         Dtype::BF16 => {
@@ -449,6 +469,6 @@ fn decode_floats_into(dtype: Dtype, raw: &[u8], dst: &mut [f32]) {
                 *out = f32::from_le_bytes(chunk);
             }
         }
-        other => panic!("unsupported float dtype {other:?} in DFlash-2 checkpoint"),
+        other => unreachable!("{other:?} was refused when the checkpoint was read"),
     }
 }

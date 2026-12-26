@@ -11,7 +11,7 @@ use cria_runtime::{
     top1_argmax,
 };
 use half::bf16;
-use safetensors::SafeTensors;
+use safetensors::{Dtype, SafeTensors, tensor::TensorView};
 use serde_json::json;
 use std::path::Path;
 use std::sync::Arc;
@@ -378,6 +378,30 @@ fn dflash2_cpu_lossless_parity_and_acceptance_all_formats() {
             .map(|o| o.generated_tokens)
             .collect();
         assert_eq!(out_sampled, plain_sampled, "{label}: sampled mismatch");
+    }
+}
+
+#[test]
+fn drafters_with_other_types_are_refused() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("drafter");
+    write_tiny_drafter(&dir, "bf16", None);
+    let file = dir.join("model.safetensors");
+    let published = std::fs::read(&file).unwrap();
+    for name in [
+        "norm.weight",
+        "layers.1.mlp.up_proj.weight",
+        "candidate_selector.predecessor_codebook",
+    ] {
+        let tensors = SafeTensors::deserialize(&published).unwrap().tensors();
+        let changed = tensors.iter().map(|(own, t)| {
+            let dtype = if own == name { Dtype::I16 } else { t.dtype() };
+            let view = TensorView::new(dtype, t.shape().to_vec(), t.data()).unwrap();
+            (own.as_str(), view)
+        });
+        std::fs::write(&file, safetensors::serialize(changed, None).unwrap()).unwrap();
+        let error = HostDFlash2::open(&dir, 1, 64).err().unwrap().to_string();
+        assert!(error.contains(name) && error.contains("I16"), "{error}");
     }
 }
 
