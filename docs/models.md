@@ -78,7 +78,7 @@ cria bench-drafts --bundle Muse-Glimmer-1.5-30B-NVFP4 --drafter Muse-Glimmer-1.5
 
 By default, DFlash-2 proposes up to `min(block_size - 1, 7)` tokens per step (`--drafts` overrides it, e.g. `--drafts 15` or `--drafts 3`).
 
-Real-weight `cria bench-drafts` results on `Muse-Glimmer-1.5-30B-NVFP4` (5 prompts, 635 generated tokens, **0 mismatches** vs. undrafted target):
+Real-weight `cria bench-drafts` results on `Muse-Glimmer-1.5-30B-NVFP4` (5 prompts, 635 generated tokens, or 1,166 on Metal, **0 mismatches** vs. undrafted target):
 
 | Device & Backend | Drafter | `--drafts` | Temp | Raw tok/s | Drafted tok/s | Speedup | Peak prompt |
 |---|---|---|---|---|---|---|---|
@@ -88,6 +88,11 @@ Real-weight `cria bench-drafts` results on `Muse-Glimmer-1.5-30B-NVFP4` (5 promp
 | Radeon 8060S (RADV) | `NVFP4-assistant` | 7 (default) | 0.0 | 11.4 | **21.2** | **1.86×** | `edit`: **27.9 tok/s** (2.48×, 4.38 tok/step) |
 | Radeon 8060S (RADV) | `INT4-assistant` | 7 (default) | 0.0 | 11.4 | **21.2** | **1.86×** | `edit`: **28.6 tok/s** (2.55×, 4.54 tok/step) |
 | Radeon 8060S (RADV) | `NVFP4-assistant` | 7 (default) | 0.7 | 10.9 | **20.0** | **1.84×** | `edit`: **25.0 tok/s** (2.32×, 4.38 tok/step) |
+| M5 Max (Metal) | `NVFP4-assistant` | 7 (default) | 0.0 | 30.4 | **41.7** | **1.37×** | `edit`: **52.9 tok/s** (1.75×, 4.56 tok/step) |
+| M5 Max (Metal) | `NVFP4-assistant` | 5 | 0.0 | 30.4 | **44.1** | **1.45×** | `edit`: **52.9 tok/s** (1.75×, 3.95 tok/step) |
+| M5 Max (Metal) | `NVFP4-assistant` | 3 | 0.0 | 30.4 | **43.2** | **1.42×** | `edit`: **47.8 tok/s** (1.58×, 2.81 tok/step) |
+| M5 Max (Metal) | `INT4-assistant` | 7 (default) | 0.0 | 30.5 | **40.6** | **1.33×** | `edit`: **52.8 tok/s** (1.74×, 4.71 tok/step) |
+| M5 Max (Metal) | `NVFP4-assistant` | 7 (default) | 0.7 | 29.8 | **38.1** | **1.28×** | `edit`: **51.8 tok/s** (1.74×, 4.74 tok/step), but `essay`: 23.9 tok/s (0.80×) |
 | Arc Pro B70 (ANV) | `NVFP4-assistant` | 3 | 0.0 | 28.7 | **29.7** | 1.03× | `edit`: **33.9 tok/s** (1.20×, 2.76 tok/step) |
 | Arc Pro B70 (ANV) | `INT4-assistant` | 3 | 0.0 | 28.7 | **29.9** | 1.04× | `math`: **33.9 tok/s** (1.18×, 2.70 tok/step) |
 | Arc Pro B70 (ANV) | `NVFP4-assistant` | 3 | 0.7 | 27.9 | **28.7** | 1.03× | `edit`: **32.6 tok/s** (1.18×, 2.76 tok/step) |

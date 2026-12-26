@@ -36,8 +36,8 @@ All tests with small models pass on each of the three cards, and all cards give 
 | Dory2.0 4B, 2 passes | 158 | all | 2.1e-5 | 4.7e-8 |
 | Dory2.0 4B, 4 passes | 158 | all | 2.2e-5 | 5.6e-8 |
 | Dory2.0 4B, 2,300 tokens | the last 128 | all | 4.7e-5 | 1.4e-7 |
-| Muse Glimmer 30B | 379 | all | 2.3e-5 | 3.4e-8 |
-| Muse Glimmer 30B, 2,300 tokens | the last 128 | all | 5.5e-4 | 6.9e-8 |
+| Muse Glimmer 30B | 379 | all | 2.1e-5 | 3.4e-8 |
+| Muse Glimmer 30B, 2,300 tokens | the last 128 | all | 5.9e-4 | 6.7e-8 |
 
 Qwen4 needs 21 GB, so it ran on the B70 and the B65. The other two ran on all three cards, with the same results. [How they were compared](models.md#real-weights).
 
