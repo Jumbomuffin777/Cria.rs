@@ -58,6 +58,8 @@ path = "../../tests/qwen4_real_parity.rs"
 default = []
 vulkan = ["gpu", "cubecl/vulkan"]
 cuda = ["gpu", "cubecl/cuda"]
+# Metal through wgpu. It does nothing on systems other than macOS.
+metal = ["gpu", "cubecl/metal"]
 cuda-cpp = ["dep:cubecl", "cubecl/cuda", "cubecl/cuda-cpp"]
 hip = ["dep:cubecl", "cubecl/hip"]
 metal-native = ["dep:cubecl", "cubecl/metal-native"]

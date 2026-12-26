@@ -81,6 +81,8 @@ macro_rules! tests {
 tests!(cuda);
 #[cfg(feature = "vulkan")]
 tests!(vulkan);
+#[cfg(feature = "metal")]
+tests!(metal);
 
 fn family(name: &str) -> &'static Family {
     FAMILIES.iter().find(|family| family.name == name).unwrap()

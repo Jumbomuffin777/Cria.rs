@@ -3,7 +3,7 @@
 //! - `CRIA_QWEN4_BUNDLE`: packed bundle.
 //! - `CRIA_QWEN4_REF`: reference files separated by `;`. One made from the same bundle isolates
 //!   runtime errors. One made from the original checkpoint also measures quantization loss.
-//! - `CRIA_QWEN4_BACKEND`: `cuda` (default) or `vulkan`.
+//! - `CRIA_QWEN4_BACKEND`: `cuda` (default), `vulkan` or `metal`.
 //! - `CRIA_QWEN4_BUDGET`: most VRAM for batched steps, in GiB. Experts that do not fit run on the CPU.
 //! - `CRIA_QWEN4_GENERATE`: optional output path. Continues every `chat*` prompt greedily and
 //!   writes the sequences as a prompt file for the reference script. Running this test on the
@@ -39,6 +39,8 @@ fn open_client(backend: &str) -> cubecl::client::Client {
         "cuda" => gpu::cuda(),
         #[cfg(feature = "vulkan")]
         "vulkan" => gpu::vulkan(),
+        #[cfg(feature = "metal")]
+        "metal" => gpu::metal(),
         other => panic!("backend {other} is not compiled in"),
     }
 }
@@ -333,7 +335,7 @@ fn batched_steps_match_reference() {
 
     let bundle = Arc::new(OcpBundle::open(var("CRIA_QWEN4_BUNDLE").unwrap()).unwrap());
     let probe = probe_system(false);
-    let gpu = probe.first_gpu(backend == "cuda");
+    let gpu = probe.first_gpu(backend.parse().unwrap());
     let pages = |lane: &Lane| lane.tokens.len().div_ceil(PAGE_TOKENS);
     let options = ServingOptions {
         kv_tokens: lanes.iter().map(pages).sum::<usize>() * PAGE_TOKENS,

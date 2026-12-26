@@ -14,8 +14,13 @@ pub fn vulkan() -> Client {
     first(cubecl::device::WgpuBackend::Vulkan)
 }
 
+#[cfg(feature = "metal")]
+pub fn metal() -> Client {
+    first(cubecl::device::WgpuBackend::Metal)
+}
+
 /// `CUBECL_WGPU_DEFAULT_DEVICE` can choose another GPU, or `Cpu` for a software driver.
-#[cfg(feature = "vulkan")]
+#[cfg(any(feature = "vulkan", feature = "metal"))]
 fn first(api: cubecl::device::WgpuBackend) -> Client {
     let gpu = cubecl::device::WgpuDeviceKind::DefaultDevice;
     cubecl::Device::Wgpu(cubecl::device::WgpuDevice::new(gpu).on(api)).client()
@@ -32,6 +37,10 @@ macro_rules! gpu_tests {
         #[cfg(feature = "vulkan")]
         mod vulkan {
             $($(#[$note])* #[test] fn $name() { $run("vulkan", crate::gpu::vulkan()) })*
+        }
+        #[cfg(feature = "metal")]
+        mod metal {
+            $($(#[$note])* #[test] fn $name() { $run("metal", crate::gpu::metal()) })*
         }
     };
 }
