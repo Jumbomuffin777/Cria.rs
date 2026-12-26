@@ -44,7 +44,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 /// Guesses per slot and step that suit most texts.
-#[cfg(any(feature = "vulkan", feature = "cuda"))]
+#[cfg(feature = "gpu")]
 const DRAFTS: usize = 5;
 
 /// Backend of commands that run anywhere, unless one is named.
@@ -1336,7 +1336,7 @@ fn parse_drafter(name: &str, model: Option<PathBuf>) -> Result<DrafterChoice> {
     }
 }
 
-#[cfg(any(feature = "vulkan", feature = "cuda"))]
+#[cfg(feature = "gpu")]
 fn resolve_drafts(explicit: Option<usize>, drafter: &DrafterChoice) -> Result<usize> {
     if let Some(n) = explicit {
         return Ok(n);
